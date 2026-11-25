@@ -1,3 +1,4 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
 package com.multiai.browser.ui.components
 
 import androidx.compose.foundation.horizontalScroll
@@ -61,11 +62,7 @@ import com.multiai.browser.model.formatCooldownRemaining
 import java.net.URI
 import androidx.compose.material3.ExperimentalMaterial3Api
 
-@file:OptIn(ExperimentalMaterial3Api::class)
 
-package com.multiai.browser.ui.components
-
-// ... rest of your imports
 
 @Composable
 fun BrowserTopAddressBar(
