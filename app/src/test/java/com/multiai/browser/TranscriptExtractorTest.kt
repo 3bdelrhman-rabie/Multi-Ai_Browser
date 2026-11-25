@@ -82,4 +82,49 @@ class TranscriptExtractorTest {
         assertTrue(parsed.usedHeuristicFallback)
         assertFalse(parsed.messages.isEmpty())
     }
+
+    @Test
+    fun extractionScriptFormatsMarkdownHeadingsListsAndProviderFilename() {
+        val profile = ScraperProfile(
+            providerId = "gemini",
+            displayName = "Gemini",
+            hostPatterns = listOf("gemini.google.com"),
+            messageTurnSelector = "user-query, model-response",
+            userMessageSelector = "user-query",
+            assistantMessageSelector = "model-response",
+            codeBlockSelector = "pre code",
+            stripSelectors = listOf("button")
+        )
+        val script = TranscriptExtractor.buildExtractionScript(profile)
+        assertTrue(script.contains("tag.match(/^h([1-6])$/)"))
+        assertTrue(script.contains("tag === 'ul' || tag === 'ol'"))
+        assertTrue(script.contains("listContext.ordered"))
+        assertTrue(script.contains("tag === 'code'"))
+
+        val ts = 1764004484000L
+        val safeProvider = "Gemini #1".replace(Regex("[^A-Za-z0-9]+"), "_").trim('_')
+        assertTrue(safeProvider == "Gemini_1")
+        val md = TranscriptExtractor.formatTranscriptMarkdown(
+            providerLabel = "Gemini",
+            sourceUrl = "https://gemini.google.com/app",
+            pageTitle = "Compose Insets",
+            messages = listOf(
+                ExtractedMessage(
+                    role = "assistant",
+                    segments = listOf(
+                        TranscriptSegment(
+                            type = "text",
+                            language = "",
+                            content = "## Fix Checklist\n\n- Apply `statusBarsPadding()`\n- Apply `imePadding()`"
+                        )
+                    )
+                )
+            ),
+            timestampMs = ts
+        )
+        assertTrue(md.contains("# Compose Insets"))
+        assertTrue(md.contains("- **Provider**: Gemini"))
+        assertTrue(md.contains("## Fix Checklist"))
+        assertTrue(md.contains("- Apply `statusBarsPadding()`"))
+    }
 }

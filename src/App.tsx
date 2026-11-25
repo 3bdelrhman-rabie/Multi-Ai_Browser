@@ -80,6 +80,7 @@ import {
 import {
   type SavedTranscriptRecord,
   type ScraperProfile,
+  buildChatMarkdownDownloadFilename,
   extractTranscriptFromDomContainer,
   loadSavedTranscripts,
   loadScraperConfigJson,
@@ -850,18 +851,71 @@ export default function App() {
     );
   };
 
-  const handleDownloadMarkdown = (record: SavedTranscriptRecord) => {
+  const handleDownloadMarkdown = (
+    record: SavedTranscriptRecord,
+    overrideFileName?: string
+  ) => {
+    const fileName = overrideFileName ?? record.fileName;
     const blob = new Blob([record.markdownContent], {
       type: 'text/markdown;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = record.fileName;
+    link.download = fileName;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadActiveTabMarkdown = (domContainer: HTMLElement | null) => {
+    if (!domContainer || isCompressing || isInjectingHandoff) return;
+    const tabId = browserState.activeTabId;
+    const targetTab = browserState.tabs[tabId];
+    if (!targetTab) return;
+
+    const currentUrl = getCurrentTabUrl(targetTab);
+    const profile = scraperProfilesByPreset[targetTab.presetId];
+    const preset = getPreset(targetTab.presetId);
+    const timestampMs = Date.now();
+    const record = extractTranscriptFromDomContainer({
+      container: domContainer,
+      profile,
+      sourceUrl: currentUrl,
+      pageTitle: targetTab.title,
+      providerLabelOverride: targetTab.customLabel,
+      chainId: targetTab.activeChainId ?? `chain_${timestampMs}`,
+      hopNumber: targetTab.nextHopNumber,
+      timestampMs,
+    });
+    const exportFileName = buildChatMarkdownDownloadFilename(
+      preset.label,
+      timestampMs
+    );
+    const exportedRecord: SavedTranscriptRecord = {
+      ...record,
+      fileName: exportFileName,
+      publicDownloadUri: `content://media/external/downloads/${exportFileName}`,
+    };
+
+    setSavedTranscripts((prev) => [exportedRecord, ...prev]);
+    handleDownloadMarkdown(exportedRecord, exportFileName);
+    setSnackbarMessage(`Saved ${exportFileName} (.md)`);
+  };
+
+  const handleDownloadLatestMarkdown = () => {
+    if (!latestHandoffReady) return;
+    const matched = savedTranscripts.find(
+      (item) => item.id === latestHandoffReady.transcriptId
+    );
+    if (!matched) return;
+    const exportFileName = buildChatMarkdownDownloadFilename(
+      latestHandoffReady.sourceProviderLabel,
+      latestHandoffReady.createdAtEpochMs
+    );
+    handleDownloadMarkdown(matched, exportFileName);
+    setSnackbarMessage(`Saved ${exportFileName} (.md)`);
   };
 
   const handleDownloadHandoffBrief = (record: SavedTranscriptRecord) => {
@@ -1020,6 +1074,8 @@ export default function App() {
                 onExtractActiveTab={(dom) => {
                   void handleExtractDomContainer(browserState.activeTabId, dom, 'transfer');
                 }}
+                onDownloadMarkdownActiveTab={handleDownloadActiveTabMarkdown}
+                onDownloadLatestMarkdown={handleDownloadLatestMarkdown}
                 onQuotaDetected={handleQuotaDetected}
                 onDismissQuotaAlert={handleDismissQuotaAlert}
                 onExtractFromQuotaAlert={handleExtractFromQuotaAlert}

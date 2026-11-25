@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
 package com.multiai.browser.ui
 
 import android.view.ViewGroup
@@ -13,8 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +28,7 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.Refresh
@@ -64,6 +69,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -134,10 +140,25 @@ fun BrowserScreen(
 
     val isBusy = uiState.isExtracting || uiState.isCompressing || uiState.isInjectingHandoff
     val activeCooldownLabel = formatCooldownRemaining(activeTab.cooldownUntilEpochMs, nowEpochMs)
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
+    LaunchedEffect(isImeVisible, uiState.activeTabId) {
+        if (isImeVisible) {
+            delay(180L)
+            viewModel.scrollActiveInputIntoView()
+        }
+    }
 
     Scaffold(
-        modifier = modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
+        contentWindowInsets = if (isImeVisible) {
+            WindowInsets(0, 0, 0, 0)
+        } else {
+            WindowInsets.navigationBars
+        },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -179,7 +200,7 @@ fun BrowserScreen(
             }
         },
         bottomBar = {
-            if (uiState.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
+            if (!isImeVisible && uiState.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
                 BottomAiNavigationBar(
                     tabs = orderedTabs,
                     activeTabId = uiState.activeTabId,
@@ -239,102 +260,117 @@ fun BrowserScreen(
                 }
             }
 
-            uiState.activeHandoffBanner?.let { banner ->
-                HandoffReadyBanner(
-                    banner = banner,
-                    autoAttachEnabled = uiState.autoAttachRawMdOnFileChooser,
-                    onToggleAutoAttach = viewModel::setAutoAttachRawMd,
-                    onAttachRawBackup = viewModel::attachRawMdBackupFromBanner,
-                    onCopyRawPath = viewModel::copyRawTranscriptPath,
-                    onShareRawFile = viewModel::shareRawTranscriptFile,
-                    onReinjectBrief = viewModel::reinjectActiveHandoffBrief,
-                    onDismiss = viewModel::dismissHandoffBanner,
+            if (!isImeVisible) {
+                uiState.activeHandoffBanner?.let { banner ->
+                    HandoffReadyBanner(
+                        banner = banner,
+                        autoAttachEnabled = uiState.autoAttachRawMdOnFileChooser,
+                        onToggleAutoAttach = viewModel::setAutoAttachRawMd,
+                        onAttachRawBackup = viewModel::attachRawMdBackupFromBanner,
+                        onCopyRawPath = viewModel::copyRawTranscriptPath,
+                        onShareRawFile = viewModel::shareRawTranscriptFile,
+                        onReinjectBrief = viewModel::reinjectActiveHandoffBrief,
+                        onDismiss = viewModel::dismissHandoffBanner,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 12.dp, vertical = 84.dp)
+                    )
+                }
+
+                var isFabMenuExpanded by remember { mutableStateOf(false) }
+
+                Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 12.dp, vertical = 84.dp)
-                )
-            }
-
-            var isFabMenuExpanded by remember { mutableStateOf(false) }
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(16.dp)
-            ) {
-                ExtendedFloatingActionButton(
-                    onClick = {
-                        if (!isBusy) {
-                            isFabMenuExpanded = !isFabMenuExpanded
-                        }
-                    },
-                    icon = {
-                        if (isBusy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = null
-                            )
-                        }
-                    },
-                    text = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = when {
-                                    uiState.isExtracting -> "Extracting..."
-                                    uiState.isCompressing -> "Compressing..."
-                                    uiState.isInjectingHandoff -> "Injecting..."
-                                    else -> "Extract & Transfer"
-                                }
-                            )
+                        .align(Alignment.BottomEnd)
+                        .padding(16.dp)
+                ) {
+                    ExtendedFloatingActionButton(
+                        onClick = {
                             if (!isBusy) {
+                                isFabMenuExpanded = !isFabMenuExpanded
+                            }
+                        },
+                        icon = {
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.ExpandLess,
-                                    contentDescription = "Choose action",
-                                    modifier = Modifier.size(18.dp)
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null
                                 )
                             }
+                        },
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = when {
+                                        uiState.isExtracting -> "Extracting..."
+                                        uiState.isCompressing -> "Compressing..."
+                                        uiState.isInjectingHandoff -> "Injecting..."
+                                        else -> "Extract & Transfer"
+                                    }
+                                )
+                                if (!isBusy) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ExpandLess,
+                                        contentDescription = "Choose action",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
-                    }
-                )
+                    )
 
-                DropdownMenu(
-                    expanded = isFabMenuExpanded,
-                    onDismissRequest = { isFabMenuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Summarize,
-                                contentDescription = null
-                            )
-                        },
-                        text = { Text("Summarize Chat Only") },
-                        onClick = {
-                            isFabMenuExpanded = false
-                            viewModel.summarizeChatOnlyActiveTab()
-                        }
-                    )
-                    DropdownMenuItem(
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.SwapHoriz,
-                                contentDescription = null
-                            )
-                        },
-                        text = { Text("Extract & Transfer") },
-                        onClick = {
-                            isFabMenuExpanded = false
-                            viewModel.extractAndTransferActiveTab()
-                        }
-                    )
+                    DropdownMenu(
+                        expanded = isFabMenuExpanded,
+                        onDismissRequest = { isFabMenuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Summarize,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Summarize Chat Only") },
+                            onClick = {
+                                isFabMenuExpanded = false
+                                viewModel.summarizeChatOnlyActiveTab()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Extract & Transfer") },
+                            onClick = {
+                                isFabMenuExpanded = false
+                                viewModel.extractAndTransferActiveTab()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Download Markdown (.md)") },
+                            onClick = {
+                                isFabMenuExpanded = false
+                                viewModel.downloadActiveTabAsMarkdown()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -389,6 +425,7 @@ fun BrowserScreen(
                 handoff = handoff,
                 availableTabs = orderedTabs.filter { it.tabId != handoff.sourceTabId },
                 onSelectTarget = viewModel::transferHandoffToTarget,
+                onDownloadMarkdown = { viewModel.downloadHandoffMarkdown(handoff) },
                 onAddAccountInstead = {
                     viewModel.dismissTargetPicker()
                     viewModel.openAddAccountDialog()
@@ -599,6 +636,7 @@ private fun TargetAiTransferBottomSheet(
     handoff: HandoffReadyEvent,
     availableTabs: List<TabUiState>,
     onSelectTarget: (String, Boolean, Boolean) -> Unit,
+    onDownloadMarkdown: () -> Unit,
     onAddAccountInstead: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -752,6 +790,19 @@ private fun TargetAiTransferBottomSheet(
                         text = if (cooldown != null) "$baseText (Cooldown $cooldown)" else baseText
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = onDownloadMarkdown,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Description,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.size(6.dp))
+                Text("Download Markdown (.md)")
             }
 
             OutlinedButton(

@@ -284,6 +284,13 @@ class WebViewPool(
             }
         }
 
+    fun scrollActiveElementIntoView(tabId: String) {
+        val webView = instances[tabId] ?: return
+        webView.post {
+            webView.evaluateJavascript(SCROLL_ACTIVE_ELEMENT_SCRIPT, null)
+        }
+    }
+
     fun onHostResume() {
         instances.values.forEach { webView ->
             webView.onResume()
@@ -559,6 +566,7 @@ class WebViewPool(
                 )
                 val observerScript = QuotaDetectorBridge.buildObserverScript(profile)
                 wv.evaluateJavascript(observerScript, null)
+                wv.evaluateJavascript(KEYBOARD_FOCUS_SCROLL_SCRIPT, null)
             }
         }
 
@@ -679,5 +687,54 @@ class WebViewPool(
                 })();
             """.trimIndent()
         }
+
+        val SCROLL_ACTIVE_ELEMENT_SCRIPT = """
+            (function() {
+              try {
+                var el = document.activeElement;
+                if (el && el !== document.body && el !== document.documentElement) {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+                }
+              } catch (_) {}
+            })();
+        """.trimIndent()
+
+        val KEYBOARD_FOCUS_SCROLL_SCRIPT = """
+            (function() {
+              if (window.__multiAiImeScrollAttached) return;
+              window.__multiAiImeScrollAttached = true;
+
+              function isEditableInput(el) {
+                if (!el || el.nodeType !== 1) return false;
+                var tag = (el.tagName || '').toLowerCase();
+                if (tag === 'textarea' || tag === 'input') return true;
+                if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') return true;
+                if (el.getAttribute('role') === 'textbox') return true;
+                return false;
+              }
+
+              function scheduleScroll(el) {
+                var target = el || document.activeElement;
+                if (!isEditableInput(target)) return;
+                window.setTimeout(function() {
+                  try {
+                    if (document.activeElement && isEditableInput(document.activeElement)) {
+                      document.activeElement.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+                    }
+                  } catch (_) {}
+                }, 220);
+              }
+
+              document.addEventListener('focusin', function(e) {
+                scheduleScroll(e.target);
+              }, true);
+
+              if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', function() {
+                  scheduleScroll(document.activeElement);
+                });
+              }
+            })();
+        """.trimIndent()
     }
 }

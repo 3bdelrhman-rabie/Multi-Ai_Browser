@@ -349,6 +349,21 @@ export function buildTimestampFilename(timestampMs: number): string {
   return `chat_transcript_${datePart}_${timePart}.md`;
 }
 
+export function buildChatMarkdownDownloadFilename(
+  providerLabel: string,
+  timestampMs: number = Date.now()
+): string {
+  const d = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const datePart = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+  const timePart = `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const safeProvider =
+    providerLabel
+      .replace(/[^A-Za-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'AI';
+  return `Chat_${safeProvider}_${datePart}_${timePart}.md`;
+}
+
 export function formatTranscriptMarkdown(params: {
   providerLabel: string;
   sourceUrl: string;
@@ -438,7 +453,10 @@ function extractSegmentsFromElement(
     textBuffer = [];
   };
 
-  const walk = (node: Node) => {
+  const walk = (
+    node: Node,
+    listContext: { ordered: boolean; index: number } | null = null
+  ) => {
     if (node.nodeType === 3) {
       textBuffer.push(node.nodeValue ?? '');
       return;
@@ -459,24 +477,76 @@ function extractSegmentsFromElement(
       return;
     }
 
+    if (tag === 'code') {
+      const inlineText = (el.textContent ?? '').trim();
+      if (inlineText) {
+        textBuffer.push(
+          inlineText.includes('`') ? `\`\` ${inlineText} \`\`` : `\`${inlineText}\``
+        );
+      }
+      return;
+    }
+
     if (tag === 'br') {
       textBuffer.push('\n');
       return;
     }
 
-    const isBlock = /^(p|div|li|h[1-6]|blockquote|section|article|tr)$/.test(tag);
+    const headingMatch = tag.match(/^h([1-6])$/);
+    if (headingMatch) {
+      if (textBuffer.length > 0) textBuffer.push('\n');
+      const level = Number(headingMatch[1]);
+      textBuffer.push(`${'#'.repeat(level)} `);
+      el.childNodes.forEach((child) => walk(child, listContext));
+      textBuffer.push('\n\n');
+      return;
+    }
+
+    if (tag === 'ul' || tag === 'ol') {
+      if (textBuffer.length > 0) textBuffer.push('\n');
+      let itemIndex = 0;
+      el.childNodes.forEach((child) => {
+        if (
+          child.nodeType === 1 &&
+          (child as Element).tagName.toLowerCase() === 'li'
+        ) {
+          itemIndex += 1;
+          walk(child, { ordered: tag === 'ol', index: itemIndex });
+        } else {
+          walk(child, listContext);
+        }
+      });
+      textBuffer.push('\n');
+      return;
+    }
+
+    if (tag === 'li') {
+      if (
+        textBuffer.length > 0 &&
+        textBuffer[textBuffer.length - 1] !== '\n'
+      ) {
+        textBuffer.push('\n');
+      }
+      const prefix = listContext?.ordered ? `${listContext.index}. ` : '- ';
+      textBuffer.push(prefix);
+      el.childNodes.forEach((child) => walk(child, listContext));
+      textBuffer.push('\n');
+      return;
+    }
+
+    const isBlock = /^(p|div|blockquote|section|article|tr)$/.test(tag);
     if (isBlock && textBuffer.length > 0) {
       textBuffer.push('\n');
     }
 
-    el.childNodes.forEach((child) => walk(child));
+    el.childNodes.forEach((child) => walk(child, listContext));
 
     if (isBlock) {
       textBuffer.push('\n');
     }
   };
 
-  walk(clone);
+  walk(clone, null);
   flushText();
   return segments;
 }

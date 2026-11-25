@@ -46,6 +46,7 @@ import {
 } from './browserEngine';
 import {
   DEFAULT_QUOTA_TRIGGERS,
+  buildChatMarkdownDownloadFilename,
   buildTimestampFilename,
   evaluateLongChatThreshold,
   evaluateQuotaCandidates,
@@ -987,4 +988,211 @@ test('WebView error recovery tracks connectionError and clears automatically on 
   state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/new', 'ChatGPT Home');
   assert.equal(state.tabs['chatgpt-1'].connectionError, null);
 });
+
+test('Markdown export preserves headings, ordered/unordered lists, inline code, and Chat_<Provider>_<Timestamp>.md filename', () => {
+  const ts = Date.UTC(2026, 10, 25, 9, 5, 3);
+  const chatName = buildChatMarkdownDownloadFilename('Gemini #1', ts);
+  assert.match(chatName, /^Chat_Gemini_1_\d{8}_\d{6}\.md$/);
+
+  const makeNode = (
+    nodeType: number,
+    opts: { tagName?: string; text?: string; attrs?: Record<string, string>; children?: unknown[] }
+  ) => {
+    const node: Record<string, unknown> = {
+      nodeType,
+      nodeValue: nodeType === 3 ? (opts.text ?? '') : undefined,
+      tagName: opts.tagName,
+      attrs: opts.attrs ?? {},
+      childNodes: opts.children ?? [],
+      className: opts.attrs?.class ?? '',
+    };
+    return node;
+  };
+  const wrap = (raw: Record<string, unknown>): Element => {
+    const collect = (n: Record<string, unknown>): string => {
+      if (n.nodeType === 3) return String(n.nodeValue ?? '');
+      return (n.childNodes as Record<string, unknown>[]).map(collect).join('');
+    };
+    const api = {
+      get nodeType() {
+        return raw.nodeType;
+      },
+      get nodeValue() {
+        return raw.nodeValue ?? null;
+      },
+      get tagName() {
+        return raw.tagName ?? 'DIV';
+      },
+      get className() {
+        return raw.className ?? '';
+      },
+      get textContent() {
+        return collect(raw);
+      },
+      get childNodes() {
+        return (raw.childNodes as Record<string, unknown>[]).map(wrap);
+      },
+      getAttribute(k: string) {
+        return (raw.attrs as Record<string, string>)[k] ?? null;
+      },
+      compareDocumentPosition() {
+        return 4;
+      },
+      contains() {
+        return false;
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const out: Element[] = [];
+        const walkAll = (cur: Record<string, unknown>) => {
+          for (const c of cur.childNodes as Record<string, unknown>[]) {
+            if (c.nodeType === 1) {
+              const t = String(c.tagName ?? '').toLowerCase();
+              const attrs = c.attrs as Record<string, string>;
+              if (
+                (sel === '[data-author="user"]' && attrs['data-author'] === 'user') ||
+                (sel === '[data-author="assistant"]' && attrs['data-author'] === 'assistant') ||
+                (sel === 'code' && t === 'code')
+              ) {
+                out.push(wrap(c));
+              }
+              walkAll(c);
+            }
+          }
+        };
+        walkAll(raw);
+        return out;
+      },
+      cloneNode() {
+        return api;
+      },
+    };
+    return api as unknown as Element;
+  };
+
+  const domTree = makeNode(1, {
+    tagName: 'DIV',
+    children: [
+      makeNode(1, {
+        tagName: 'DIV',
+        attrs: { 'data-author': 'user' },
+        children: [makeNode(1, { tagName: 'P', children: [makeNode(3, { text: 'Summarize Gradle fixes' })] })],
+      }),
+      makeNode(1, {
+        tagName: 'DIV',
+        attrs: { 'data-author': 'assistant' },
+        children: [
+          makeNode(1, { tagName: 'H2', children: [makeNode(3, { text: 'Checklist' })] }),
+          makeNode(1, {
+            tagName: 'UL',
+            children: [
+              makeNode(1, {
+                tagName: 'LI',
+                children: [
+                  makeNode(3, { text: 'Add ' }),
+                  makeNode(1, { tagName: 'CODE', children: [makeNode(3, { text: 'gradle-8.9-bin.zip' })] }),
+                ],
+              }),
+              makeNode(1, {
+                tagName: 'LI',
+                children: [makeNode(3, { text: 'Enable unit test defaults' })],
+              }),
+            ],
+          }),
+          makeNode(1, {
+            tagName: 'OL',
+            children: [
+              makeNode(1, { tagName: 'LI', children: [makeNode(3, { text: 'Step one' })] }),
+              makeNode(1, { tagName: 'LI', children: [makeNode(3, { text: 'Step two' })] }),
+            ],
+          }),
+          makeNode(1, {
+            tagName: 'PRE',
+            children: [
+              makeNode(1, {
+                tagName: 'CODE',
+                attrs: { class: 'language-kotlin' },
+                children: [makeNode(3, { text: 'isReturnDefaultValues = true' })],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const record = extractTranscriptFromDomContainer({
+    container: wrap(domTree),
+    profile: {
+      providerId: 'gemini',
+      displayName: 'Gemini',
+      hostPatterns: ['gemini.google.com'],
+      messageTurnSelector: '[data-author]',
+      userMessageSelector: '[data-author="user"]',
+      assistantMessageSelector: '[data-author="assistant"]',
+      codeBlockSelector: 'pre code',
+      stripSelectors: [],
+      inputSelectors: ['textarea'],
+      fileInputSelector: null,
+      quotaTriggers: DEFAULT_QUOTA_TRIGGERS,
+    },
+    sourceUrl: 'https://gemini.google.com/app',
+    pageTitle: 'CI Build Fixes',
+    timestampMs: ts,
+  });
+
+  assert.ok(record.markdownContent.includes('# CI Build Fixes'));
+  assert.ok(record.markdownContent.includes('- **Provider**: Gemini'));
+  assert.ok(record.markdownContent.includes('## Checklist'));
+  assert.ok(record.markdownContent.includes('- Add `gradle-8.9-bin.zip`'));
+  assert.ok(record.markdownContent.includes('- Enable unit test defaults'));
+  assert.ok(record.markdownContent.includes('1. Step one'));
+  assert.ok(record.markdownContent.includes('2. Step two'));
+  assert.ok(record.markdownContent.includes('```kotlin\nisReturnDefaultValues = true\n```'));
+});
+
+test('Android build config, Gradle wrapper, insets, and SAF Markdown files are synchronized', () => {
+  const wrapperProps = fs.readFileSync(
+    path.resolve(process.cwd(), 'gradle/wrapper/gradle-wrapper.properties'),
+    'utf-8'
+  );
+  assert.ok(wrapperProps.includes('gradle-8.9-bin.zip'));
+
+  const appGradle = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/build.gradle.kts'),
+    'utf-8'
+  );
+  assert.ok(appGradle.includes('isReturnDefaultValues = true'));
+  assert.ok(appGradle.includes('org.json:json:20240303'));
+
+  const browserBars = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt'),
+    'utf-8'
+  );
+  assert.ok(browserBars.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(browserBars.includes('statusBarsPadding()'));
+
+  const browserScreen = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt'),
+    'utf-8'
+  );
+  assert.ok(browserScreen.includes('imePadding()'));
+  assert.ok(browserScreen.includes('WindowInsets.ime'));
+  assert.ok(browserScreen.includes('Download Markdown (.md)'));
+
+  const mainActivity = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/MainActivity.kt'),
+    'utf-8'
+  );
+  assert.ok(mainActivity.includes('CreateDocument("text/markdown")'));
+
+  const manifest = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/AndroidManifest.xml'),
+    'utf-8'
+  );
+  assert.ok(manifest.includes('android:windowSoftInputMode="adjustResize"'));
+});
+
 

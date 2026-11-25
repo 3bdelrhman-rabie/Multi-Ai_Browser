@@ -173,6 +173,8 @@ interface MobileDeviceSimulatorProps {
   onUpdateScroll: (tabId: string, scrollY: number) => void;
   onSummarizeActiveTab: (activeDomContainer: HTMLElement | null) => void;
   onExtractActiveTab: (activeDomContainer: HTMLElement | null) => void;
+  onDownloadMarkdownActiveTab: (activeDomContainer: HTMLElement | null) => void;
+  onDownloadLatestMarkdown: () => void;
   onQuotaDetected: (tabId: string, reason: string) => void;
   onDismissQuotaAlert: () => void;
   onExtractFromQuotaAlert: (activeDomContainer: HTMLElement | null) => void;
@@ -267,6 +269,8 @@ export function MobileDeviceSimulator({
   onUpdateScroll,
   onSummarizeActiveTab,
   onExtractActiveTab,
+  onDownloadMarkdownActiveTab,
+  onDownloadLatestMarkdown,
   onQuotaDetected,
   onDismissQuotaAlert,
   onExtractFromQuotaAlert,
@@ -826,6 +830,28 @@ export function MobileDeviceSimulator({
                       </p>
                     </div>
                   </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="fab-action-download-md"
+                    onClick={() => {
+                      setIsFabMenuOpen(false);
+                      onDownloadMarkdownActiveTab(
+                        webViewRefs.current[state.activeTabId] ?? null
+                      );
+                    }}
+                    className="flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-600"
+                  >
+                    <FileText className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-900">
+                        Download Markdown (.md)
+                      </p>
+                      <p className="text-[10px] leading-snug text-slate-500">
+                        Save formatted conversation via device picker
+                      </p>
+                    </div>
+                  </button>
                 </div>
               )}
 
@@ -1160,6 +1186,7 @@ export function MobileDeviceSimulator({
               )}
               nowEpochMs={nowEpochMs}
               onSelectTarget={onSelectTargetAi}
+              onDownloadMarkdown={onDownloadLatestMarkdown}
               onAddAccountInstead={() => {
                 onDismissTargetPicker();
                 onOpenAddAccountDialog();
@@ -1362,6 +1389,7 @@ interface TargetAiPickerSheetProps {
     startFreshChat: boolean,
     attachRawMd: boolean
   ) => void;
+  onDownloadMarkdown: () => void;
   onAddAccountInstead: () => void;
   onDismiss: () => void;
 }
@@ -1371,6 +1399,7 @@ function TargetAiPickerSheet({
   availableTabs,
   nowEpochMs,
   onSelectTarget,
+  onDownloadMarkdown,
   onAddAccountInstead,
   onDismiss,
 }: TargetAiPickerSheetProps) {
@@ -1502,6 +1531,16 @@ function TargetAiPickerSheet({
               </button>
             );
           })}
+
+          <button
+            type="button"
+            data-testid="picker-download-md-btn"
+            onClick={onDownloadMarkdown}
+            className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+          >
+            <FileText className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+            <span>Download Markdown (.md)</span>
+          </button>
 
           <button
             type="button"

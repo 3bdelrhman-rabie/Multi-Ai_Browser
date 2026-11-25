@@ -85,6 +85,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     var launchSystemFileChooser: ((ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean)? = null
     var launchAudioPermissionPrompt: (() -> Unit)? = null
+    var launchCreateMarkdownDocument: ((suggestedFileName: String, markdownContent: String) -> Unit)? = null
 
     private var heldFilePathCallback: ValueCallback<Array<Uri>>? = null
     private var heldFileChooserParams: WebChromeClient.FileChooserParams? = null
@@ -605,6 +606,136 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun extractAndTransferActiveTab() {
         runExtractAndCompress(targetTabId = _uiState.value.activeTabId, openTargetPicker = true)
+    }
+
+    fun scrollActiveInputIntoView() {
+        webViewPool.scrollActiveElementIntoView(_uiState.value.activeTabId)
+    }
+
+    fun downloadActiveTabAsMarkdown() {
+        val targetTab = _uiState.value.activeTab
+        if (_uiState.value.isExtracting || _uiState.value.isCompressing) return
+
+        val timestampMs = System.currentTimeMillis()
+        val chainId = targetTab.activeChainId ?: "chain_$timestampMs"
+        val hopNumber = targetTab.nextHopNumber
+        val profile = scraperConfigRepository.getProfile(
+            providerId = targetTab.preset.id,
+            currentUrl = targetTab.currentUrl
+        )
+        val extractionScript = TranscriptExtractor.buildExtractionScript(profile)
+
+        _uiState.update {
+            it.copy(
+                isExtracting = true,
+                compressionStatusMessage = "Extracting ${targetTab.customLabel} chat to Markdown..."
+            )
+        }
+
+        webViewPool.evaluateJavascript(targetTab.tabId, extractionScript) { rawJsonResult ->
+            viewModelScope.launch {
+                try {
+                    val transcript = withContext(Dispatchers.Default) {
+                        TranscriptExtractor.parseEvaluateJavascriptResult(
+                            rawEvalResult = rawJsonResult,
+                            providerId = targetTab.preset.id,
+                            providerLabel = targetTab.customLabel,
+                            fallbackUrl = targetTab.currentUrl,
+                            fallbackTitle = targetTab.title,
+                            timestampMs = timestampMs
+                        )
+                    }
+
+                    val rawExport = withContext(Dispatchers.IO) {
+                        transcriptExporter.exportMarkdown(
+                            markdownContent = transcript.markdownContent,
+                            timestampMs = timestampMs
+                        )
+                    }
+
+                    withContext(Dispatchers.IO) {
+                        transcriptDao.insert(
+                            ChatTranscriptEntity(
+                                providerId = transcript.providerId,
+                                providerLabel = transcript.providerLabel,
+                                sourceUrl = transcript.sourceUrl,
+                                pageTitle = transcript.pageTitle,
+                                messageCount = transcript.messages.size,
+                                codeBlockCount = transcript.codeBlockCount,
+                                markdownContent = transcript.markdownContent,
+                                rawTranscriptPath = rawExport.internalFilePath,
+                                handoffBriefPath = null,
+                                handoffBriefContent = null,
+                                publicDownloadUri = rawExport.publicDownloadUri,
+                                publicHandoffUri = null,
+                                chainId = chainId,
+                                hopNumber = hopNumber,
+                                createdAtEpochMs = timestampMs
+                            )
+                        )
+                    }
+
+                    val suggestedName = transcriptExporter.buildChatMarkdownFileName(
+                        providerName = targetTab.preset.label,
+                        timestampMs = timestampMs
+                    )
+                    val launcher = launchCreateMarkdownDocument
+                    if (launcher != null) {
+                        launcher.invoke(suggestedName, transcript.markdownContent)
+                    } else {
+                        _snackbarEvents.tryEmit("Saved ${rawExport.fileName} to Downloads")
+                    }
+                } catch (e: Exception) {
+                    _snackbarEvents.tryEmit(
+                        "Markdown export failed: ${e.localizedMessage ?: "Unknown error"}"
+                    )
+                } finally {
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            compressionStatusMessage = null
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadHandoffMarkdown(handoff: HandoffReadyEvent) {
+        viewModelScope.launch {
+            val content = withContext(Dispatchers.IO) {
+                File(handoff.rawTranscriptPath).takeIf { it.exists() }?.readText(Charsets.UTF_8)
+            }
+            if (content.isNullOrBlank()) {
+                downloadActiveTabAsMarkdown()
+                return@launch
+            }
+            val suggestedName = transcriptExporter.buildChatMarkdownFileName(
+                providerName = handoff.sourceProviderLabel,
+                timestampMs = handoff.timestampMs
+            )
+            val launcher = launchCreateMarkdownDocument
+            if (launcher != null) {
+                launcher.invoke(suggestedName, content)
+            } else {
+                _snackbarEvents.tryEmit("Saved raw transcript at ${handoff.rawTranscriptPath}")
+            }
+        }
+    }
+
+    fun onMarkdownDocumentSaved(
+        saved: Boolean,
+        cancelled: Boolean,
+        suggestedName: String?,
+        errorMessage: String? = null
+    ) {
+        when {
+            saved -> _snackbarEvents.tryEmit("Saved ${suggestedName ?: "chat transcript"} (.md)")
+            cancelled -> _snackbarEvents.tryEmit("Markdown export cancelled")
+            else -> _snackbarEvents.tryEmit(
+                "Could not save Markdown file: ${errorMessage ?: "Unknown error"}"
+            )
+        }
     }
 
     fun dismissQuickSummaryDialog() {

@@ -1,6 +1,7 @@
 import settingsGradle from '../../settings.gradle.kts?raw';
 import rootBuildGradle from '../../build.gradle.kts?raw';
 import gradleProperties from '../../gradle.properties?raw';
+import gradleWrapperProperties from '../../gradle/wrapper/gradle-wrapper.properties?raw';
 import libsVersionsToml from '../../gradle/libs.versions.toml?raw';
 import appBuildGradle from '../../app/build.gradle.kts?raw';
 import proguardRules from '../../app/proguard-rules.pro?raw';
@@ -43,7 +44,7 @@ export interface AndroidProjectFile {
   path: string;
   name: string;
   group: 'Kotlin UI' | 'WebView & Scraper' | 'Room & Export' | 'Gradle & Assets' | 'Tests';
-  language: 'kotlin' | 'xml' | 'toml' | 'gradle' | 'json';
+  language: 'kotlin' | 'xml' | 'toml' | 'gradle' | 'json' | 'properties';
   summary: string;
   content: string;
 }
@@ -56,7 +57,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'MainActivity.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'ComponentActivity entry point with edge-to-edge layout, RECORD_AUDIO permission launcher, system file chooser, and WebView lifecycle hooks.',
+    summary: 'ComponentActivity entry point with edge-to-edge layout, SAF CreateDocument("text/markdown") exporter, RECORD_AUDIO permission, system file chooser, and WebView lifecycle hooks.',
     content: mainActivityKt,
   },
   {
@@ -64,7 +65,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Compose Scaffold with TopicSwitcherBar, quota-aware Target AI Picker (Brief-Only default for strict-quota targets), Attach Raw .md Backup banner button, and Quick Summary.',
+    summary: 'Compose Scaffold with WindowInsets/imePadding keyboard handling, Download Markdown (.md) action in FAB & Transfer sheet, TopicSwitcherBar, and Target AI Picker.',
     content: browserScreenKt,
   },
   {
@@ -88,7 +89,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserBars.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Top TopicSwitcherBar with Mark Cooldown (5h), Desktop/Mobile UA toggle, Settings gear, and multi-account tabs showing subtle cooldown countdown badges (e.g., 4h 59m).',
+    summary: 'Status-bar-padded Top Address Bar (statusBarsPadding + ExperimentalMaterial3Api OptIn), TopicSwitcherBar, Desktop/Mobile UA toggle, and multi-account cooldown badges.',
     content: browserBarsKt,
   },
   {
@@ -104,7 +105,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView RAM pool with main-frame onReceivedError recovery, multi-window OAuth/Cloudflare popup support, Desktop/Mobile UA switching, Downloads, and mic permissions.',
+    summary: '2-slot LRU WebView pool with IME focus/visualViewport active-input scrollIntoView injection, error recovery, OAuth popups, UA switching, and Downloads.',
     content: webViewPoolKt,
   },
   {
@@ -272,8 +273,16 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'app/build.gradle.kts',
     group: 'Gradle & Assets',
     language: 'gradle',
-    summary: 'Module Gradle build script with Compose BOM, Room, KSP, DataStore Preferences, OkHttp, and Security Crypto.',
+    summary: 'Module Gradle build script with Compose BOM, Room, KSP, DataStore, OkHttp, unitTests.isReturnDefaultValues, and org.json test dependency.',
     content: appBuildGradle,
+  },
+  {
+    path: 'gradle/wrapper/gradle-wrapper.properties',
+    name: 'gradle-wrapper.properties',
+    group: 'Gradle & Assets',
+    language: 'properties',
+    summary: 'Gradle 8.9 wrapper distribution configuration for GitHub Actions CI builds.',
+    content: gradleWrapperProperties,
   },
   {
     path: 'gradle/libs.versions.toml',

@@ -18,6 +18,8 @@ class MainActivity : ComponentActivity() {
 
     private val browserViewModel: BrowserViewModel by viewModels()
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingMarkdownExportContent: String? = null
+    private var pendingMarkdownSuggestedName: String? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -33,12 +35,48 @@ class MainActivity : ComponentActivity() {
         browserViewModel.onAudioRuntimePermissionResult(granted)
     }
 
+    private val createMarkdownDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val content = pendingMarkdownExportContent
+        val suggestedName = pendingMarkdownSuggestedName
+        pendingMarkdownExportContent = null
+        pendingMarkdownSuggestedName = null
+        if (uri == null || content == null) {
+            browserViewModel.onMarkdownDocumentSaved(
+                saved = false,
+                cancelled = (uri == null),
+                suggestedName = suggestedName
+            )
+            return@registerForActivityResult
+        }
+
+        val writeResult = runCatching {
+            contentResolver.openOutputStream(uri)?.use { stream ->
+                stream.write(content.toByteArray(Charsets.UTF_8))
+                stream.flush()
+            } ?: error("Unable to open output stream for selected Markdown destination")
+        }
+        browserViewModel.onMarkdownDocumentSaved(
+            saved = writeResult.isSuccess,
+            cancelled = false,
+            suggestedName = suggestedName,
+            errorMessage = writeResult.exceptionOrNull()?.localizedMessage
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         browserViewModel.launchAudioPermissionPrompt = {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
+        browserViewModel.launchCreateMarkdownDocument = { suggestedFileName, markdownContent ->
+            pendingMarkdownSuggestedName = suggestedFileName
+            pendingMarkdownExportContent = markdownContent
+            createMarkdownDocumentLauncher.launch(suggestedFileName)
         }
 
         browserViewModel.launchSystemFileChooser = { callback, params ->

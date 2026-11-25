@@ -41,12 +41,12 @@ android {
     buildFeatures {
         compose = true
     }
+
     testOptions {
         unitTests {
             isReturnDefaultValues = true
         }
     }
-
 }
 
 dependencies {
@@ -70,7 +70,6 @@ dependencies {
     implementation(libs.okhttp)
 
     testImplementation(libs.junit)
-    debugImplementation(libs.androidx.ui.tooling)
-
     testImplementation("org.json:json:20240303")
+    debugImplementation(libs.androidx.ui.tooling)
 }

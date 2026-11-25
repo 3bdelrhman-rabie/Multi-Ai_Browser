@@ -97,7 +97,7 @@ object TranscriptExtractor {
                     textBuffer = [];
                   }
 
-                  function walk(node) {
+                  function walk(node, listContext) {
                     if (!node) return;
                     if (node.nodeType === 3) {
                       textBuffer.push(node.nodeValue || '');
@@ -118,18 +118,75 @@ object TranscriptExtractor {
                       return;
                     }
 
+                    if (tag === 'code') {
+                      var inlineText = (node.textContent || '').trim();
+                      if (inlineText) {
+                        if (inlineText.indexOf('`') !== -1) {
+                          textBuffer.push('`` ' + inlineText + ' ``');
+                        } else {
+                          textBuffer.push('`' + inlineText + '`');
+                        }
+                      }
+                      return;
+                    }
+
                     if (tag === 'br') {
                       textBuffer.push('\n');
                       return;
                     }
 
-                    var isBlock = /^(p|div|li|h[1-6]|blockquote|section|article|tr)$/.test(tag);
+                    var headingMatch = tag.match(/^h([1-6])$/);
+                    if (headingMatch) {
+                      if (textBuffer.length > 0) textBuffer.push('\n');
+                      var hashes = '';
+                      var level = parseInt(headingMatch[1], 10);
+                      for (var h = 0; h < level; h++) hashes += '#';
+                      textBuffer.push(hashes + ' ');
+                      for (var hc = 0; hc < node.childNodes.length; hc++) {
+                        walk(node.childNodes[hc], listContext);
+                      }
+                      textBuffer.push('\n\n');
+                      return;
+                    }
+
+                    if (tag === 'ul' || tag === 'ol') {
+                      if (textBuffer.length > 0) textBuffer.push('\n');
+                      var childIndex = 0;
+                      for (var lc = 0; lc < node.childNodes.length; lc++) {
+                        var childNode = node.childNodes[lc];
+                        if (childNode.nodeType === 1 && (childNode.tagName || '').toLowerCase() === 'li') {
+                          childIndex += 1;
+                          walk(childNode, { ordered: tag === 'ol', index: childIndex });
+                        } else {
+                          walk(childNode, listContext);
+                        }
+                      }
+                      textBuffer.push('\n');
+                      return;
+                    }
+
+                    if (tag === 'li') {
+                      if (textBuffer.length > 0 && textBuffer[textBuffer.length - 1] !== '\n') {
+                        textBuffer.push('\n');
+                      }
+                      var prefix = (listContext && listContext.ordered)
+                        ? (listContext.index + '. ')
+                        : '- ';
+                      textBuffer.push(prefix);
+                      for (var ic = 0; ic < node.childNodes.length; ic++) {
+                        walk(node.childNodes[ic], listContext);
+                      }
+                      textBuffer.push('\n');
+                      return;
+                    }
+
+                    var isBlock = /^(p|div|blockquote|section|article|tr)$/.test(tag);
                     if (isBlock && textBuffer.length > 0) {
                       textBuffer.push('\n');
                     }
 
                     for (var c = 0; c < node.childNodes.length; c++) {
-                      walk(node.childNodes[c]);
+                      walk(node.childNodes[c], listContext);
                     }
 
                     if (isBlock) {
@@ -137,7 +194,7 @@ object TranscriptExtractor {
                     }
                   }
 
-                  walk(clone);
+                  walk(clone, null);
                   flushText();
                   return segments;
                 }

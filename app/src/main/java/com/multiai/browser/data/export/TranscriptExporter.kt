@@ -32,6 +32,17 @@ class TranscriptExporter(private val appContext: Context) {
         return "chat_transcript_${buildTimestampString(timestampMs)}.md"
     }
 
+    fun buildChatMarkdownFileName(
+        providerName: String,
+        timestampMs: Long = System.currentTimeMillis()
+    ): String {
+        val safeProvider = providerName
+            .replace(Regex("[^A-Za-z0-9]+"), "_")
+            .trim('_')
+            .ifBlank { "AI" }
+        return "Chat_${safeProvider}_${buildTimestampString(timestampMs)}.md"
+    }
+
     fun buildHandoffFileName(timestampMs: Long = System.currentTimeMillis()): String {
         return "handoff_brief_${buildTimestampString(timestampMs)}.txt"
     }
