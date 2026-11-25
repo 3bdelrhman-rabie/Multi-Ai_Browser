@@ -60,6 +60,13 @@ import com.multiai.browser.model.TopicWorkspaceUiState
 import com.multiai.browser.model.formatCooldownRemaining
 import java.net.URI
 
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package com.multiai.browser.ui.components
+
+import androidx.compose.material3.ExperimentalMaterial3Api
+// ... rest of your imports
+
 @Composable
 fun BrowserTopAddressBar(
     activeTab: TabUiState,
