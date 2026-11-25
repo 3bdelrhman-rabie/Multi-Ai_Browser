@@ -71,4 +71,6 @@ dependencies {
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.ui.tooling)
+
+    testImplementation("org.json:json:20240303")
 }
