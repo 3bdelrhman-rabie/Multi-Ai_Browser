@@ -1,0 +1,1541 @@
+package com.multiai.browser.ui
+
+import android.Manifest
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.multiai.browser.data.export.TranscriptExporter
+import com.multiai.browser.data.local.BrowserDatabase
+import com.multiai.browser.data.local.ChatTranscriptEntity
+import com.multiai.browser.data.local.TopicEntity
+import com.multiai.browser.data.settings.CompressionSettings
+import com.multiai.browser.data.settings.CompressionSettingsRepository
+import com.multiai.browser.data.settings.PersistedSessionState
+import com.multiai.browser.data.settings.PersistedTabSlot
+import com.multiai.browser.data.settings.SessionStateRepository
+import com.multiai.browser.data.settings.SummarizationMode
+import com.multiai.browser.model.ActiveHandoffBannerState
+import com.multiai.browser.model.AiPreset
+import com.multiai.browser.model.BrowserUiState
+import com.multiai.browser.model.COOLDOWN_FIVE_HOURS_MS
+import com.multiai.browser.model.HandoffReadyEvent
+import com.multiai.browser.model.LongChatThresholdAlertState
+import com.multiai.browser.model.NavigationLayoutMode
+import com.multiai.browser.model.QuickSummaryDialogState
+import com.multiai.browser.model.QuotaAlertState
+import com.multiai.browser.model.TabUiState
+import com.multiai.browser.model.TopicWorkspaceUiState
+import com.multiai.browser.model.WebViewErrorState
+import com.multiai.browser.scraper.CompressionService
+import com.multiai.browser.scraper.HandoffInjector
+import com.multiai.browser.scraper.ScraperConfigRepository
+import com.multiai.browser.scraper.TranscriptExtractor
+import com.multiai.browser.scraper.WebTabSummarizerDelegate
+import com.multiai.browser.webview.WebViewEventListener
+import com.multiai.browser.webview.WebViewPool
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import java.io.File
+
+enum class PendingFileChooserAction {
+    ATTACH_RAW_MD,
+    CHOOSE_OTHER_FILE,
+    CANCEL
+}
+
+class BrowserViewModel(application: Application) : AndroidViewModel(application), WebViewEventListener {
+
+    private val _uiState = MutableStateFlow(BrowserUiState())
+    val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
+
+    private val _popupWebView = MutableStateFlow<WebView?>(null)
+    val popupWebView: StateFlow<WebView?> = _popupWebView.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 6)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    private val _handoffReadyEvents = MutableSharedFlow<HandoffReadyEvent>(extraBufferCapacity = 4)
+    val handoffReadyEvents: SharedFlow<HandoffReadyEvent> = _handoffReadyEvents.asSharedFlow()
+
+    var launchSystemFileChooser: ((ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean)? = null
+    var launchAudioPermissionPrompt: (() -> Unit)? = null
+
+    private var heldFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private var heldFileChooserParams: WebChromeClient.FileChooserParams? = null
+    private var pendingAudioPermissionRequest: PermissionRequest? = null
+
+    private val scraperConfigRepository = ScraperConfigRepository(application.applicationContext)
+    private val settingsRepository = CompressionSettingsRepository(application.applicationContext)
+    private val sessionStateRepository = SessionStateRepository(application.applicationContext)
+    private val compressionService = CompressionService()
+    private val database = BrowserDatabase.getInstance(application)
+    private val transcriptDao = database.chatTranscriptDao()
+    private val topicDao = database.topicDao()
+    private val transcriptExporter = TranscriptExporter(application.applicationContext)
+    val webViewPool = WebViewPool(
+        appContext = application.applicationContext,
+        scraperConfigRepository = scraperConfigRepository,
+        transcriptExporter = transcriptExporter,
+        listener = this
+    )
+
+    val compressionSettings: StateFlow<CompressionSettings> = settingsRepository.settings
+
+    private val lastQuotaAlertEpochByTab = mutableMapOf<String, Long>()
+    private val lastLongChatAlertEpochByTab = mutableMapOf<String, Long>()
+    private var activeInjectionJob: Job? = null
+    private var persistSessionJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val restored = withContext(Dispatchers.IO) {
+                sessionStateRepository.loadSession()
+            }
+            if (restored != null && restored.tabs.isNotEmpty()) {
+                val restoredTabs = linkedMapOf<String, TabUiState>()
+                val restoredOrder = mutableListOf<String>()
+                restored.tabs.forEach { slot ->
+                    val preset = AiPreset.entries.firstOrNull { it.id == slot.presetId } ?: return@forEach
+                    restoredOrder += slot.tabId
+                    restoredTabs[slot.tabId] = TabUiState(
+                        tabId = slot.tabId,
+                        preset = preset,
+                        customLabel = slot.customLabel,
+                        currentUrl = slot.lastVisitedUrl,
+                        title = slot.customLabel,
+                        isDesktopMode = slot.isDesktopMode,
+                        cookiePartitionKey = webViewPool.sessionIsolationManager.buildPartitionKey(slot.tabId, preset.id),
+                        activeChainId = slot.activeChainId,
+                        nextHopNumber = slot.nextHopNumber,
+                        previousHandoffBrief = slot.previousHandoffBrief,
+                        cooldownUntilEpochMs = slot.cooldownUntilEpochMs
+                    )
+                }
+                if (restoredOrder.isNotEmpty()) {
+                    _uiState.update { state ->
+                        state.copy(
+                            tabOrder = restoredOrder,
+                            activeTabId = restored.activeTabId,
+                            activeTopicId = restored.activeTopicId.ifBlank { state.activeTopicId },
+                            layoutMode = restored.layoutMode,
+                            tabs = restoredTabs
+                        )
+                    }
+                }
+            }
+
+            withContext(Dispatchers.IO) {
+                if (topicDao.count() == 0) {
+                    val activeTab = _uiState.value.activeTab
+                    topicDao.upsert(
+                        TopicEntity(
+                            topicId = "topic-a",
+                            title = "Topic A",
+                            activeAccountSlotId = activeTab.tabId,
+                            lastChatUrl = activeTab.currentUrl,
+                            hopCount = activeTab.nextHopNumber,
+                            activeChainId = activeTab.activeChainId,
+                            latestHandoffBrief = activeTab.previousHandoffBrief
+                        )
+                    )
+                }
+            }
+
+            ensureTabInitialized(_uiState.value.activeTabId)
+        }
+
+        topicDao.observeAll()
+            .onEach { entities ->
+                if (entities.isNotEmpty()) {
+                    _uiState.update { state ->
+                        val mapped = entities.map { entity ->
+                            TopicWorkspaceUiState(
+                                topicId = entity.topicId,
+                                title = entity.title,
+                                activeAccountSlotId = entity.activeAccountSlotId,
+                                lastChatUrl = entity.lastChatUrl,
+                                hopCount = entity.hopCount,
+                                activeChainId = entity.activeChainId,
+                                latestHandoffBrief = entity.latestHandoffBrief,
+                                rawTranscriptPath = entity.rawTranscriptPath,
+                                updatedAtEpochMs = entity.updatedAtEpochMs
+                            )
+                        }
+                        val resolvedActiveTopic = if (mapped.any { it.topicId == state.activeTopicId }) {
+                            state.activeTopicId
+                        } else {
+                            mapped.first().topicId
+                        }
+                        state.copy(
+                            topics = mapped,
+                            activeTopicId = resolvedActiveTopic
+                        )
+                    }
+                }
+            }
+            .launchIn(viewModelScope)
+
+        transcriptDao.observeCount()
+            .onEach { count ->
+                _uiState.update { it.copy(savedTranscriptCount = count) }
+            }
+            .launchIn(viewModelScope)
+    }
+
+    fun selectTab(tabId: String) {
+        if (!_uiState.value.tabs.containsKey(tabId)) return
+        ensureTabInitialized(tabId)
+        _uiState.update { state ->
+            state.copy(activeTabId = tabId)
+        }
+        val activeTab = _uiState.value.activeTab
+        updateActiveTopicSnapshot(
+            activeAccountSlotId = activeTab.tabId,
+            lastChatUrl = activeTab.currentUrl
+        )
+        schedulePersistSession()
+    }
+
+    fun openNewTopicDialog() {
+        _uiState.update { it.copy(showNewTopicDialog = true) }
+    }
+
+    fun dismissNewTopicDialog() {
+        _uiState.update { it.copy(showNewTopicDialog = false) }
+    }
+
+    fun createTopic(rawTitle: String, initialSlotId: String) {
+        val currentState = _uiState.value
+        val outgoingTopic = currentState.activeTopic
+        val outgoingTab = currentState.activeTab
+        val resolvedSlot = currentState.tabs[initialSlotId] ?: outgoingTab
+        val cleanTitle = rawTitle.trim().ifBlank { "Topic ${currentState.topics.size + 1}" }
+        val newTopicId = "topic-${System.currentTimeMillis()}"
+        val now = System.currentTimeMillis()
+
+        val savedOutgoing = TopicEntity(
+            topicId = outgoingTopic.topicId,
+            title = outgoingTopic.title,
+            activeAccountSlotId = outgoingTab.tabId,
+            lastChatUrl = outgoingTab.currentUrl,
+            hopCount = outgoingTab.nextHopNumber,
+            activeChainId = outgoingTab.activeChainId,
+            latestHandoffBrief = outgoingTab.previousHandoffBrief,
+            rawTranscriptPath = outgoingTopic.rawTranscriptPath,
+            updatedAtEpochMs = outgoingTopic.updatedAtEpochMs
+        )
+        val createdEntity = TopicEntity(
+            topicId = newTopicId,
+            title = cleanTitle,
+            activeAccountSlotId = resolvedSlot.tabId,
+            lastChatUrl = resolvedSlot.preset.homeUrl,
+            hopCount = 1,
+            activeChainId = null,
+            latestHandoffBrief = null,
+            rawTranscriptPath = null,
+            updatedAtEpochMs = now
+        )
+
+        viewModelScope.launch(Dispatchers.IO) {
+            topicDao.upsert(savedOutgoing)
+            topicDao.upsert(createdEntity)
+        }
+
+        _uiState.update { state ->
+            val updatedSlot = resolvedSlot.copy(
+                currentUrl = resolvedSlot.preset.homeUrl,
+                activeChainId = null,
+                nextHopNumber = 1,
+                previousHandoffBrief = null
+            )
+            state.copy(
+                showNewTopicDialog = false,
+                activeTopicId = newTopicId,
+                activeTabId = resolvedSlot.tabId,
+                tabs = state.tabs + (resolvedSlot.tabId to updatedSlot),
+                topics = state.topics + TopicWorkspaceUiState(
+                    topicId = newTopicId,
+                    title = cleanTitle,
+                    activeAccountSlotId = resolvedSlot.tabId,
+                    lastChatUrl = resolvedSlot.preset.homeUrl,
+                    hopCount = 1,
+                    updatedAtEpochMs = now
+                )
+            )
+        }
+        ensureTabInitialized(resolvedSlot.tabId)
+        webViewPool.loadUrl(resolvedSlot.tabId, resolvedSlot.preset.homeUrl)
+        schedulePersistSession()
+        _snackbarEvents.tryEmit("Created workspace \"$cleanTitle\" on ${resolvedSlot.customLabel}")
+    }
+
+    fun selectTopic(targetTopicId: String) {
+        val currentState = _uiState.value
+        if (targetTopicId == currentState.activeTopicId) return
+        val targetTopic = currentState.topics.firstOrNull { it.topicId == targetTopicId } ?: return
+        val outgoingTopic = currentState.activeTopic
+        val outgoingTab = currentState.activeTab
+
+        val savedOutgoing = TopicEntity(
+            topicId = outgoingTopic.topicId,
+            title = outgoingTopic.title,
+            activeAccountSlotId = outgoingTab.tabId,
+            lastChatUrl = outgoingTab.currentUrl,
+            hopCount = outgoingTab.nextHopNumber,
+            activeChainId = outgoingTab.activeChainId,
+            latestHandoffBrief = outgoingTab.previousHandoffBrief,
+            rawTranscriptPath = outgoingTopic.rawTranscriptPath,
+            updatedAtEpochMs = outgoingTopic.updatedAtEpochMs
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            topicDao.upsert(savedOutgoing)
+        }
+
+        val resolvedSlotId = if (currentState.tabs.containsKey(targetTopic.activeAccountSlotId)) {
+            targetTopic.activeAccountSlotId
+        } else {
+            currentState.activeTabId
+        }
+        val targetSlot = currentState.tabs[resolvedSlotId] ?: currentState.activeTab
+        val resumeUrl = targetTopic.lastChatUrl.ifBlank { targetSlot.preset.homeUrl }
+        val needsUrlLoad = targetSlot.currentUrl != resumeUrl
+
+        _uiState.update { state ->
+            val updatedTopics = state.topics.map { t ->
+                if (t.topicId == outgoingTopic.topicId) {
+                    t.copy(
+                        activeAccountSlotId = outgoingTab.tabId,
+                        lastChatUrl = outgoingTab.currentUrl,
+                        hopCount = outgoingTab.nextHopNumber,
+                        activeChainId = outgoingTab.activeChainId,
+                        latestHandoffBrief = outgoingTab.previousHandoffBrief
+                    )
+                } else {
+                    t
+                }
+            }
+            val updatedSlot = targetSlot.copy(
+                currentUrl = resumeUrl,
+                activeChainId = targetTopic.activeChainId,
+                nextHopNumber = targetTopic.hopCount,
+                previousHandoffBrief = targetTopic.latestHandoffBrief
+            )
+            state.copy(
+                topics = updatedTopics,
+                activeTopicId = targetTopicId,
+                activeTabId = resolvedSlotId,
+                tabs = state.tabs + (resolvedSlotId to updatedSlot)
+            )
+        }
+
+        ensureTabInitialized(resolvedSlotId)
+        if (needsUrlLoad) {
+            webViewPool.loadUrl(resolvedSlotId, resumeUrl)
+        }
+        schedulePersistSession()
+        _snackbarEvents.tryEmit(
+            "Switched to \"${targetTopic.title}\" · ${targetSlot.customLabel} (Hop #${targetTopic.hopCount})"
+        )
+    }
+
+    fun openAddAccountDialog() {
+        _uiState.update { it.copy(showAddAccountDialog = true) }
+    }
+
+    fun dismissAddAccountDialog() {
+        _uiState.update { it.copy(showAddAccountDialog = false) }
+    }
+
+    fun addAccountSlot(preset: AiPreset, rawLabel: String) {
+        val currentState = _uiState.value
+        val existingCount = currentState.tabs.values.count { it.preset == preset }
+        val nextIndex = existingCount + 1
+        var candidateId = "${preset.id}-$nextIndex"
+        var suffix = nextIndex
+        while (currentState.tabs.containsKey(candidateId)) {
+            suffix += 1
+            candidateId = "${preset.id}-$suffix"
+        }
+
+        val cleanLabel = rawLabel.trim().ifBlank { "${preset.label} #$nextIndex" }
+        val partitionKey = webViewPool.sessionIsolationManager.buildPartitionKey(candidateId, preset.id)
+        val newTab = TabUiState(
+            tabId = candidateId,
+            preset = preset,
+            customLabel = cleanLabel,
+            currentUrl = preset.homeUrl,
+            title = cleanLabel,
+            cookiePartitionKey = partitionKey
+        )
+
+        _uiState.update { state ->
+            state.copy(
+                showAddAccountDialog = false,
+                tabOrder = state.tabOrder + candidateId,
+                activeTabId = candidateId,
+                tabs = state.tabs + (candidateId to newTab)
+            )
+        }
+        ensureTabInitialized(candidateId)
+        schedulePersistSession()
+        _snackbarEvents.tryEmit("Added isolated account slot $cleanLabel ($partitionKey)")
+    }
+
+    fun removeAccountSlot(tabId: String) {
+        val currentState = _uiState.value
+        if (currentState.tabOrder.size <= 1) {
+            _snackbarEvents.tryEmit("At least one AI account tab must remain open.")
+            return
+        }
+        val removed = currentState.tabs[tabId] ?: return
+        val nextOrder = currentState.tabOrder.filter { it != tabId }
+        val nextTabs = currentState.tabs - tabId
+        val nextActiveId = if (currentState.activeTabId == tabId) {
+            nextOrder.first()
+        } else {
+            currentState.activeTabId
+        }
+
+        webViewPool.destroyTab(tabId)
+        _uiState.update { state ->
+            state.copy(
+                tabOrder = nextOrder,
+                tabs = nextTabs,
+                activeTabId = nextActiveId
+            )
+        }
+        ensureTabInitialized(nextActiveId)
+        schedulePersistSession()
+        _snackbarEvents.tryEmit("Closed ${removed.customLabel}")
+    }
+
+    fun toggleDesktopModeActiveTab() {
+        val active = _uiState.value.activeTab
+        val nextDesktop = !active.isDesktopMode
+        _uiState.update { state ->
+            val current = state.tabs[active.tabId] ?: return@update state
+            state.copy(
+                tabs = state.tabs + (active.tabId to current.copy(isDesktopMode = nextDesktop))
+            )
+        }
+        webViewPool.setDesktopMode(active.tabId, nextDesktop)
+        schedulePersistSession()
+        _snackbarEvents.tryEmit(
+            if (nextDesktop) "${active.customLabel}: Desktop User-Agent enabled"
+            else "${active.customLabel}: Mobile User-Agent restored"
+        )
+    }
+
+    fun toggleNavigationLayout() {
+        _uiState.update { state ->
+            val nextMode = if (state.layoutMode == NavigationLayoutMode.BOTTOM_BAR) {
+                NavigationLayoutMode.TOP_TABS
+            } else {
+                NavigationLayoutMode.BOTTOM_BAR
+            }
+            state.copy(layoutMode = nextMode)
+        }
+        schedulePersistSession()
+    }
+
+    fun openSettings() {
+        _uiState.update { it.copy(isSettingsOpen = true) }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(isSettingsOpen = false) }
+    }
+
+    fun saveCompressionSettings(updated: CompressionSettings) {
+        settingsRepository.saveSettings(updated)
+        _snackbarEvents.tryEmit("Compression settings saved (${updated.summarizationMode.displayName})")
+    }
+
+    fun resetCompressionSettings() {
+        settingsRepository.resetDefaults()
+        _snackbarEvents.tryEmit("Compression settings reset to defaults")
+    }
+
+    fun getEditableScraperProfilesJson(): String {
+        return scraperConfigRepository.getEditableJsonText()
+    }
+
+    fun saveScraperProfilesJson(rawJson: String): String? {
+        return try {
+            scraperConfigRepository.saveEditableJson(rawJson)
+            _snackbarEvents.tryEmit("Saved live scraper_profiles.json selectors")
+            null
+        } catch (e: Exception) {
+            e.localizedMessage ?: "Invalid scraper_profiles.json format"
+        }
+    }
+
+    fun resetScraperProfilesToDefaults(): String {
+        val defaults = scraperConfigRepository.resetToBundledDefaults()
+        _snackbarEvents.tryEmit("Reset scraper_profiles.json to bundled defaults")
+        return defaults
+    }
+
+    fun markActiveTabCooldownFiveHours() {
+        val active = _uiState.value.activeTab
+        markTabCooldown(active.tabId, COOLDOWN_FIVE_HOURS_MS)
+        _snackbarEvents.tryEmit("${active.customLabel} marked on 5h cooldown")
+    }
+
+    fun clearTabCooldown(tabId: String) {
+        val tab = _uiState.value.tabs[tabId] ?: return
+        _uiState.update { state ->
+            val current = state.tabs[tabId] ?: return@update state
+            state.copy(tabs = state.tabs + (tabId to current.copy(cooldownUntilEpochMs = null)))
+        }
+        schedulePersistSession()
+        _snackbarEvents.tryEmit("Cleared cooldown for ${tab.customLabel}")
+    }
+
+    private fun markTabCooldown(tabId: String, durationMs: Long = COOLDOWN_FIVE_HOURS_MS) {
+        val until = System.currentTimeMillis() + durationMs
+        _uiState.update { state ->
+            val current = state.tabs[tabId] ?: return@update state
+            state.copy(tabs = state.tabs + (tabId to current.copy(cooldownUntilEpochMs = until)))
+        }
+        schedulePersistSession()
+    }
+
+    fun retryActiveTabConnection() {
+        val active = _uiState.value.activeTab
+        val error = active.connectionError
+        _uiState.update { state ->
+            val current = state.tabs[active.tabId] ?: return@update state
+            state.copy(tabs = state.tabs + (active.tabId to current.copy(connectionError = null)))
+        }
+        ensureTabInitialized(active.tabId)
+        val failingUrl = error?.failingUrl?.takeIf { it.isNotBlank() }
+        if (failingUrl != null && webViewPool.getIfInitialized(active.tabId)?.url.isNullOrBlank()) {
+            webViewPool.loadUrl(active.tabId, failingUrl)
+        } else {
+            webViewPool.reload(active.tabId)
+        }
+    }
+
+    fun goBackInActiveTab() {
+        webViewPool.goBack(_uiState.value.activeTabId)
+    }
+
+    fun goForwardInActiveTab() {
+        webViewPool.goForward(_uiState.value.activeTabId)
+    }
+
+    fun reloadOrStopActiveTab() {
+        val active = _uiState.value.activeTab
+        if (active.isLoading) {
+            webViewPool.stopLoading(active.tabId)
+        } else {
+            _uiState.update { state ->
+                val current = state.tabs[active.tabId] ?: return@update state
+                state.copy(tabs = state.tabs + (active.tabId to current.copy(connectionError = null)))
+            }
+            webViewPool.reload(active.tabId)
+        }
+    }
+
+    fun resetActiveTabToPresetHome() {
+        val active = _uiState.value.activeTab
+        _uiState.update { state ->
+            val current = state.tabs[active.tabId] ?: return@update state
+            state.copy(tabs = state.tabs + (active.tabId to current.copy(connectionError = null)))
+        }
+        webViewPool.loadHome(active.tabId, active.preset)
+    }
+
+    fun dismissQuotaAlert() {
+        _uiState.update { it.copy(quotaAlert = null) }
+    }
+
+    fun extractAndTransferFromQuotaAlert() {
+        val alertTabId = _uiState.value.quotaAlert?.tabId
+        _uiState.update { it.copy(quotaAlert = null) }
+        runExtractAndCompress(targetTabId = alertTabId ?: _uiState.value.activeTabId, openTargetPicker = true)
+    }
+
+    fun dismissLongChatAlert() {
+        _uiState.update { it.copy(longChatAlert = null) }
+    }
+
+    fun summarizeFromLongChatAlert() {
+        val alertTabId = _uiState.value.longChatAlert?.tabId
+        _uiState.update { it.copy(longChatAlert = null) }
+        runExtractAndCompress(targetTabId = alertTabId ?: _uiState.value.activeTabId, openTargetPicker = false)
+    }
+
+    fun extractAndTransferFromLongChatAlert() {
+        val alertTabId = _uiState.value.longChatAlert?.tabId
+        _uiState.update { it.copy(longChatAlert = null) }
+        runExtractAndCompress(targetTabId = alertTabId ?: _uiState.value.activeTabId, openTargetPicker = true)
+    }
+
+    fun summarizeChatOnlyActiveTab() {
+        runExtractAndCompress(targetTabId = _uiState.value.activeTabId, openTargetPicker = false)
+    }
+
+    fun extractAndTransferActiveTab() {
+        runExtractAndCompress(targetTabId = _uiState.value.activeTabId, openTargetPicker = true)
+    }
+
+    fun dismissQuickSummaryDialog() {
+        _uiState.update { it.copy(quickSummaryDialog = null) }
+    }
+
+    fun copyQuickSummaryToClipboard() {
+        val summary = _uiState.value.quickSummaryDialog?.summaryText ?: return
+        val app = getApplication<Application>()
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Quick Chat Summary", summary))
+        _snackbarEvents.tryEmit("Copied 5-section summary to clipboard")
+    }
+
+    fun dismissTargetPicker() {
+        _uiState.update { it.copy(showTargetPicker = false) }
+    }
+
+    fun openTargetPicker() {
+        if (_uiState.value.latestHandoffReady != null) {
+            _uiState.update { it.copy(showTargetPicker = true) }
+        }
+    }
+
+    fun dismissHandoffBanner() {
+        _uiState.update { it.copy(activeHandoffBanner = null) }
+    }
+
+    fun setAutoAttachRawMd(enabled: Boolean) {
+        _uiState.update { it.copy(autoAttachRawMdOnFileChooser = enabled) }
+    }
+
+    fun transferHandoffToTarget(
+        targetTabId: String,
+        startFreshChat: Boolean,
+        attachRawMd: Boolean = false
+    ) {
+        val handoff = _uiState.value.latestHandoffReady ?: return
+        val targetTab = _uiState.value.tabs[targetTabId] ?: return
+        val targetPreset = targetTab.preset
+
+        val targetUrl = if (startFreshChat) targetPreset.freshChatUrl else targetTab.currentUrl
+        val now = System.currentTimeMillis()
+
+        _uiState.update { state ->
+            val updatedTarget = targetTab.copy(
+                currentUrl = targetUrl,
+                activeChainId = handoff.chainId,
+                nextHopNumber = handoff.hopNumber + 1,
+                previousHandoffBrief = handoff.handoffBriefContent
+            )
+            val updatedTopics = state.topics.map { topic ->
+                if (topic.topicId == state.activeTopicId) {
+                    topic.copy(
+                        activeAccountSlotId = targetTabId,
+                        lastChatUrl = targetUrl,
+                        hopCount = handoff.hopNumber + 1,
+                        activeChainId = handoff.chainId,
+                        latestHandoffBrief = handoff.handoffBriefContent,
+                        rawTranscriptPath = handoff.rawTranscriptPath,
+                        updatedAtEpochMs = now
+                    )
+                } else {
+                    topic
+                }
+            }
+            state.copy(
+                showTargetPicker = false,
+                activeTabId = targetTabId,
+                autoAttachRawMdOnFileChooser = attachRawMd,
+                isInjectingHandoff = true,
+                injectionStatusMessage = "Waiting for ${targetTab.customLabel} input box...",
+                tabs = state.tabs + (targetTabId to updatedTarget),
+                topics = updatedTopics
+            )
+        }
+        val activeTopicNow = _uiState.value.activeTopic
+        viewModelScope.launch(Dispatchers.IO) {
+            topicDao.upsert(
+                TopicEntity(
+                    topicId = activeTopicNow.topicId,
+                    title = activeTopicNow.title,
+                    activeAccountSlotId = targetTabId,
+                    lastChatUrl = targetUrl,
+                    hopCount = handoff.hopNumber + 1,
+                    activeChainId = handoff.chainId,
+                    latestHandoffBrief = handoff.handoffBriefContent,
+                    rawTranscriptPath = handoff.rawTranscriptPath,
+                    updatedAtEpochMs = now
+                )
+            )
+        }
+
+        ensureTabInitialized(targetTabId)
+        schedulePersistSession()
+
+        if (startFreshChat) {
+            webViewPool.loadUrl(targetTabId, targetPreset.freshChatUrl)
+        }
+
+        activeInjectionJob?.cancel()
+        activeInjectionJob = viewModelScope.launch {
+            if (startFreshChat) {
+                delay(350L)
+            }
+
+            val profile = scraperConfigRepository.getProfile(
+                providerId = targetPreset.id,
+                currentUrl = _uiState.value.tabs[targetTabId]?.currentUrl ?: targetPreset.homeUrl
+            )
+            val readyScript = HandoffInjector.buildReadyCheckScript(profile)
+
+            val isReady = withTimeoutOrNull(15_000L) {
+                while (true) {
+                    val tabLoading = _uiState.value.tabs[targetTabId]?.isLoading == true
+                    if (!tabLoading) {
+                        val eval = webViewPool.evaluateJavascriptAsync(targetTabId, readyScript)
+                        if (HandoffInjector.parseReadyCheckResult(eval)) {
+                            return@withTimeoutOrNull true
+                        }
+                    }
+                    delay(250L)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                false
+            } ?: false
+
+            val rawFileName = File(handoff.rawTranscriptPath).name
+            val promptText = HandoffInjector.buildTransferPrompt(
+                handoffBriefContent = handoff.handoffBriefContent,
+                sourceProviderLabel = handoff.sourceProviderLabel,
+                rawTranscriptFileName = rawFileName,
+                attachRawMd = attachRawMd
+            )
+            val injectScript = HandoffInjector.buildInjectPromptScript(profile, promptText)
+
+            _uiState.update {
+                it.copy(injectionStatusMessage = "Injecting Hop #${handoff.hopNumber} brief into ${targetTab.customLabel}...")
+            }
+
+            val rawInjectResult = webViewPool.evaluateJavascriptAsync(targetTabId, injectScript)
+            val injectResult = HandoffInjector.parseInjectionResult(rawInjectResult)
+
+            _uiState.update {
+                it.copy(
+                    isInjectingHandoff = false,
+                    injectionStatusMessage = null,
+                    activeHandoffBanner = ActiveHandoffBannerState(
+                        event = handoff,
+                        targetTabId = targetTabId,
+                        targetProviderId = targetPreset.id,
+                        targetProviderLabel = targetTab.customLabel,
+                        rawFileName = rawFileName,
+                        injectionSucceeded = injectResult.injected,
+                        attachRawMdMode = attachRawMd
+                    )
+                )
+            }
+
+            if (injectResult.injected) {
+                _snackbarEvents.tryEmit(
+                    if (attachRawMd) {
+                        "Brief injected into ${targetTab.customLabel} (Hop #${handoff.hopNumber + 1}). Attach $rawFileName & tap Send."
+                    } else {
+                        "Self-Sufficient Brief injected into ${targetTab.customLabel} (Brief-Only Mode · Raw .md kept in Room DB)."
+                    }
+                )
+            } else {
+                val hint = if (!isReady) "Page timed out waiting for input box." else (injectResult.reason ?: "Selector mismatch")
+                _snackbarEvents.tryEmit(
+                    "Ready on ${targetTab.customLabel} ($hint). Use Re-inject Brief or paste."
+                )
+            }
+        }
+    }
+
+    fun attachRawMdBackupFromBanner() {
+        val banner = _uiState.value.activeHandoffBanner ?: return
+        val activeTab = _uiState.value.tabs[banner.targetTabId] ?: _uiState.value.activeTab
+        val profile = scraperConfigRepository.getProfile(
+            providerId = activeTab.preset.id,
+            currentUrl = activeTab.currentUrl
+        )
+        _uiState.update {
+            it.copy(
+                autoAttachRawMdOnFileChooser = true,
+                activeHandoffBanner = it.activeHandoffBanner?.copy(attachRawMdMode = true)
+            )
+        }
+        val clickFileScript = HandoffInjector.buildClickFileInputScript(profile)
+        viewModelScope.launch {
+            val rawResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, clickFileScript)
+            val clicked = rawResult?.contains("\"clicked\":true") == true
+            if (clicked) {
+                _snackbarEvents.tryEmit("Attaching ${banner.rawFileName} backup from Room DB...")
+            } else {
+                _snackbarEvents.tryEmit("Auto-attach armed for ${banner.rawFileName}; tap page upload or Share .md File.")
+            }
+        }
+    }
+
+    fun reinjectActiveHandoffBrief() {
+        val banner = _uiState.value.activeHandoffBanner ?: return
+        val activeTab = _uiState.value.tabs[banner.targetTabId] ?: _uiState.value.activeTab
+        val profile = scraperConfigRepository.getProfile(
+            providerId = activeTab.preset.id,
+            currentUrl = activeTab.currentUrl
+        )
+        val promptText = HandoffInjector.buildTransferPrompt(
+            handoffBriefContent = banner.event.handoffBriefContent,
+            sourceProviderLabel = banner.event.sourceProviderLabel,
+            rawTranscriptFileName = banner.rawFileName,
+            attachRawMd = banner.attachRawMdMode
+        )
+        val injectScript = HandoffInjector.buildInjectPromptScript(profile, promptText)
+
+        viewModelScope.launch {
+            val rawResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, injectScript)
+            val parsed = HandoffInjector.parseInjectionResult(rawResult)
+            _uiState.update {
+                it.copy(
+                    activeHandoffBanner = it.activeHandoffBanner?.copy(injectionSucceeded = parsed.injected)
+                )
+            }
+            _snackbarEvents.tryEmit(
+                if (parsed.injected) {
+                    "Re-injected compressed brief into ${activeTab.customLabel}"
+                } else {
+                    "Could not locate input box (${parsed.reason ?: "try focusing prompt box"})"
+                }
+            )
+        }
+    }
+
+    fun copyRawTranscriptPath() {
+        val path = _uiState.value.activeHandoffBanner?.event?.rawTranscriptPath
+            ?: _uiState.value.latestHandoffReady?.rawTranscriptPath
+            ?: return
+        val app = getApplication<Application>()
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Raw Markdown Transcript Path", path))
+        _snackbarEvents.tryEmit("Copied path: $path")
+    }
+
+    fun shareRawTranscriptFile() {
+        val banner = _uiState.value.activeHandoffBanner ?: return
+        val contentUri = getShareableRawMdUri(banner.event.rawTranscriptPath)
+        if (contentUri == null) {
+            _snackbarEvents.tryEmit("Raw file not found at ${banner.event.rawTranscriptPath}")
+            return
+        }
+        val app = getApplication<Application>()
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/markdown"
+            putExtra(Intent.EXTRA_STREAM, contentUri)
+            putExtra(Intent.EXTRA_SUBJECT, banner.rawFileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Share ${banner.rawFileName}").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        app.startActivity(chooser)
+    }
+
+    fun resolvePendingFileChooser(action: PendingFileChooserAction) {
+        val callback = heldFilePathCallback
+        val params = heldFileChooserParams
+        heldFilePathCallback = null
+        heldFileChooserParams = null
+        _uiState.update { it.copy(hasPendingFileChooserPrompt = false) }
+
+        when (action) {
+            PendingFileChooserAction.ATTACH_RAW_MD -> {
+                val banner = _uiState.value.activeHandoffBanner
+                val rawUri = banner?.let { getShareableRawMdUri(it.event.rawTranscriptPath) }
+                if (rawUri != null) {
+                    callback?.onReceiveValue(arrayOf(rawUri))
+                    _snackbarEvents.tryEmit("Attached ${banner.rawFileName} via FileProvider")
+                } else {
+                    callback?.onReceiveValue(null)
+                    _snackbarEvents.tryEmit("Could not resolve pending .md FileProvider URI")
+                }
+            }
+            PendingFileChooserAction.CHOOSE_OTHER_FILE -> {
+                val launched = launchSystemFileChooser?.invoke(callback, params) ?: false
+                if (!launched) {
+                    callback?.onReceiveValue(null)
+                }
+            }
+            PendingFileChooserAction.CANCEL -> {
+                callback?.onReceiveValue(null)
+            }
+        }
+    }
+
+    fun onAudioRuntimePermissionResult(granted: Boolean) {
+        val request = pendingAudioPermissionRequest ?: return
+        pendingAudioPermissionRequest = null
+        if (granted && request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+            _snackbarEvents.tryEmit("Microphone access granted for AI voice mode")
+        } else {
+            request.deny()
+            _snackbarEvents.tryEmit("Microphone permission denied")
+        }
+    }
+
+    private fun getShareableRawMdUri(rawTranscriptPath: String): Uri? {
+        val file = File(rawTranscriptPath)
+        if (!file.exists()) return null
+        val app = getApplication<Application>()
+        return try {
+            FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun runExtractAndCompress(targetTabId: String, openTargetPicker: Boolean) {
+        val targetTab = _uiState.value.tabs[targetTabId] ?: _uiState.value.activeTab
+        if (_uiState.value.isExtracting || _uiState.value.isCompressing) return
+
+        val timestampMs = System.currentTimeMillis()
+        val chainId = targetTab.activeChainId ?: "chain_$timestampMs"
+        val hopNumber = targetTab.nextHopNumber
+        val priorBrief = targetTab.previousHandoffBrief
+
+        _uiState.update {
+            it.copy(
+                isExtracting = true,
+                compressionStatusMessage = if (openTargetPicker) {
+                    "Extracting ${targetTab.customLabel} (Hop #$hopNumber)..."
+                } else {
+                    "Extracting chat for summary..."
+                }
+            )
+        }
+
+        val profile = scraperConfigRepository.getProfile(
+            providerId = targetTab.preset.id,
+            currentUrl = targetTab.currentUrl
+        )
+        val extractionScript = TranscriptExtractor.buildExtractionScript(profile)
+
+        webViewPool.evaluateJavascript(targetTab.tabId, extractionScript) { rawJsonResult ->
+            viewModelScope.launch {
+                try {
+                    val transcript = withContext(Dispatchers.Default) {
+                        TranscriptExtractor.parseEvaluateJavascriptResult(
+                            rawEvalResult = rawJsonResult,
+                            providerId = targetTab.preset.id,
+                            providerLabel = targetTab.customLabel,
+                            fallbackUrl = targetTab.currentUrl,
+                            fallbackTitle = targetTab.title,
+                            timestampMs = timestampMs
+                        )
+                    }
+
+                    val rawExport = withContext(Dispatchers.IO) {
+                        transcriptExporter.exportMarkdown(
+                            markdownContent = transcript.markdownContent,
+                            timestampMs = timestampMs
+                        )
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            isCompressing = true,
+                            compressionStatusMessage = if (hopNumber > 1) {
+                                "Merging Hop #$hopNumber with previous brief..."
+                            } else if (openTargetPicker) {
+                                "Compressing handoff brief..."
+                            } else {
+                                "Generating 5-section quick summary..."
+                            }
+                        )
+                    }
+
+                    val settings = settingsRepository.getCurrent()
+                    var handoffBriefPath: String? = null
+                    var handoffBriefContent: String? = null
+                    var publicHandoffUri: String? = null
+                    var handoffFileName: String? = null
+                    var chunkCount = 1
+                    var compressionError: String? = null
+
+                    val webTabDelegate = WebTabSummarizerDelegate { preferredTabId, promptText, onProgress ->
+                        runBackgroundWebTabSummarizer(
+                            sourceTabId = targetTab.tabId,
+                            preferredTabId = preferredTabId,
+                            promptText = promptText,
+                            onProgress = onProgress
+                        )
+                    }
+
+                    try {
+                        val compressionResult = compressionService.compressTranscript(
+                            markdownTranscript = transcript.markdownContent,
+                            settings = settings,
+                            previousHandoffBrief = priorBrief,
+                            chainId = chainId,
+                            hopNumber = hopNumber,
+                            sourceProviderLabel = targetTab.customLabel,
+                            sourceUrl = targetTab.currentUrl,
+                            webTabDelegate = webTabDelegate,
+                            onProgress = { status ->
+                                _uiState.update { it.copy(compressionStatusMessage = status) }
+                            }
+                        )
+                        val briefExport = withContext(Dispatchers.IO) {
+                            transcriptExporter.exportHandoffBrief(
+                                handoffBriefContent = compressionResult.handoffBriefText,
+                                timestampMs = timestampMs
+                            )
+                        }
+                        handoffBriefPath = briefExport.internalFilePath
+                        handoffBriefContent = compressionResult.handoffBriefText
+                        publicHandoffUri = briefExport.publicDownloadUri
+                        handoffFileName = briefExport.fileName
+                        chunkCount = compressionResult.chunkCount
+                    } catch (e: Exception) {
+                        compressionError = e.localizedMessage ?: "Compression failed"
+                    }
+
+                    val insertedId = withContext(Dispatchers.IO) {
+                        transcriptDao.insert(
+                            ChatTranscriptEntity(
+                                providerId = transcript.providerId,
+                                providerLabel = transcript.providerLabel,
+                                sourceUrl = transcript.sourceUrl,
+                                pageTitle = transcript.pageTitle,
+                                messageCount = transcript.messages.size,
+                                codeBlockCount = transcript.codeBlockCount,
+                                markdownContent = transcript.markdownContent,
+                                rawTranscriptPath = rawExport.internalFilePath,
+                                handoffBriefPath = handoffBriefPath,
+                                handoffBriefContent = handoffBriefContent,
+                                publicDownloadUri = rawExport.publicDownloadUri,
+                                publicHandoffUri = publicHandoffUri,
+                                chainId = chainId,
+                                hopNumber = hopNumber,
+                                createdAtEpochMs = timestampMs
+                            )
+                        )
+                    }
+
+                    if (handoffBriefPath != null && handoffBriefContent != null && handoffFileName != null) {
+                        val event = HandoffReadyEvent(
+                            transcriptId = insertedId,
+                            sourceTabId = targetTab.tabId,
+                            sourceProviderId = transcript.providerId,
+                            sourceProviderLabel = targetTab.customLabel,
+                            rawTranscriptPath = rawExport.internalFilePath,
+                            rawTranscriptCharCount = transcript.markdownContent.length,
+                            handoffBriefPath = handoffBriefPath,
+                            handoffBriefContent = handoffBriefContent,
+                            chunkCount = chunkCount,
+                            chainId = chainId,
+                            hopNumber = hopNumber,
+                            timestampMs = timestampMs
+                        )
+                        if (openTargetPicker) {
+                            _uiState.update {
+                                it.copy(
+                                    latestHandoffReady = event,
+                                    showTargetPicker = true
+                                )
+                            }
+                            _handoffReadyEvents.tryEmit(event)
+                            _snackbarEvents.tryEmit(
+                                "Saved Hop #$hopNumber (${rawExport.fileName} & $handoffFileName)"
+                            )
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    latestHandoffReady = event,
+                                    showTargetPicker = false,
+                                    quickSummaryDialog = QuickSummaryDialogState(
+                                        transcriptId = insertedId,
+                                        providerLabel = targetTab.customLabel,
+                                        summaryText = handoffBriefContent,
+                                        chunkCount = chunkCount,
+                                        chainId = chainId,
+                                        hopNumber = hopNumber
+                                    )
+                                )
+                            }
+                            _snackbarEvents.tryEmit(
+                                "Saved 5-section summary ($handoffFileName) to Room"
+                            )
+                        }
+                    } else {
+                        _snackbarEvents.tryEmit(
+                            "Saved ${rawExport.fileName}; compression skipped: $compressionError"
+                        )
+                    }
+                } catch (e: Exception) {
+                    _snackbarEvents.tryEmit(
+                        "Extraction failed: ${e.localizedMessage ?: "Unknown error"}"
+                    )
+                } finally {
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            isCompressing = false,
+                            compressionStatusMessage = null
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runBackgroundWebTabSummarizer(
+        sourceTabId: String,
+        preferredTabId: String,
+        promptText: String,
+        onProgress: (String) -> Unit
+    ): String? {
+        val state = _uiState.value
+        val candidateTab = state.tabs[preferredTabId]?.takeIf { it.tabId != sourceTabId }
+            ?: state.orderedTabs.firstOrNull { it.tabId != sourceTabId && (it.preset == AiPreset.DEEPSEEK || it.preset == AiPreset.GEMINI) }
+            ?: state.orderedTabs.firstOrNull { it.tabId != sourceTabId }
+            ?: return null
+
+        onProgress("Preparing ${candidateTab.customLabel} in background slot (LRU cap 2)...")
+        withContext(Dispatchers.Main) {
+            webViewPool.getOrCreate(
+                tabId = candidateTab.tabId,
+                preset = candidateTab.preset,
+                initialUrl = candidateTab.preset.freshChatUrl,
+                isDesktopMode = candidateTab.isDesktopMode,
+                switchCookieIsolation = true,
+                protectedTabId = sourceTabId
+            )
+            webViewPool.loadUrl(candidateTab.tabId, candidateTab.preset.freshChatUrl)
+        }
+        syncPoolState()
+
+        val profile = scraperConfigRepository.getProfile(
+            providerId = candidateTab.preset.id,
+            currentUrl = candidateTab.preset.freshChatUrl
+        )
+        val readyScript = HandoffInjector.buildReadyCheckScript(profile)
+        val ready = withTimeoutOrNull(10_000L) {
+            while (true) {
+                val eval = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, readyScript)
+                if (HandoffInjector.parseReadyCheckResult(eval)) return@withTimeoutOrNull true
+                delay(250L)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        } ?: false
+
+        if (!ready) {
+            restoreSourceIsolation(sourceTabId)
+            return null
+        }
+
+        onProgress("Injecting compression prompt into ${candidateTab.customLabel}...")
+        val injectEval = webViewPool.evaluateJavascriptAsync(
+            candidateTab.tabId,
+            HandoffInjector.buildInjectPromptScript(profile, promptText)
+        )
+        if (!HandoffInjector.parseInjectionResult(injectEval).injected) {
+            restoreSourceIsolation(sourceTabId)
+            return null
+        }
+
+        delay(200L)
+        webViewPool.evaluateJavascriptAsync(
+            candidateTab.tabId,
+            CompressionService.buildClickSubmitScript(profile)
+        )
+
+        onProgress("Waiting for ${candidateTab.customLabel} response...")
+        val scrapeScript = CompressionService.buildScrapeLatestAssistantScript(profile)
+        val scraped = withTimeoutOrNull(25_000L) {
+            var stableCycles = 0
+            var lastText = ""
+            while (true) {
+                delay(700L)
+                val raw = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, scrapeScript) ?: continue
+                val parsed = parseEvalJsonObject(raw) ?: continue
+                val text = parsed.optString("text").trim()
+                val streaming = parsed.optBoolean("streaming", true)
+                if (text.length > 80 && !streaming && CompressionService.hasFiveSectionHeadings(text)) {
+                    if (text == lastText) {
+                        stableCycles += 1
+                    } else {
+                        stableCycles = 0
+                        lastText = text
+                    }
+                    if (stableCycles >= 1) return@withTimeoutOrNull text
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        }
+
+        restoreSourceIsolation(sourceTabId)
+        return scraped
+    }
+
+    private suspend fun restoreSourceIsolation(sourceTabId: String) {
+        val sourceTab = _uiState.value.tabs[sourceTabId] ?: return
+        withContext(Dispatchers.Main) {
+            webViewPool.activateSlotIsolation(sourceTab.tabId, sourceTab.preset)
+        }
+    }
+
+    private fun parseEvalJsonObject(rawEvalResult: String): JSONObject? {
+        return try {
+            val trimmed = rawEvalResult.trim()
+            if (trimmed == "null" || trimmed.isEmpty()) return null
+            val unwrapped = if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                JSONObject("{\"v\":$trimmed}").getString("v")
+            } else {
+                trimmed
+            }
+            JSONObject(unwrapped)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun dismissPopupWebView() {
+        val current = _popupWebView.value
+        _popupWebView.value = null
+        current?.stopLoading()
+        current?.destroy()
+    }
+
+    private fun ensureTabInitialized(tabId: String) {
+        val tab = _uiState.value.tabs[tabId] ?: return
+        webViewPool.getOrCreate(
+            tabId = tab.tabId,
+            preset = tab.preset,
+            initialUrl = tab.currentUrl,
+            isDesktopMode = tab.isDesktopMode
+        )
+        syncPoolState()
+    }
+
+    private fun syncPoolState() {
+        val activePoolIds = webViewPool.getActivePoolTabIds()
+        _uiState.update { state ->
+            val updatedTabs = state.tabs.mapValues { (id, tab) ->
+                tab.copy(isInitialized = activePoolIds.contains(id))
+            }
+            state.copy(
+                activePoolTabIds = activePoolIds,
+                tabs = updatedTabs
+            )
+        }
+    }
+
+    override fun onWebViewEvicted(tabId: String, savedUrl: String) {
+        val activePoolIds = webViewPool.getActivePoolTabIds()
+        _uiState.update { state ->
+            val existing = state.tabs[tabId]
+            val updatedTabs = if (existing != null) {
+                state.tabs + (tabId to existing.copy(
+                    isInitialized = false,
+                    currentUrl = savedUrl.ifBlank { existing.currentUrl }
+                ))
+            } else {
+                state.tabs
+            }
+            state.copy(
+                tabs = updatedTabs,
+                activePoolTabIds = activePoolIds,
+                evictedPoolCount = state.evictedPoolCount + 1
+            )
+        }
+        val label = _uiState.value.tabs[tabId]?.customLabel ?: tabId
+        _snackbarEvents.tryEmit("RAM Guard: evicted $label WebView (session & URL saved)")
+    }
+
+    private fun updateActiveTopicSnapshot(
+        activeAccountSlotId: String? = null,
+        lastChatUrl: String? = null,
+        latestHandoffBrief: String? = null,
+        rawTranscriptPath: String? = null
+    ) {
+        val now = System.currentTimeMillis()
+        var updatedTopic: TopicWorkspaceUiState? = null
+        _uiState.update { state ->
+            val nextTopics = state.topics.map { topic ->
+                if (topic.topicId == state.activeTopicId) {
+                    val next = topic.copy(
+                        activeAccountSlotId = activeAccountSlotId ?: topic.activeAccountSlotId,
+                        lastChatUrl = lastChatUrl ?: topic.lastChatUrl,
+                        latestHandoffBrief = latestHandoffBrief ?: topic.latestHandoffBrief,
+                        rawTranscriptPath = rawTranscriptPath ?: topic.rawTranscriptPath,
+                        updatedAtEpochMs = now
+                    )
+                    updatedTopic = next
+                    next
+                } else {
+                    topic
+                }
+            }
+            state.copy(topics = nextTopics)
+        }
+        updatedTopic?.let { topic ->
+            viewModelScope.launch(Dispatchers.IO) {
+                topicDao.upsert(
+                    TopicEntity(
+                        topicId = topic.topicId,
+                        title = topic.title,
+                        activeAccountSlotId = topic.activeAccountSlotId,
+                        lastChatUrl = topic.lastChatUrl,
+                        hopCount = topic.hopCount,
+                        activeChainId = topic.activeChainId,
+                        latestHandoffBrief = topic.latestHandoffBrief,
+                        rawTranscriptPath = topic.rawTranscriptPath,
+                        updatedAtEpochMs = topic.updatedAtEpochMs
+                    )
+                )
+            }
+        }
+    }
+
+    private fun schedulePersistSession() {
+        persistSessionJob?.cancel()
+        persistSessionJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(250L)
+            val snapshot = _uiState.value
+            val persisted = PersistedSessionState(
+                activeTabId = snapshot.activeTabId,
+                activeTopicId = snapshot.activeTopicId,
+                layoutMode = snapshot.layoutMode,
+                tabs = snapshot.orderedTabs.map { tab ->
+                    PersistedTabSlot(
+                        tabId = tab.tabId,
+                        presetId = tab.preset.id,
+                        customLabel = tab.customLabel,
+                        lastVisitedUrl = tab.currentUrl,
+                        isDesktopMode = tab.isDesktopMode,
+                        activeChainId = tab.activeChainId,
+                        nextHopNumber = tab.nextHopNumber,
+                        previousHandoffBrief = tab.previousHandoffBrief,
+                        cooldownUntilEpochMs = tab.cooldownUntilEpochMs
+                    )
+                }
+            )
+            sessionStateRepository.saveSession(persisted)
+        }
+    }
+
+    override fun onTabUpdated(
+        tabId: String,
+        url: String,
+        title: String?,
+        isLoading: Boolean,
+        progress: Int,
+        canGoBack: Boolean,
+        canGoForward: Boolean
+    ) {
+        var urlChanged = false
+        var resolvedNextUrl = url
+        _uiState.update { state ->
+            val existing = state.tabs[tabId] ?: return@update state
+            val nextUrl = url.ifBlank { existing.currentUrl }
+            resolvedNextUrl = nextUrl
+            urlChanged = nextUrl != existing.currentUrl
+            val updated = existing.copy(
+                currentUrl = nextUrl,
+                title = title?.takeIf { it.isNotBlank() } ?: existing.customLabel,
+                isLoading = isLoading,
+                progress = progress,
+                canGoBack = canGoBack,
+                canGoForward = canGoForward,
+                isInitialized = true
+            )
+            state.copy(tabs = state.tabs + (tabId to updated))
+        }
+        if (urlChanged) {
+            if (_uiState.value.activeTopic.activeAccountSlotId == tabId) {
+                updateActiveTopicSnapshot(lastChatUrl = resolvedNextUrl)
+            }
+            schedulePersistSession()
+        }
+    }
+
+    override fun onQuotaLimitDetected(tabId: String, reason: String) {
+        val tab = _uiState.value.tabs[tabId] ?: return
+        val profile = scraperConfigRepository.getProfile(tab.preset.id)
+        val cooldownMs = profile.quotaTriggers.cooldownMs
+        val now = System.currentTimeMillis()
+        val lastFired = lastQuotaAlertEpochByTab[tabId] ?: 0L
+        if (now - lastFired < cooldownMs) return
+        lastQuotaAlertEpochByTab[tabId] = now
+
+        val cooldownUntil = now + COOLDOWN_FIVE_HOURS_MS
+        _uiState.update { state ->
+            val current = state.tabs[tabId]
+            val updatedTabs = if (current != null) {
+                state.tabs + (tabId to current.copy(cooldownUntilEpochMs = cooldownUntil))
+            } else {
+                state.tabs
+            }
+            state.copy(
+                tabs = updatedTabs,
+                quotaAlert = QuotaAlertState(
+                    tabId = tabId,
+                    providerId = tab.preset.id,
+                    providerLabel = tab.customLabel,
+                    reason = reason,
+                    detectedAtEpochMs = now
+                )
+            )
+        }
+        schedulePersistSession()
+    }
+
+    override fun onLongChatThresholdExceeded(tabId: String, charCount: Int) {
+        val tab = _uiState.value.tabs[tabId] ?: return
+        val profile = scraperConfigRepository.getProfile(tab.preset.id)
+        val cooldownMs = maxOf(profile.quotaTriggers.cooldownMs, 60_000L)
+        val now = System.currentTimeMillis()
+        val lastFired = lastLongChatAlertEpochByTab[tabId] ?: 0L
+        if (now - lastFired < cooldownMs) return
+        lastLongChatAlertEpochByTab[tabId] = now
+
+        _uiState.update { state ->
+            state.copy(
+                longChatAlert = LongChatThresholdAlertState(
+                    tabId = tabId,
+                    providerId = tab.preset.id,
+                    providerLabel = tab.customLabel,
+                    charCount = charCount,
+                    thresholdChars = profile.quotaTriggers.longChatThresholdChars,
+                    detectedAtEpochMs = now
+                )
+            )
+        }
+    }
+
+    override fun onAudioPermissionRequested(request: PermissionRequest) {
+        val app = getApplication<Application>()
+        val granted = ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+            _snackbarEvents.tryEmit("Microphone enabled for AI voice mode")
+        } else {
+            pendingAudioPermissionRequest?.deny()
+            pendingAudioPermissionRequest = request
+            launchAudioPermissionPrompt?.invoke()
+        }
+    }
+
+    override fun onFileDownloaded(fileName: String) {
+        _snackbarEvents.tryEmit("Saved download to Downloads/$fileName")
+    }
+
+    override fun onMainFrameError(
+        tabId: String,
+        failingUrl: String,
+        errorCode: Int,
+        description: String
+    ) {
+        _uiState.update { state ->
+            val current = state.tabs[tabId] ?: return@update state
+            state.copy(
+                tabs = state.tabs + (tabId to current.copy(
+                    isLoading = false,
+                    connectionError = WebViewErrorState(
+                        failingUrl = failingUrl,
+                        errorCode = errorCode,
+                        description = description
+                    )
+                ))
+            )
+        }
+    }
+
+    override fun onMainFrameRecovered(tabId: String) {
+        _uiState.update { state ->
+            val current = state.tabs[tabId] ?: return@update state
+            if (current.connectionError == null) return@update state
+            state.copy(tabs = state.tabs + (tabId to current.copy(connectionError = null)))
+        }
+    }
+
+    override fun onShowFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        val banner = _uiState.value.activeHandoffBanner
+        if (banner != null) {
+            if (_uiState.value.autoAttachRawMdOnFileChooser) {
+                val rawUri = getShareableRawMdUri(banner.event.rawTranscriptPath)
+                if (rawUri != null) {
+                    filePathCallback?.onReceiveValue(arrayOf(rawUri))
+                    _snackbarEvents.tryEmit("Auto-attached ${banner.rawFileName} via FileProvider")
+                    return true
+                }
+            }
+            heldFilePathCallback?.onReceiveValue(null)
+            heldFilePathCallback = filePathCallback
+            heldFileChooserParams = fileChooserParams
+            _uiState.update { it.copy(hasPendingFileChooserPrompt = true) }
+            return true
+        }
+        return launchSystemFileChooser?.invoke(filePathCallback, fileChooserParams) ?: false
+    }
+
+    override fun onOpenOAuthPopup(popupWebView: WebView) {
+        _popupWebView.value = popupWebView
+    }
+
+    override fun onCloseOAuthPopup(popupWebView: WebView) {
+        if (_popupWebView.value == popupWebView) {
+            dismissPopupWebView()
+        }
+    }
+
+    override fun onCleared() {
+        persistSessionJob?.cancel()
+        activeInjectionJob?.cancel()
+        heldFilePathCallback?.onReceiveValue(null)
+        pendingAudioPermissionRequest?.deny()
+        webViewPool.destroyAll()
+        dismissPopupWebView()
+        super.onCleared()
+    }
+}

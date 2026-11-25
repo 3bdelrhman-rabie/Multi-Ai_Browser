@@ -1,0 +1,990 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  AI_PRESETS,
+  DEFAULT_ANDROID_WEBVIEW_UA,
+  DESKTOP_CHROME_UA,
+  FIVE_HOURS_MS,
+  MAX_ACTIVE_WEBVIEWS,
+  addAccountTab,
+  assignRelayChainToTab,
+  attachFileToTab,
+  clearTabCooldown,
+  containsWvFlag,
+  createInitialBrowserState,
+  createTopicWorkspace,
+  evaluateOAuthCompatibility,
+  formatCooldownRemaining,
+  getActiveTopicWorkspace,
+  getCurrentTabUrl,
+  goBackTab,
+  goForwardTab,
+  injectSimulatedLongChatMessages,
+  markTabCooldown,
+  navigateTab,
+  parsePersistedBrowserSession,
+  reloadTab,
+  removeAccountTab,
+  resolveEffectiveUserAgent,
+  sanitizeUserAgentToChromeMobile,
+  selectBrowserTab,
+  sendTabMessage,
+  serializeBrowserSession,
+  setTabConnectionError,
+  startFreshChatTab,
+  switchTopicWorkspace,
+  syncActiveTopicOnTransfer,
+  toggleNavLayout,
+  toggleTabDesktopMode,
+  toggleTabMicVoiceMode,
+  touchLruPoolForBackgroundTab,
+  triggerGoogleOAuthFlow,
+  updateTabDraft,
+  updateWebViewConfig,
+} from './browserEngine';
+import {
+  DEFAULT_QUOTA_TRIGGERS,
+  buildTimestampFilename,
+  evaluateLongChatThreshold,
+  evaluateQuotaCandidates,
+  extractTranscriptFromDomContainer,
+  formatTranscriptMarkdown,
+  matchQuotaPattern,
+  parseScraperConfigJson,
+  resolveScraperProfile,
+} from './transcriptExtractor';
+import {
+  DEFAULT_COMPRESSION_SETTINGS,
+  HANDOFF_SECTION_HEADERS,
+  ZERO_INFO_LOSS_SYSTEM_PROMPT,
+  buildCombinedChainInput,
+  buildDeterministicHandoffBrief,
+  buildHandoffFilename,
+  compressTranscriptWithSettings,
+  splitMarkdownIntoChunks,
+} from './compressionEngine';
+import {
+  RAW_MD_AUTO_SUGGEST_CHAR_LIMIT,
+  buildRawFileProviderUri,
+  buildTransferPrompt,
+  injectPromptIntoDomContainer,
+  isPromptInputReadyInDom,
+  isStrictQuotaProvider,
+  shouldDefaultAttachRawMd,
+} from './handoffInjector';
+import { buildZipBytes } from './zipBuilder';
+
+test('preset registry contains the exact 4 requested AI URLs', () => {
+  const map = Object.fromEntries(AI_PRESETS.map((p) => [p.id, p.homeUrl]));
+  assert.deepEqual(map, {
+    chatgpt: 'https://chatgpt.com',
+    claude: 'https://claude.ai',
+    gemini: 'https://gemini.google.com',
+    deepseek: 'https://chat.deepseek.com',
+  });
+});
+
+test('User-Agent sanitizer strips wv flag and switches between Mobile and Desktop Chrome UA', () => {
+  assert.equal(containsWvFlag(DEFAULT_ANDROID_WEBVIEW_UA), true);
+  const cleaned = sanitizeUserAgentToChromeMobile(DEFAULT_ANDROID_WEBVIEW_UA, true);
+  assert.equal(containsWvFlag(cleaned), false);
+  assert.equal(cleaned.includes('Version/4.0'), false);
+  assert.equal(cleaned.includes('Chrome/131.0.6778.104 Mobile Safari/537.36'), true);
+
+  const desktopUa = resolveEffectiveUserAgent(
+    createInitialBrowserState().config,
+    true,
+    DEFAULT_ANDROID_WEBVIEW_UA
+  );
+  assert.equal(desktopUa, DESKTOP_CHROME_UA);
+  assert.equal(containsWvFlag(desktopUa), false);
+  assert.ok(desktopUa.includes('X11; Linux x86_64'));
+});
+
+test('OAuth compatibility fails with disallowed_useragent if wv flag is kept', () => {
+  const initial = createInitialBrowserState();
+  const withWv = updateWebViewConfig(initial, { stripWvFlag: false });
+  const diag = evaluateOAuthCompatibility(withWv.config);
+  assert.equal(diag.canPassGoogleOAuth, false);
+  assert.equal(diag.hasWvFlag, true);
+  assert.ok(diag.blockingReason?.includes('disallowed_useragent'));
+
+  const failedSignIn = triggerGoogleOAuthFlow(withWv, 'chatgpt-1');
+  assert.ok(failedSignIn.tabs['chatgpt-1'].oauthError?.includes('disallowed_useragent'));
+  assert.equal(failedSignIn.tabs['chatgpt-1'].signedInAccount, null);
+});
+
+test('multi-account profile slots isolate cookie partitions, signed-in accounts, and chat state across same provider', () => {
+  let state = createInitialBrowserState();
+  state = triggerGoogleOAuthFlow(state, 'claude-1', 'alice@work.com');
+  assert.equal(state.tabs['claude-1'].signedInAccount, 'alice@work.com');
+
+  const added = addAccountTab(state, 'claude', 'Claude #2 (Personal)');
+  state = added.nextState;
+  assert.equal(added.addedTabId, 'claude-2');
+  assert.equal(state.activeTabId, 'claude-2');
+  assert.notEqual(
+    state.tabs['claude-1'].cookiePartitionKey,
+    state.tabs['claude-2'].cookiePartitionKey
+  );
+  assert.equal(state.tabs['claude-2'].signedInAccount, null);
+
+  state = triggerGoogleOAuthFlow(state, 'claude-2', 'bob@personal.com');
+  assert.equal(state.tabs['claude-2'].signedInAccount, 'bob@personal.com');
+  assert.equal(state.tabs['claude-1'].signedInAccount, 'alice@work.com');
+
+  // Toggle Desktop UA and mic voice mode only on claude-2
+  state = toggleTabDesktopMode(state, 'claude-2');
+  state = toggleTabMicVoiceMode(state, 'claude-2');
+  assert.equal(state.tabs['claude-2'].isDesktopMode, true);
+  assert.equal(state.tabs['claude-2'].micVoiceModeActive, true);
+  assert.equal(state.tabs['claude-1'].isDesktopMode, false);
+
+  // Removing claude-2 switches back safely and keeps at least one tab
+  state = removeAccountTab(state, 'claude-2');
+  assert.equal(state.tabs['claude-2'], undefined);
+  assert.equal(state.tabs['claude-1'].signedInAccount, 'alice@work.com');
+});
+
+test('DataStore-mirrored session serialization persists open tabs, custom labels, last URLs, Desktop UA, and relay chain state', () => {
+  let state = createInitialBrowserState();
+  const added = addAccountTab(state, 'claude', 'Claude #2 (Work)');
+  state = added.nextState;
+  state = navigateTab(state, 'claude-2', 'https://claude.ai/chat/hop-session-42', 'Claude Hop');
+  state = toggleTabDesktopMode(state, 'claude-2');
+  state = assignRelayChainToTab(state, 'claude-2', 'chain_100', 2, '## 1. Core Objective\nBuild relay');
+  state = toggleNavLayout(state);
+
+  const raw = serializeBrowserSession(state);
+  const restored = parsePersistedBrowserSession(raw);
+  assert.ok(restored);
+  assert.equal(restored.activeTabId, 'claude-2');
+  assert.equal(restored.layoutMode, 'top_tabs');
+  assert.equal(restored.tabOrder.includes('claude-2'), true);
+  assert.equal(restored.tabs['claude-2'].customLabel, 'Claude #2 (Work)');
+  assert.equal(
+    getCurrentTabUrl(restored.tabs['claude-2']),
+    'https://claude.ai/chat/hop-session-42'
+  );
+  assert.equal(restored.tabs['claude-2'].isDesktopMode, true);
+  assert.equal(restored.tabs['claude-2'].activeChainId, 'chain_100');
+  assert.equal(restored.tabs['claude-2'].nextHopNumber, 2);
+  assert.ok(restored.tabs['claude-2'].previousHandoffBrief?.includes('Build relay'));
+});
+
+test('switching tabs persists active chats, drafts, and mount count with zero reloads', () => {
+  let state = createInitialBrowserState();
+  state = updateTabDraft(state, 'chatgpt-1', 'Unsent prompt draft');
+  state = sendTabMessage(state, 'chatgpt-1', 'Hello from ChatGPT tab');
+  state = updateTabDraft(state, 'chatgpt-1', 'Follow-up draft');
+
+  state = selectBrowserTab(state, 'claude-1');
+  assert.equal(state.activeTabId, 'claude-1');
+  assert.equal(state.tabs['claude-1'].isInitialized, true);
+  assert.equal(state.tabs['claude-1'].mountCount, 1);
+  assert.equal(state.tabs['claude-1'].reloadCount, 0);
+
+  state = sendTabMessage(state, 'claude-1', 'Review Kotlin WebViewPool');
+
+  state = selectBrowserTab(state, 'chatgpt-1');
+  assert.equal(state.activeTabId, 'chatgpt-1');
+  assert.equal(state.tabs['chatgpt-1'].mountCount, 1);
+  assert.equal(state.tabs['chatgpt-1'].reloadCount, 0);
+  assert.equal(state.tabs['chatgpt-1'].draftPrompt, 'Follow-up draft');
+  assert.equal(state.tabs['chatgpt-1'].messages.length, 2);
+
+  state = reloadTab(state, 'chatgpt-1');
+  assert.equal(state.tabs['chatgpt-1'].reloadCount, 1);
+  assert.equal(state.tabs['claude-1'].reloadCount, 0);
+});
+
+test('per-tab Back and Forward history work independently across tabs', () => {
+  let state = createInitialBrowserState();
+  state = navigateTab(state, 'gemini-1', 'https://gemini.google.com/app/abc123', 'Gemini Chat');
+  assert.equal(getCurrentTabUrl(state.tabs['gemini-1']), 'https://gemini.google.com/app/abc123');
+
+  state = goBackTab(state, 'gemini-1');
+  assert.equal(getCurrentTabUrl(state.tabs['gemini-1']), 'https://gemini.google.com');
+
+  state = goForwardTab(state, 'gemini-1');
+  assert.equal(getCurrentTabUrl(state.tabs['gemini-1']), 'https://gemini.google.com/app/abc123');
+});
+
+test('multi-hop relay chain merges previous handoff brief with new transcript turns losslessly', async () => {
+  const hop1Brief = [
+    '## 1. Core Objective & Current Goal',
+    '- Build persistent Kotlin WebViewPool.kt and SessionIsolationManager.kt',
+    '',
+    '## 2. Locked Decisions & Constraints',
+    '- Must preserve CookieManager partitioning across slots.',
+    '',
+    '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+    '- Referenced files, classes, & URLs: `SessionIsolationManager.kt`, `WebViewPool.kt`',
+    '',
+    '## 4. Unresolved Bugs / Edge Cases',
+    '- Verify blob: URL download bridge on Android 10+.',
+    '',
+    '## 5. Immediate Next Action',
+    'Continue on Claude #2.',
+  ].join('\n');
+
+  const hop2Transcript = `## User\n\nAdd SessionStateRepository.kt for DataStore persistence.\n\n---\n\n## Claude #2\n\n\`\`\`kotlin\nclass SessionStateRepository(context: Context)\n\`\`\``;
+
+  const combined = buildCombinedChainInput({
+    markdown: hop2Transcript,
+    previousHandoffBrief: hop1Brief,
+    chainId: 'chain_alpha',
+    hopNumber: 2,
+  });
+  assert.ok(combined.includes('PREVIOUS HANDOFF BRIEF (CHAIN chain_alpha · HOP 1)'));
+  assert.ok(combined.includes('NEW CONVERSATION TURNS (HOP 2)'));
+
+  const res = await compressTranscriptWithSettings({
+    markdown: hop2Transcript,
+    providerLabel: 'Claude #2',
+    sourceUrl: 'https://claude.ai/chat/2',
+    settings: DEFAULT_COMPRESSION_SETTINGS,
+    previousHandoffBrief: hop1Brief,
+    chainId: 'chain_alpha',
+    hopNumber: 2,
+  });
+
+  // Hop #2 must preserve Hop #1 identifiers & decisions alongside Hop #2 turns
+  assert.ok(res.handoffBriefText.includes('SessionIsolationManager.kt'));
+  assert.ok(res.handoffBriefText.includes('SessionStateRepository.kt'));
+  assert.ok(res.handoffBriefText.includes('Verify blob: URL download bridge'));
+  assert.ok(res.handoffBriefText.includes('Hop #2'));
+});
+
+test('scraper_profiles.json parses all 4 AI providers with quotaTriggers, inputSelectors, and fileInputSelector', () => {
+  const jsonPath = path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json');
+  const raw = fs.readFileSync(jsonPath, 'utf-8');
+  const config = parseScraperConfigJson(raw);
+  assert.equal(config.profiles.length, 4);
+
+  const chatgpt = resolveScraperProfile(config, 'chatgpt', 'https://chatgpt.com');
+  const claude = resolveScraperProfile(config, 'claude', 'https://claude.ai');
+  const gemini = resolveScraperProfile(config, 'gemini', 'https://gemini.google.com');
+  const deepseek = resolveScraperProfile(config, 'deepseek', 'https://chat.deepseek.com');
+
+  assert.ok(chatgpt.inputSelectors.includes('#prompt-textarea'));
+  assert.ok(claude.inputSelectors.includes("div.ProseMirror[contenteditable='true']"));
+  assert.ok(gemini.inputSelectors.includes("rich-textarea div[contenteditable='true']"));
+  assert.ok(deepseek.inputSelectors.includes('textarea#chat-input'));
+  assert.equal(claude.fileInputSelector, "input[type='file']");
+
+  assert.ok(gemini.quotaTriggers.textPatterns.includes("You've reached your limit"));
+  assert.ok(deepseek.quotaTriggers.bannerSelectors.length >= 2);
+});
+
+test('quota detector ignores chat message prose and enforces cooldown window', () => {
+  assert.equal(
+    matchQuotaPattern('Error: Message cap reached for GPT-4o', DEFAULT_QUOTA_TRIGGERS.textPatterns),
+    'Message cap reached'
+  );
+
+  const chatDiscussion = evaluateQuotaCandidates({
+    candidates: [
+      {
+        text: "Let's discuss why 'You've reached your limit' and 'quota exceeded' happen.",
+        isInsideChatMessage: true,
+        matchesBannerSelector: false,
+      },
+    ],
+    triggers: DEFAULT_QUOTA_TRIGGERS,
+    nowMs: 100_000,
+    lastTriggeredAtMs: 0,
+  });
+  assert.equal(chatDiscussion.triggered, false);
+
+  const firstAlert = evaluateQuotaCandidates({
+    candidates: [
+      {
+        text: "You've reached your limit. Please try again later.",
+        isInsideChatMessage: false,
+        matchesBannerSelector: true,
+      },
+    ],
+    triggers: DEFAULT_QUOTA_TRIGGERS,
+    nowMs: 100_000,
+    lastTriggeredAtMs: 0,
+  });
+  assert.equal(firstAlert.triggered, true);
+  assert.equal(firstAlert.reason, "You've reached your limit");
+
+  const withinCooldown = evaluateQuotaCandidates({
+    candidates: [
+      {
+        text: 'Too many requests',
+        isInsideChatMessage: false,
+        matchesBannerSelector: true,
+      },
+    ],
+    triggers: DEFAULT_QUOTA_TRIGGERS,
+    nowMs: 110_000,
+    lastTriggeredAtMs: 100_000,
+  });
+  assert.equal(withinCooldown.triggered, false);
+});
+
+test('transcriptExtractor formats chronological messages and triple-backtick code blocks', () => {
+  const ts = Date.UTC(2026, 10, 24, 17, 14, 44);
+  const fileName = buildTimestampFilename(ts);
+  assert.match(fileName, /^chat_transcript_\d{8}_\d{6}\.md$/);
+
+  const md = formatTranscriptMarkdown({
+    providerLabel: 'DeepSeek',
+    sourceUrl: 'https://chat.deepseek.com/a/chat/s/1',
+    pageTitle: 'DeepSeek Session',
+    timestampMs: ts,
+    messages: [
+      {
+        role: 'user',
+        segments: [{ type: 'text', language: '', content: 'Show Room entity syntax.' }],
+      },
+      {
+        role: 'assistant',
+        segments: [
+          { type: 'text', language: '', content: 'Use @Entity as follows:' },
+          {
+            type: 'code',
+            language: 'kotlin',
+            content: '@Entity(tableName = "chat_transcripts")\ndata class ChatTranscriptEntity(val id: Long)',
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.ok(md.includes('## User'));
+  assert.ok(md.includes('## DeepSeek'));
+  assert.ok(md.includes('```kotlin\n@Entity(tableName = "chat_transcripts")'));
+  assert.ok(md.indexOf('## User') < md.indexOf('## DeepSeek'));
+});
+
+test('compressionEngine enforces strict 5-section Zero-Information-Loss prompt and map-reduce chunking', async () => {
+  for (const heading of HANDOFF_SECTION_HEADERS) {
+    assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes(heading), `Missing heading: ${heading}`);
+  }
+
+  const ts = Date.UTC(2026, 10, 24, 17, 14, 44);
+  assert.match(buildHandoffFilename(ts), /^handoff_brief_\d{8}_\d{6}\.txt$/);
+
+  const longTranscript = Array.from({ length: 6 }, (_, i) =>
+    `## User\n\nStep ${i}: implement CompressionService.kt and ChatTranscriptEntity.kt\n\n---\n\n## ChatGPT\n\n\`\`\`kotlin\nval chunk${i} = "preserved_symbol_${i}"\n\`\`\``
+  ).join('\n---\n');
+
+  const chunks = splitMarkdownIntoChunks(longTranscript, 500);
+  assert.ok(chunks.length > 1, 'Expected transcript to split into multiple chunks');
+
+  const result = await compressTranscriptWithSettings({
+    markdown: longTranscript,
+    providerLabel: 'ChatGPT',
+    sourceUrl: 'https://chatgpt.com',
+    settings: {
+      ...DEFAULT_COMPRESSION_SETTINGS,
+      chunkSizeChars: 500,
+    },
+  });
+
+  assert.equal(result.usedMapReduce, true);
+  assert.equal(result.chunkCount, chunks.length);
+  for (const heading of HANDOFF_SECTION_HEADERS) {
+    assert.ok(result.handoffBriefText.includes(heading), `Brief missing ${heading}`);
+  }
+  assert.ok(result.handoffBriefText.includes('CompressionService.kt'));
+});
+
+test('startFreshChatTab and attachFileToTab update target tab history and file attachments cleanly', () => {
+  let state = createInitialBrowserState();
+  state = startFreshChatTab(state, 'claude-1');
+  assert.equal(state.activeTabId, 'claude-1');
+  assert.equal(getCurrentTabUrl(state.tabs['claude-1']), 'https://claude.ai/new');
+  assert.equal(state.tabs['claude-1'].mountCount, 1);
+
+  state = attachFileToTab(state, 'claude-1', 'chat_transcript_20261124_120000.md');
+  assert.equal(state.tabs['claude-1'].attachedFileName, 'chat_transcript_20261124_120000.md');
+
+  state = sendTabMessage(state, 'claude-1', 'Continue from brief');
+  assert.equal(state.tabs['claude-1'].attachedFileName, null);
+  assert.ok(state.tabs['claude-1'].messages[1].text.includes('chat_transcript_20261124_120000.md'));
+});
+
+test('handoffInjector builds wrapper prompt, FileProvider URI, and dispatches input/change/keyup events without submit', () => {
+  const uri = buildRawFileProviderUri('/data/user/0/com.multiai.browser/files/transcripts/chat_transcript_20261124_120000.md');
+  assert.equal(
+    uri,
+    'content://com.multiai.browser.fileprovider/transcripts/chat_transcript_20261124_120000.md'
+  );
+
+  const briefOnly = buildTransferPrompt({
+    handoffBriefContent: '## 1. Core Objective & Current Goal\nPort browser.',
+    sourceProviderLabel: 'ChatGPT',
+    rawTranscriptFileName: 'chat_transcript_20261124_120000.md',
+    attachRawMd: false,
+  });
+  assert.ok(briefOnly.includes('Brief-Only Mode'));
+  assert.equal(briefOnly.includes('chat_transcript_20261124_120000.md'), false);
+
+  const wrapped = buildTransferPrompt({
+    handoffBriefContent: '## 1. Core Objective & Current Goal\nPort browser.',
+    sourceProviderLabel: 'ChatGPT',
+    rawTranscriptFileName: 'chat_transcript_20261124_120000.md',
+    attachRawMd: true,
+  });
+  assert.ok(wrapped.includes('transferred from ChatGPT'));
+  assert.ok(wrapped.includes('chat_transcript_20261124_120000.md'));
+  assert.ok(wrapped.includes('## 1. Core Objective & Current Goal'));
+
+  const jsonPath = path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json');
+  const config = parseScraperConfigJson(fs.readFileSync(jsonPath, 'utf-8'));
+  const claudeProfile = resolveScraperProfile(config, 'claude');
+
+  const dispatchedEvents: string[] = [];
+  const fakeProseMirror = {
+    tagName: 'DIV',
+    textContent: '',
+    disabled: false,
+    dispatchEvent(evt: Event) {
+      dispatchedEvents.push(evt.type);
+      return true;
+    },
+  };
+  const fakeContainer = {
+    ownerDocument: null,
+    querySelector(selector: string) {
+      return selector === "div.ProseMirror[contenteditable='true']"
+        ? fakeProseMirror
+        : null;
+    },
+  } as unknown as Element;
+
+  assert.equal(isPromptInputReadyInDom(fakeContainer, claudeProfile), true);
+  const res = injectPromptIntoDomContainer({
+    container: fakeContainer,
+    profile: claudeProfile,
+    promptText: wrapped,
+  });
+
+  assert.equal(res.injected, true);
+  assert.equal(res.matchedSelector, "div.ProseMirror[contenteditable='true']");
+  assert.equal(fakeProseMirror.textContent, wrapped);
+  assert.deepEqual(dispatchedEvents, ['input', 'change', 'keyup']);
+});
+
+test('longChatThreshold watcher parses 25k default, triggers once over threshold, and respects cooldown', () => {
+  const jsonPath = path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json');
+  const config = parseScraperConfigJson(fs.readFileSync(jsonPath, 'utf-8'));
+  for (const profile of config.profiles) {
+    assert.equal(profile.quotaTriggers.longChatThresholdChars, 25_000);
+  }
+
+  const below = evaluateLongChatThreshold({
+    charCount: 12_400,
+    thresholdChars: 25_000,
+    nowMs: 100_000,
+    lastTriggeredAtMs: 0,
+    cooldownMs: 30_000,
+  });
+  assert.equal(below.triggered, false);
+
+  const above = evaluateLongChatThreshold({
+    charCount: 26_150,
+    thresholdChars: 25_000,
+    nowMs: 100_000,
+    lastTriggeredAtMs: 0,
+    cooldownMs: 30_000,
+  });
+  assert.equal(above.triggered, true);
+  assert.equal(above.charCount, 26_150);
+
+  const initial = createInitialBrowserState();
+  const longState = injectSimulatedLongChatMessages(initial, 'chatgpt-1', 26_000);
+  const totalSimulatedChars = longState.tabs['chatgpt-1'].messages.reduce(
+    (sum, m) =>
+      sum + m.text.length + (m.codeBlocks?.reduce((c, b) => c + b.code.length, 0) ?? 0),
+    0
+  );
+  assert.ok(totalSimulatedChars >= 26_000);
+});
+
+test('zipBuilder produces valid PKZIP binary signatures', () => {
+  const bytes = buildZipBytes([
+    { path: 'settings.gradle.kts', content: 'rootProject.name = "MultiAiBrowser"\n' },
+    { path: 'app/src/main/MainActivity.kt', content: 'class MainActivity {}' },
+  ]);
+  assert.equal(bytes[0], 0x50);
+  assert.equal(bytes[1], 0x4b);
+  assert.equal(bytes[2], 0x03);
+  assert.equal(bytes[3], 0x04);
+  assert.ok(bytes.length > 100);
+});
+
+test('Topic Workspaces decouple topics from account slots, restore URLs/slots on switch, and sync on transfer', () => {
+  let state = createInitialBrowserState();
+  assert.equal(getActiveTopicWorkspace(state).title, 'Topic A');
+
+  // Topic A works on chatgpt-1 with a specific URL
+  state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/c/topic-a-thread', 'Topic A Chat');
+
+  // Create Topic B on claude-1
+  const created = createTopicWorkspace(state, 'Topic B', 'claude-1');
+  state = created.nextState;
+  assert.equal(state.activeTopicId, created.createdTopicId);
+  assert.equal(state.activeTabId, 'claude-1');
+  state = navigateTab(state, 'claude-1', 'https://claude.ai/chat/topic-b-thread', 'Topic B Chat');
+
+  // Switch back to Topic A -> restores chatgpt-1 and Topic A URL
+  state = switchTopicWorkspace(state, 'topic-a');
+  assert.equal(state.activeTopicId, 'topic-a');
+  assert.equal(state.activeTabId, 'chatgpt-1');
+  assert.equal(getCurrentTabUrl(state.tabs['chatgpt-1']), 'https://chatgpt.com/c/topic-a-thread');
+
+  // Transfer Topic A to gemini-1 Hop #2 -> Topic A records new activeAccountSlotId, hopCount, and URL
+  state = selectBrowserTab(state, 'gemini-1');
+  state = startFreshChatTab(state, 'gemini-1');
+  state = assignRelayChainToTab(
+    state,
+    'gemini-1',
+    'chain_topic_a',
+    2,
+    '## 1. Core Objective & Current Goal\n- Topic A brief'
+  );
+  state = syncActiveTopicOnTransfer(state, {
+    targetTabId: 'gemini-1',
+    targetUrl: getCurrentTabUrl(state.tabs['gemini-1']),
+    chainId: 'chain_topic_a',
+    hopCount: 2,
+    latestHandoffBrief: '## 1. Core Objective & Current Goal\n- Topic A brief',
+    rawTranscriptPath: '/data/user/0/com.multiai.browser/files/transcripts/chat_a.md',
+  });
+
+  // Switch to Topic B, then back to Topic A -> lands on gemini-1 Hop #2
+  state = switchTopicWorkspace(state, created.createdTopicId);
+  assert.equal(state.activeTabId, 'claude-1');
+  assert.equal(getCurrentTabUrl(state.tabs['claude-1']), 'https://claude.ai/chat/topic-b-thread');
+
+  state = switchTopicWorkspace(state, 'topic-a');
+  assert.equal(state.activeTabId, 'gemini-1');
+  assert.equal(getActiveTopicWorkspace(state).hopCount, 2);
+  assert.equal(getActiveTopicWorkspace(state).activeAccountSlotId, 'gemini-1');
+
+  // Persistence round-trip preserves all topic workspaces
+  const restored = parsePersistedBrowserSession(serializeBrowserSession(state));
+  assert.ok(restored);
+  assert.equal(restored.topics.length, 2);
+  assert.equal(restored.topics[0].hopCount, 2);
+  assert.equal(restored.topics[0].activeAccountSlotId, 'gemini-1');
+});
+
+test('Zero-dependency summarization modes default to web_tab and run offline deterministic local compressor cleanly', async () => {
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizationMode, 'web_tab');
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizerTabId, 'deepseek-1');
+
+  let invokedTabId = '';
+  const webTabResult = await compressTranscriptWithSettings({
+    markdown: '## User\n\nFix `WebViewPool.kt` LRU eviction.\n\n---\n\n## ChatGPT\n\n```kotlin\nval maxPool = 2\n```',
+    providerLabel: 'ChatGPT #1',
+    sourceUrl: 'https://chatgpt.com',
+    settings: DEFAULT_COMPRESSION_SETTINGS,
+    webTabSummarize: async (tabId) => {
+      invokedTabId = tabId;
+      return [
+        '## 1. Core Objective & Current Goal',
+        '- Fix WebViewPool.kt LRU eviction',
+        '## 2. Locked Decisions & Constraints',
+        '- Keep MAX_ACTIVE_WEBVIEWS = 2',
+        '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+        '- `WebViewPool.kt`',
+        '## 4. Unresolved Bugs / Edge Cases',
+        '- None',
+        '## 5. Immediate Next Action',
+        'Verify LRU restoration.',
+      ].join('\n');
+    },
+  });
+  assert.equal(invokedTabId, 'deepseek-1');
+  assert.equal(webTabResult.compressionMode, 'web-tab-summarizer');
+
+  // Instant Local Deterministic Mode (<50ms, zero network): preserves 100% code blocks, file paths, all user prompts, final 4 assistant turns
+  const multiTurnTranscript = [
+    '## User\n\nPrompt 1: inspect TopicEntity.kt\n\n---\n\n## Claude\n\nAssistant 1 early reply',
+    '## User\n\nPrompt 2: inspect TopicDao.kt\n\n---\n\n## Claude\n\nAssistant 2 reply',
+    '## User\n\nPrompt 3: check BrowserDatabase.kt\n\n---\n\n## Claude\n\nAssistant 3 reply',
+    '## User\n\nPrompt 4: wire CompressionService.kt\n\n---\n\n## Claude\n\nAssistant 4 reply',
+    '## User\n\nPrompt 5: verify WebViewPool.kt\n\n---\n\n## Claude\n\nAssistant 5 latest reply\n\n```kotlin\nconst val MAX_ACTIVE_WEBVIEWS = 2\n```',
+  ].join('\n---\n');
+
+  const localResult = await compressTranscriptWithSettings({
+    markdown: multiTurnTranscript,
+    providerLabel: 'Claude #1',
+    sourceUrl: 'https://claude.ai/chat/99',
+    settings: {
+      ...DEFAULT_COMPRESSION_SETTINGS,
+      summarizationMode: 'local_deterministic',
+    },
+  });
+
+  assert.equal(localResult.compressionMode, 'local-deterministic');
+  for (let i = 1; i <= 5; i += 1) {
+    assert.ok(localResult.handoffBriefText.includes(`Prompt ${i}:`), `Missing Prompt ${i}`);
+  }
+  assert.equal(localResult.handoffBriefText.includes('Assistant 1 early reply'), false);
+  for (let i = 2; i <= 5; i += 1) {
+    assert.ok(localResult.handoffBriefText.includes(`Assistant ${i}`), `Missing final Assistant ${i}`);
+  }
+  assert.ok(localResult.handoffBriefText.includes('const val MAX_ACTIVE_WEBVIEWS = 2'));
+  assert.ok(localResult.handoffBriefText.includes('TopicEntity.kt'));
+  assert.ok(localResult.handoffBriefText.includes('WebViewPool.kt'));
+});
+
+test('LRU WebView Pool caps active WebViews at 2, preserves evicted URL & auth, and restores seamlessly', () => {
+  assert.equal(MAX_ACTIVE_WEBVIEWS, 2);
+  let state = createInitialBrowserState();
+  assert.deepEqual(state.lruActiveTabIds, ['chatgpt-1']);
+
+  // Sign in & navigate chatgpt-1
+  state = triggerGoogleOAuthFlow(state, 'chatgpt-1', 'user1@example.com');
+  state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/c/persisted-1', 'Persisted 1');
+
+  // Switch to claude-1 -> pool has 2 active WebViews
+  state = selectBrowserTab(state, 'claude-1');
+  assert.deepEqual(state.lruActiveTabIds, ['chatgpt-1', 'claude-1']);
+  assert.equal(state.tabs['chatgpt-1'].isInitialized, true);
+  assert.equal(state.tabs['claude-1'].isInitialized, true);
+  assert.equal(state.evictedCount, 0);
+
+  // Switch to gemini-1 (3rd slot) -> oldest (chatgpt-1) is evicted from RAM while URL & auth stay intact
+  state = selectBrowserTab(state, 'gemini-1');
+  assert.equal(state.lruActiveTabIds.length, 2);
+  assert.deepEqual(state.lruActiveTabIds, ['claude-1', 'gemini-1']);
+  assert.equal(state.tabs['chatgpt-1'].isInitialized, false);
+  assert.equal(state.evictedCount, 1);
+  assert.equal(getCurrentTabUrl(state.tabs['chatgpt-1']), 'https://chatgpt.com/c/persisted-1');
+  assert.equal(state.tabs['chatgpt-1'].signedInAccount, 'user1@example.com');
+
+  // Background Web-Tab touch protects active source tab (gemini-1) and caps pool at 2
+  state = touchLruPoolForBackgroundTab(state, 'deepseek-1', 'gemini-1');
+  assert.equal(state.lruActiveTabIds.length, 2);
+  assert.ok(state.lruActiveTabIds.includes('gemini-1'));
+  assert.ok(state.lruActiveTabIds.includes('deepseek-1'));
+  assert.equal(state.tabs['claude-1'].isInitialized, false);
+
+  // Switch back to chatgpt-1 -> re-initializes cleanly at saved URL & auth partition
+  state = selectBrowserTab(state, 'chatgpt-1');
+  assert.equal(state.tabs['chatgpt-1'].isInitialized, true);
+  assert.equal(state.tabs['chatgpt-1'].mountCount, 2);
+  assert.equal(getCurrentTabUrl(state.tabs['chatgpt-1']), 'https://chatgpt.com/c/persisted-1');
+  assert.equal(state.tabs['chatgpt-1'].signedInAccount, 'user1@example.com');
+});
+
+test('Quota-aware transfer toggle defaults OFF for strict-quota Claude and only auto-suggests ON under 12k chars', () => {
+  assert.equal(RAW_MD_AUTO_SUGGEST_CHAR_LIMIT, 12_000);
+  assert.equal(isStrictQuotaProvider('claude'), true);
+  assert.equal(isStrictQuotaProvider('gemini'), false);
+
+  // Strict-quota providers like Claude ALWAYS default OFF even on short transcripts
+  assert.equal(shouldDefaultAttachRawMd(4_200, true), false);
+  assert.equal(shouldDefaultAttachRawMd(18_000, true), false);
+
+  // Non-strict targets auto-suggest ON only when < 12,000 chars
+  assert.equal(shouldDefaultAttachRawMd(4_200, false), true);
+  assert.equal(shouldDefaultAttachRawMd(11_999, false), true);
+  assert.equal(shouldDefaultAttachRawMd(12_000, false), false);
+  assert.equal(shouldDefaultAttachRawMd(26_000, false), false);
+  assert.equal(shouldDefaultAttachRawMd(0, false), false);
+});
+
+test('Self-Sufficient State Snapshot prompt & local compiler strip pleasantries while keeping code, schemas, and constraints verbatim', () => {
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('Self-Sufficient State Snapshot'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('STRIP all conversational pleasantries'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('active code snippet'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('exact file path'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('data schema'));
+
+  const transcript = [
+    '## User\n\nImplement TopicEntity schema in app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt. Must never drop activeChainId.',
+    '## Claude #1\n\nSure! Happy to help! Here is the Room schema:\n\n```kotlin\n@Entity(tableName = "topics")\ndata class TopicEntity(val topicId: String, val activeChainId: String?)\n```',
+  ].join('\n---\n');
+
+  const brief = buildDeterministicHandoffBrief({
+    markdown: transcript,
+    providerLabel: 'Claude #1',
+    sourceUrl: 'https://claude.ai/chat/101',
+    chunkCount: 1,
+    modelName: 'instant-local-offline',
+  });
+
+  assert.equal(brief.includes('Sure!'), false);
+  assert.equal(brief.includes('Happy to help!'), false);
+  assert.ok(brief.includes('app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt'));
+  assert.ok(brief.includes('@Entity(tableName = "topics")'));
+  assert.ok(brief.includes('Must never drop activeChainId'));
+});
+
+test('Account Cooldown Timers mark 5h countdown, format remaining time, persist across reload, and clear cleanly', () => {
+  const baseNow = 1_700_000_000_000;
+  let state = createInitialBrowserState();
+  assert.equal(formatCooldownRemaining(null, baseNow), null);
+
+  state = markTabCooldown(state, 'claude-1', FIVE_HOURS_MS, baseNow);
+  assert.equal(
+    state.tabs['claude-1'].cooldownUntilEpochMs,
+    baseNow + FIVE_HOURS_MS
+  );
+  assert.equal(
+    formatCooldownRemaining(state.tabs['claude-1'].cooldownUntilEpochMs, baseNow + 60_000),
+    '4h 59m'
+  );
+  assert.equal(
+    formatCooldownRemaining(state.tabs['claude-1'].cooldownUntilEpochMs, baseNow + FIVE_HOURS_MS + 1000),
+    null
+  );
+
+  // Round-trip via session serializer preserves active cooldown timestamp
+  const restored = parsePersistedBrowserSession(serializeBrowserSession(state));
+  assert.ok(restored);
+  assert.equal(
+    restored.tabs['claude-1'].cooldownUntilEpochMs,
+    baseNow + FIVE_HOURS_MS
+  );
+
+  state = clearTabCooldown(state, 'claude-1');
+  assert.equal(state.tabs['claude-1'].cooldownUntilEpochMs, null);
+  assert.equal(formatCooldownRemaining(state.tabs['claude-1'].cooldownUntilEpochMs, baseNow), null);
+});
+
+test('Live scraper_profiles.json parser rejects malformed JSON and accepts customized CSS selectors', () => {
+  assert.throws(() => parseScraperConfigJson('{not valid json'), SyntaxError);
+  assert.throws(() => parseScraperConfigJson('{"version":1,"profiles":[]}'), /non-empty profiles array/);
+
+  const customJson = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'),
+    'utf-8'
+  ).replace('[data-message-author-role=\'user\']', '.custom-user-bubble');
+  const parsed = parseScraperConfigJson(customJson);
+  const chatgpt = resolveScraperProfile(parsed, 'chatgpt');
+  assert.ok(chatgpt.userMessageSelector.includes('.custom-user-bubble'));
+});
+
+test('Universal heuristic <main> fallback scraper extracts conversation turns and <pre><code> when selectors fail', () => {
+  interface FakeNode {
+    nodeType: number;
+    nodeValue?: string;
+    tagName?: string;
+    className?: string;
+    attrs: Record<string, string>;
+    parent: FakeNode | null;
+    childNodes: FakeNode[];
+    docOrder: number;
+  }
+
+  let orderCounter = 0;
+  const makeNode = (
+    nodeType: number,
+    opts: {
+      tagName?: string;
+      text?: string;
+      attrs?: Record<string, string>;
+      className?: string;
+      children?: FakeNode[];
+    }
+  ): FakeNode => {
+    const node: FakeNode = {
+      nodeType,
+      nodeValue: nodeType === 3 ? (opts.text ?? '') : undefined,
+      tagName: opts.tagName,
+      className: opts.className ?? opts.attrs?.class ?? '',
+      attrs: opts.attrs ?? {},
+      parent: null,
+      childNodes: opts.children ?? [],
+      docOrder: orderCounter++,
+    };
+    for (const c of node.childNodes) {
+      c.parent = node;
+    }
+    return node;
+  };
+
+  const text = (v: string) => makeNode(3, { text: v });
+  const el = (
+    tagName: string,
+    attrs: Record<string, string>,
+    children: FakeNode[]
+  ) => makeNode(1, { tagName: tagName.toUpperCase(), attrs, children });
+
+  const matchesSimpleSelector = (n: FakeNode, sel: string): boolean => {
+    const trimmed = sel.trim();
+    if (!trimmed || n.nodeType !== 1) return false;
+    const tag = (n.tagName ?? '').toLowerCase();
+    if (trimmed === 'main') return tag === 'main';
+    if (trimmed === 'code') return tag === 'code';
+    if (trimmed === 'pre') return tag === 'pre';
+    if (trimmed === 'pre code') return tag === 'code' && n.parent?.tagName?.toLowerCase() === 'pre';
+    if (trimmed === "[role='alert']") return n.attrs.role === 'alert';
+    if (trimmed === "[contenteditable='true']") return n.attrs.contenteditable === 'true';
+    if (/^[a-z0-9]+$/.test(trimmed)) return tag === trimmed;
+    return false;
+  };
+
+  const wrapElement = (node: FakeNode): Element => {
+    const collectText = (cur: FakeNode): string => {
+      if (cur.nodeType === 3) return cur.nodeValue ?? '';
+      return cur.childNodes.map(collectText).join('');
+    };
+    const walkDescendants = (cur: FakeNode, acc: FakeNode[]) => {
+      for (const c of cur.childNodes) {
+        if (c.nodeType === 1) {
+          acc.push(c);
+          walkDescendants(c, acc);
+        }
+      }
+    };
+    const matchSelectorList = (cur: FakeNode, selectorList: string): boolean =>
+      selectorList.split(',').some((s) => matchesSimpleSelector(cur, s));
+
+    const api = {
+      get nodeType() {
+        return node.nodeType;
+      },
+      get nodeValue() {
+        return node.nodeValue ?? null;
+      },
+      get tagName() {
+        return node.tagName ?? 'DIV';
+      },
+      get className() {
+        return node.className ?? '';
+      },
+      get textContent() {
+        return collectText(node);
+      },
+      get childNodes() {
+        return node.childNodes.map((c) => wrapElement(c));
+      },
+      getAttribute(name: string) {
+        return node.attrs[name] ?? null;
+      },
+      hasAttribute(name: string) {
+        return Object.prototype.hasOwnProperty.call(node.attrs, name);
+      },
+      closest(selectorList: string) {
+        let cur: FakeNode | null = node;
+        while (cur) {
+          if (matchSelectorList(cur, selectorList)) return wrapElement(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      matches(selectorList: string) {
+        return matchSelectorList(node, selectorList);
+      },
+      contains(other: unknown) {
+        const target = (other as { __raw?: FakeNode })?.__raw;
+        let cur: FakeNode | null | undefined = target;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parent;
+        }
+        return false;
+      },
+      compareDocumentPosition(other: unknown) {
+        const target = (other as { __raw?: FakeNode })?.__raw;
+        if (!target) return 0;
+        return node.docOrder < target.docOrder ? 4 : node.docOrder > target.docOrder ? 2 : 0;
+      },
+      querySelector(selectorList: string) {
+        const desc: FakeNode[] = [];
+        walkDescendants(node, desc);
+        const found = desc.find((d) => matchSelectorList(d, selectorList));
+        return found ? wrapElement(found) : null;
+      },
+      querySelectorAll(selectorList: string) {
+        const desc: FakeNode[] = [];
+        walkDescendants(node, desc);
+        return desc.filter((d) => matchSelectorList(d, selectorList)).map(wrapElement);
+      },
+      cloneNode() {
+        return api;
+      },
+      remove() {
+        // no-op for clean mock tree
+      },
+      __raw: node,
+    };
+    return api as unknown as Element;
+  };
+
+  const root = el('div', {}, [
+    el('nav', {}, [el('p', {}, [text('Sidebar navigation link history')])]),
+    el('main', {}, [
+      el('div', { hidden: '' }, [text('Hidden banner should not be scraped')]),
+      el('article', { 'data-author': 'user' }, [
+        el('p', {}, [text('How do I fix broken WebView selectors without rebuilding?')]),
+      ]),
+      el('article', { 'data-author': 'assistant' }, [
+        el('p', {}, [text('Use ScraperConfigRepository override in filesDir:')]),
+        el('pre', {}, [
+          el('code', { class: 'language-kotlin' }, [
+            text('val file = File(context.filesDir, "scraper_profiles.json")'),
+          ]),
+        ]),
+      ]),
+    ]),
+  ]);
+
+  const brokenProfile = {
+    providerId: 'claude' as const,
+    displayName: 'Claude',
+    hostPatterns: ['claude.ai'],
+    messageTurnSelector: '.broken-nonexistent-turn',
+    userMessageSelector: '.broken-nonexistent-user',
+    assistantMessageSelector: '.broken-nonexistent-assistant',
+    codeBlockSelector: 'pre code',
+    stripSelectors: [],
+    inputSelectors: ['textarea'],
+    fileInputSelector: null,
+    quotaTriggers: DEFAULT_QUOTA_TRIGGERS,
+  };
+
+  const record = extractTranscriptFromDomContainer({
+    container: wrapElement(root),
+    profile: brokenProfile,
+    sourceUrl: 'https://claude.ai/chat/fallback',
+    pageTitle: 'Fallback Test',
+    timestampMs: Date.UTC(2026, 10, 25, 12, 0, 0),
+  });
+
+  assert.equal(record.usedHeuristicFallback, true);
+  assert.equal(record.messageCount, 2);
+  assert.equal(record.codeBlockCount, 1);
+  assert.equal(record.markdownContent.includes('Sidebar navigation link history'), false);
+  assert.equal(record.markdownContent.includes('Hidden banner should not be scraped'), false);
+  assert.ok(record.markdownContent.includes('How do I fix broken WebView selectors without rebuilding?'));
+  assert.ok(record.markdownContent.includes('```kotlin\nval file = File(context.filesDir, "scraper_profiles.json")\n```'));
+});
+
+test('WebView error recovery tracks connectionError and clears automatically on reload or navigation', () => {
+  let state = createInitialBrowserState();
+  state = setTabConnectionError(state, 'chatgpt-1', {
+    failingUrl: 'https://chatgpt.com',
+    errorCode: -2,
+    description: 'ERR_INTERNET_DISCONNECTED',
+  });
+  assert.equal(state.tabs['chatgpt-1'].connectionError?.errorCode, -2);
+
+  state = reloadTab(state, 'chatgpt-1');
+  assert.equal(state.tabs['chatgpt-1'].connectionError, null);
+  assert.equal(state.tabs['chatgpt-1'].reloadCount, 1);
+
+  state = setTabConnectionError(state, 'chatgpt-1', {
+    failingUrl: 'https://chatgpt.com',
+    errorCode: -6,
+    description: 'ERR_CONNECTION_REFUSED',
+  });
+  state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/new', 'ChatGPT Home');
+  assert.equal(state.tabs['chatgpt-1'].connectionError, null);
+});
+

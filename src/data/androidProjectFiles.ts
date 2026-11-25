@@ -1,0 +1,374 @@
+import settingsGradle from '../../settings.gradle.kts?raw';
+import rootBuildGradle from '../../build.gradle.kts?raw';
+import gradleProperties from '../../gradle.properties?raw';
+import libsVersionsToml from '../../gradle/libs.versions.toml?raw';
+import appBuildGradle from '../../app/build.gradle.kts?raw';
+import proguardRules from '../../app/proguard-rules.pro?raw';
+import androidManifest from '../../app/src/main/AndroidManifest.xml?raw';
+import scraperProfilesJson from '../../app/src/main/assets/scraper_profiles.json?raw';
+import stringsXml from '../../app/src/main/res/values/strings.xml?raw';
+import themesXml from '../../app/src/main/res/values/themes.xml?raw';
+import aiTabKt from '../../app/src/main/java/com/multiai/browser/model/AiTab.kt?raw';
+import quotaDetectorBridgeKt from '../../app/src/main/java/com/multiai/browser/webview/QuotaDetectorBridge.kt?raw';
+import sessionIsolationManagerKt from '../../app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt?raw';
+import userAgentSanitizerKt from '../../app/src/main/java/com/multiai/browser/webview/UserAgentSanitizer.kt?raw';
+import webViewPoolKt from '../../app/src/main/java/com/multiai/browser/webview/WebViewPool.kt?raw';
+import scraperConfigRepositoryKt from '../../app/src/main/java/com/multiai/browser/scraper/ScraperConfigRepository.kt?raw';
+import transcriptExtractorKt from '../../app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt?raw';
+import compressionServiceKt from '../../app/src/main/java/com/multiai/browser/scraper/CompressionService.kt?raw';
+import handoffInjectorKt from '../../app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt?raw';
+import compressionSettingsRepositoryKt from '../../app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt?raw';
+import sessionStateRepositoryKt from '../../app/src/main/java/com/multiai/browser/data/settings/SessionStateRepository.kt?raw';
+import chatTranscriptEntityKt from '../../app/src/main/java/com/multiai/browser/data/local/ChatTranscriptEntity.kt?raw';
+import chatTranscriptDaoKt from '../../app/src/main/java/com/multiai/browser/data/local/ChatTranscriptDao.kt?raw';
+import topicEntityKt from '../../app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt?raw';
+import topicDaoKt from '../../app/src/main/java/com/multiai/browser/data/local/TopicDao.kt?raw';
+import browserDatabaseKt from '../../app/src/main/java/com/multiai/browser/data/local/BrowserDatabase.kt?raw';
+import transcriptExporterKt from '../../app/src/main/java/com/multiai/browser/data/export/TranscriptExporter.kt?raw';
+import browserViewModelKt from '../../app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt?raw';
+import persistentWebViewHostKt from '../../app/src/main/java/com/multiai/browser/ui/components/PersistentWebViewHost.kt?raw';
+import browserBarsKt from '../../app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt?raw';
+import browserScreenKt from '../../app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt?raw';
+import settingsScreenKt from '../../app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt?raw';
+import themeKt from '../../app/src/main/java/com/multiai/browser/ui/theme/Theme.kt?raw';
+import mainActivityKt from '../../app/src/main/java/com/multiai/browser/MainActivity.kt?raw';
+import filePathsXml from '../../app/src/main/res/xml/file_paths.xml?raw';
+import userAgentSanitizerTestKt from '../../app/src/test/java/com/multiai/browser/UserAgentSanitizerTest.kt?raw';
+import transcriptExtractorTestKt from '../../app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt?raw';
+import quotaDetectorTestKt from '../../app/src/test/java/com/multiai/browser/QuotaDetectorTest.kt?raw';
+import compressionServiceTestKt from '../../app/src/test/java/com/multiai/browser/CompressionServiceTest.kt?raw';
+import handoffInjectorTestKt from '../../app/src/test/java/com/multiai/browser/HandoffInjectorTest.kt?raw';
+
+export interface AndroidProjectFile {
+  path: string;
+  name: string;
+  group: 'Kotlin UI' | 'WebView & Scraper' | 'Room & Export' | 'Gradle & Assets' | 'Tests';
+  language: 'kotlin' | 'xml' | 'toml' | 'gradle' | 'json';
+  summary: string;
+  content: string;
+}
+
+export const BUNDLED_SCRAPER_PROFILES_JSON = scraperProfilesJson;
+
+export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
+  {
+    path: 'app/src/main/java/com/multiai/browser/MainActivity.kt',
+    name: 'MainActivity.kt',
+    group: 'Kotlin UI',
+    language: 'kotlin',
+    summary: 'ComponentActivity entry point with edge-to-edge layout, RECORD_AUDIO permission launcher, system file chooser, and WebView lifecycle hooks.',
+    content: mainActivityKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt',
+    name: 'BrowserScreen.kt',
+    group: 'Kotlin UI',
+    language: 'kotlin',
+    summary: 'Compose Scaffold with TopicSwitcherBar, quota-aware Target AI Picker (Brief-Only default for strict-quota targets), Attach Raw .md Backup banner button, and Quick Summary.',
+    content: browserScreenKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt',
+    name: 'SettingsScreen.kt',
+    group: 'Kotlin UI',
+    language: 'kotlin',
+    summary: 'Material 3 settings for Summarization Modes, plus live in-app Edit Scraper Selectors JSON editor (Save & Reset to Defaults) backed by filesDir.',
+    content: settingsScreenKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/ui/components/PersistentWebViewHost.kt',
+    name: 'PersistentWebViewHost.kt',
+    group: 'Kotlin UI',
+    language: 'kotlin',
+    summary: 'Persistent FrameLayout host keeping active LRU WebViews attached, detaching evicted Views, and rendering a Material 3 Connection Error — Tap to Retry overlay.',
+    content: persistentWebViewHostKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt',
+    name: 'BrowserBars.kt',
+    group: 'Kotlin UI',
+    language: 'kotlin',
+    summary: 'Top TopicSwitcherBar with Mark Cooldown (5h), Desktop/Mobile UA toggle, Settings gear, and multi-account tabs showing subtle cooldown countdown badges (e.g., 4h 59m).',
+    content: browserBarsKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/ui/theme/Theme.kt',
+    name: 'Theme.kt',
+    group: 'Kotlin UI',
+    language: 'kotlin',
+    summary: 'Material 3 light, dark, and dynamic color theme configuration.',
+    content: themeKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/webview/WebViewPool.kt',
+    name: 'WebViewPool.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: '2-slot LRU WebView RAM pool with main-frame onReceivedError recovery, multi-window OAuth/Cloudflare popup support, Desktop/Mobile UA switching, Downloads, and mic permissions.',
+    content: webViewPoolKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt',
+    name: 'SessionIsolationManager.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Manages API 28+ WebView.setDataDirectorySuffix pre-init hook and per-slot CookieManager jar snapshots so multiple accounts on the same provider stay signed in.',
+    content: sessionIsolationManagerKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/webview/QuotaDetectorBridge.kt',
+    name: 'QuotaDetectorBridge.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: '@JavascriptInterface bridge & debounced MutationObserver watching quotaTriggers and >25k scraped chat character-count threshold.',
+    content: quotaDetectorBridgeKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/webview/UserAgentSanitizer.kt',
+    name: 'UserAgentSanitizer.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Strips "; wv" and Version/x.y tokens for Google OAuth and switches cleanly between Mobile Chrome and Desktop Chrome User-Agents.',
+    content: userAgentSanitizerKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/scraper/ScraperConfigRepository.kt',
+    name: 'ScraperConfigRepository.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Seeds filesDir/scraper_profiles.json from bundled assets and supports live Save & Reset to Defaults without rebuilding the APK.',
+    content: scraperConfigRepositoryKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt',
+    name: 'TranscriptExtractor.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Builds evaluateJavascript() DOM scraper with a universal <main> heuristic fallback walker when CSS selectors return zero messages.',
+    content: transcriptExtractorKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/scraper/CompressionService.kt',
+    name: 'CompressionService.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Self-Sufficient State Snapshot compressor (~10% token cost, strips pleasantries while keeping code/schemas verbatim): Web-Tab DOM mode, <50ms Offline mode, and OkHttp mode.',
+    content: compressionServiceKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt',
+    name: 'HandoffInjector.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Quota-aware transfer prompt builder (Brief-Only default for Claude / >=12k chars), input readiness poller, DOM injector, and file-input backup click helper.',
+    content: handoffInjectorKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt',
+    name: 'BrowserViewModel.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'Orchestrates Topic Workspaces, 2-slot LRU WebView pool, 5h account cooldown timers, live scraper_profiles.json editing, and WebView error recovery.',
+    content: browserViewModelKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/model/AiTab.kt',
+    name: 'AiTab.kt',
+    group: 'WebView & Scraper',
+    language: 'kotlin',
+    summary: 'AiPreset, TopicWorkspaceUiState, TabUiState (cooldownUntilEpochMs & WebViewErrorState), formatCooldownRemaining, and HandoffReadyEvent.',
+    content: aiTabKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/settings/SessionStateRepository.kt',
+    name: 'SessionStateRepository.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Jetpack DataStore Preferences repository persisting activeTopicId, multi-account tabs, URLs, Desktop UA flags, cooldown timers, and relay chain state.',
+    content: sessionStateRepositoryKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt',
+    name: 'CompressionSettingsRepository.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'EncryptedSharedPreferences persisting SummarizationMode (WEB_TAB_SUMMARIZER default, LOCAL_DETERMINISTIC, EXTERNAL_API), summarizerTabId, and API settings.',
+    content: compressionSettingsRepositoryKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt',
+    name: 'TopicEntity.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Room database entity storing topicId, title, activeAccountSlotId, lastChatUrl, hopCount, activeChainId, latestHandoffBrief, and rawTranscriptPath.',
+    content: topicEntityKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/local/TopicDao.kt',
+    name: 'TopicDao.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Room DAO for upserting, observing, counting, and deleting decoupled Topic Workspaces.',
+    content: topicDaoKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/local/ChatTranscriptEntity.kt',
+    name: 'ChatTranscriptEntity.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Room database entity storing rawTranscriptPath (.md), handoffBriefPath (.txt), chainId, and hopNumber for multi-hop relay tracking.',
+    content: chatTranscriptEntityKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/local/ChatTranscriptDao.kt',
+    name: 'ChatTranscriptDao.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Room DAO for inserting, observing all/by chainId, and deleting extracted transcripts.',
+    content: chatTranscriptDaoKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/local/BrowserDatabase.kt',
+    name: 'BrowserDatabase.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Room database (v4) providing ChatTranscriptDao and TopicDao.',
+    content: browserDatabaseKt,
+  },
+  {
+    path: 'app/src/main/java/com/multiai/browser/data/export/TranscriptExporter.kt',
+    name: 'TranscriptExporter.kt',
+    group: 'Room & Export',
+    language: 'kotlin',
+    summary: 'Exports transcripts (.md), handoff briefs (.txt), and WebView binary/blob downloads to internal storage and MediaStore Downloads.',
+    content: transcriptExporterKt,
+  },
+  {
+    path: 'app/src/main/assets/scraper_profiles.json',
+    name: 'scraper_profiles.json',
+    group: 'Gradle & Assets',
+    language: 'json',
+    summary: 'Customizable DOM selectors, inputSelectors, fileInputSelector, and quotaTriggers for ChatGPT, Claude, Gemini, and DeepSeek.',
+    content: scraperProfilesJson,
+  },
+  {
+    path: 'app/src/main/AndroidManifest.xml',
+    name: 'AndroidManifest.xml',
+    group: 'Gradle & Assets',
+    language: 'xml',
+    summary: 'Declares INTERNET, RECORD_AUDIO, maxSdkVersion=28 storage permission, FileProvider authority, and MainActivity configChanges.',
+    content: androidManifest,
+  },
+  {
+    path: 'app/src/main/res/xml/file_paths.xml',
+    name: 'file_paths.xml',
+    group: 'Gradle & Assets',
+    language: 'xml',
+    summary: 'FileProvider XML paths exposing internal transcripts/ and handoffs/ folders safely via content:// URIs.',
+    content: filePathsXml,
+  },
+  {
+    path: 'app/build.gradle.kts',
+    name: 'app/build.gradle.kts',
+    group: 'Gradle & Assets',
+    language: 'gradle',
+    summary: 'Module Gradle build script with Compose BOM, Room, KSP, DataStore Preferences, OkHttp, and Security Crypto.',
+    content: appBuildGradle,
+  },
+  {
+    path: 'gradle/libs.versions.toml',
+    name: 'libs.versions.toml',
+    group: 'Gradle & Assets',
+    language: 'toml',
+    summary: 'Version catalog for AGP 8.7.2, Kotlin 2.0.21, KSP, Compose BOM, Room, DataStore, OkHttp, and Security Crypto.',
+    content: libsVersionsToml,
+  },
+  {
+    path: 'build.gradle.kts',
+    name: 'build.gradle.kts',
+    group: 'Gradle & Assets',
+    language: 'gradle',
+    summary: 'Top-level Gradle plugins declaration including KSP.',
+    content: rootBuildGradle,
+  },
+  {
+    path: 'settings.gradle.kts',
+    name: 'settings.gradle.kts',
+    group: 'Gradle & Assets',
+    language: 'gradle',
+    summary: 'Project repositories and :app module registration.',
+    content: settingsGradle,
+  },
+  {
+    path: 'gradle.properties',
+    name: 'gradle.properties',
+    group: 'Gradle & Assets',
+    language: 'gradle',
+    summary: 'JVM memory and AndroidX configuration.',
+    content: gradleProperties,
+  },
+  {
+    path: 'app/proguard-rules.pro',
+    name: 'proguard-rules.pro',
+    group: 'Gradle & Assets',
+    language: 'gradle',
+    summary: 'ProGuard keep rules for release builds.',
+    content: proguardRules,
+  },
+  {
+    path: 'app/src/main/res/values/strings.xml',
+    name: 'strings.xml',
+    group: 'Gradle & Assets',
+    language: 'xml',
+    summary: 'Application string resources.',
+    content: stringsXml,
+  },
+  {
+    path: 'app/src/main/res/values/themes.xml',
+    name: 'themes.xml',
+    group: 'Gradle & Assets',
+    language: 'xml',
+    summary: 'Base Android window theme for Edge-to-Edge Compose hosting.',
+    content: themesXml,
+  },
+  {
+    path: 'app/src/test/java/com/multiai/browser/UserAgentSanitizerTest.kt',
+    name: 'UserAgentSanitizerTest.kt',
+    group: 'Tests',
+    language: 'kotlin',
+    summary: 'JUnit 4 unit tests verifying "; wv" removal, Chrome Mobile UA, and Desktop Chrome UA switching.',
+    content: userAgentSanitizerTestKt,
+  },
+  {
+    path: 'app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt',
+    name: 'TranscriptExtractorTest.kt',
+    group: 'Tests',
+    language: 'kotlin',
+    summary: 'JUnit 4 unit tests verifying chronological Markdown formatting, triple-backtick fences, and <main> heuristic fallback scraping.',
+    content: transcriptExtractorTestKt,
+  },
+  {
+    path: 'app/src/test/java/com/multiai/browser/QuotaDetectorTest.kt',
+    name: 'QuotaDetectorTest.kt',
+    group: 'Tests',
+    language: 'kotlin',
+    summary: 'JUnit 4 unit tests verifying QuotaDetectorBridge observer script generation and chat-message exclusion.',
+    content: quotaDetectorTestKt,
+  },
+  {
+    path: 'app/src/test/java/com/multiai/browser/CompressionServiceTest.kt',
+    name: 'CompressionServiceTest.kt',
+    group: 'Tests',
+    language: 'kotlin',
+    summary: 'JUnit 4 tests verifying Self-Sufficient State Snapshot prompt, pleasantry stripping, chunk splitting, multi-hop merge, and offline deterministic local compressor.',
+    content: compressionServiceTestKt,
+  },
+  {
+    path: 'app/src/test/java/com/multiai/browser/HandoffInjectorTest.kt',
+    name: 'HandoffInjectorTest.kt',
+    group: 'Tests',
+    language: 'kotlin',
+    summary: 'JUnit 4 tests verifying quota-aware raw .md auto-suggest policy (<12k & non-strict), Brief-Only vs Raw .md prompts, and non-auto-submitting injection.',
+    content: handoffInjectorTestKt,
+  },
+];

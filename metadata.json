@@ -1,0 +1,6 @@
+{
+  "name": "Multi-AI WebView Browser",
+  "description": "Native Kotlin & Jetpack Compose multi-tab AI web browser with persistent WebView instances and Chrome Mobile User-Agent configuration, paired with an interactive browser preview and Kotlin source inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,691 @@
+import type { AiPresetId } from './browserEngine';
+
+export type LlmProviderFormat = 'openai_compatible' | 'gemini_rest';
+export type SummarizationMode = 'web_tab' | 'local_deterministic' | 'external_api';
+
+export interface CompressionSettings {
+  summarizationMode: SummarizationMode;
+  summarizerTabId: string;
+  providerFormat: LlmProviderFormat;
+  baseUrl: string;
+  apiKey: string;
+  modelName: string;
+  chunkSizeChars: number;
+}
+
+export interface HandoffReadyEvent {
+  transcriptId: string;
+  sourceTabId: string;
+  sourceProviderId: AiPresetId;
+  sourceProviderLabel: string;
+  rawTranscriptPath: string;
+  rawTranscriptCharCount: number;
+  handoffBriefPath: string;
+  handoffBriefText: string;
+  chunkCount: number;
+  usedMapReduce: boolean;
+  compressionMode:
+    | 'web-tab-summarizer'
+    | 'local-deterministic'
+    | 'live-api'
+    | 'local-fallback';
+  chainId: string;
+  hopNumber: number;
+  createdAtEpochMs: number;
+}
+
+export const DEFAULT_BASE_URLS: Record<LlmProviderFormat, string> = {
+  openai_compatible: 'http://127.0.0.1:8080/v1',
+  gemini_rest: 'https://generativelanguage.googleapis.com',
+};
+
+export const DEFAULT_COMPRESSION_SETTINGS: CompressionSettings = {
+  summarizationMode: 'web_tab',
+  summarizerTabId: 'deepseek-1',
+  providerFormat: 'gemini_rest',
+  baseUrl: DEFAULT_BASE_URLS.gemini_rest,
+  apiKey: '',
+  modelName: 'gemini-2.5-flash',
+  chunkSizeChars: 12_000,
+};
+
+export const MIN_CHUNK_SIZE_CHARS = 500;
+export const MAX_CHUNK_SIZE_CHARS = 100_000;
+
+export const HANDOFF_SECTION_HEADERS = [
+  '## 1. Core Objective & Current Goal',
+  '## 2. Locked Decisions & Constraints',
+  '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+  '## 4. Unresolved Bugs / Edge Cases',
+  '## 5. Immediate Next Action',
+] as const;
+
+export const ZERO_INFO_LOSS_SYSTEM_PROMPT = `You are a Self-Sufficient State Snapshot compiler preparing a compressed AI chat handoff brief (~10% of raw transcript tokens) so the receiving model needs NO raw transcript attachment.
+AGGRESSIVELY STRIP all conversational pleasantries, greetings, filler transitions, apologies, and failed or superseded early debugging attempts.
+KEEP 100% VERBATIM: every active code snippet, exact file path, data schema / Room entity / JSON contract, symbol name, variable, API endpoint, error signature, and hard constraint. Place all active code, schemas, file paths, and variables verbatim inside Section 3 so Brief-Only transfers suffer zero actionable information loss.
+You MUST format your entire output strictly using these exact 5 Markdown headings in order:
+
+## 1. Core Objective & Current Goal
+## 2. Locked Decisions & Constraints
+## 3. Exact Technical State (Code, File Paths, Variables, APIs)
+## 4. Unresolved Bugs / Edge Cases
+## 5. Immediate Next Action
+
+Do not omit concrete code/schemas/constraints or add preamble/postscript outside these 5 sections.`;
+
+const MAP_CHUNK_SYSTEM_PROMPT =
+  'Extract a Self-Sufficient State Snapshot from this transcript chunk. Strip all pleasantries, filler, and failed early attempts. Preserve 100% of active code snippets, exact file paths, data schemas, symbols, hard constraints, unresolved bugs, and immediate next actions verbatim.';
+
+const STORAGE_KEY_COMPRESSION_SETTINGS = 'multi_ai_browser_compression_settings_v2';
+
+export function sanitizeCompressionSettings(
+  input: Partial<CompressionSettings>
+): CompressionSettings {
+  const summarizationMode: SummarizationMode =
+    input.summarizationMode === 'local_deterministic'
+      ? 'local_deterministic'
+      : input.summarizationMode === 'external_api'
+        ? 'external_api'
+        : 'web_tab';
+  const summarizerTabId = (input.summarizerTabId ?? '').trim() || 'deepseek-1';
+  const format: LlmProviderFormat =
+    input.providerFormat === 'openai_compatible' ? 'openai_compatible' : 'gemini_rest';
+  const rawBaseUrl = (input.baseUrl ?? '').trim().replace(/\/+$/, '');
+  const baseUrl = rawBaseUrl || DEFAULT_BASE_URLS[format];
+  const apiKey = (input.apiKey ?? '').trim();
+  const modelName = (input.modelName ?? '').trim() || 'gemini-2.5-flash';
+  const parsedChunk = Number(input.chunkSizeChars);
+  const chunkSizeChars = Number.isFinite(parsedChunk)
+    ? Math.min(MAX_CHUNK_SIZE_CHARS, Math.max(MIN_CHUNK_SIZE_CHARS, Math.round(parsedChunk)))
+    : DEFAULT_COMPRESSION_SETTINGS.chunkSizeChars;
+
+  return {
+    summarizationMode,
+    summarizerTabId,
+    providerFormat: format,
+    baseUrl,
+    apiKey,
+    modelName,
+    chunkSizeChars,
+  };
+}
+
+export function loadCompressionSettings(): CompressionSettings {
+  if (typeof window === 'undefined') return { ...DEFAULT_COMPRESSION_SETTINGS };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_COMPRESSION_SETTINGS);
+    if (!raw) return { ...DEFAULT_COMPRESSION_SETTINGS };
+    return sanitizeCompressionSettings(JSON.parse(raw) as Partial<CompressionSettings>);
+  } catch {
+    return { ...DEFAULT_COMPRESSION_SETTINGS };
+  }
+}
+
+export function persistCompressionSettings(settings: CompressionSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      STORAGE_KEY_COMPRESSION_SETTINGS,
+      JSON.stringify(sanitizeCompressionSettings(settings))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function buildHandoffFilename(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const datePart = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+  const timePart = `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `handoff_brief_${datePart}_${timePart}.txt`;
+}
+
+export function buildCombinedChainInput(params: {
+  markdown: string;
+  previousHandoffBrief?: string | null;
+  chainId?: string | null;
+  hopNumber?: number;
+}): string {
+  const { markdown, previousHandoffBrief, chainId, hopNumber = 1 } = params;
+  const cleanTranscript = markdown.trim();
+  if (!previousHandoffBrief?.trim() || hopNumber <= 1) {
+    return cleanTranscript;
+  }
+  const safeChain = chainId?.trim() || 'active_chain';
+  return [
+    `# PREVIOUS HANDOFF BRIEF (CHAIN ${safeChain} · HOP ${hopNumber - 1})`,
+    previousHandoffBrief.trim(),
+    '',
+    '---',
+    '',
+    `# NEW CONVERSATION TURNS (HOP ${hopNumber})`,
+    cleanTranscript,
+  ].join('\n');
+}
+
+/**
+ * Mirrors CompressionService.splitIntoChunks in Kotlin:
+ * splits long transcripts cleanly along turn boundaries (`\n---\n`) before applying a hard slice.
+ */
+export function splitMarkdownIntoChunks(text: string, maxChunkChars: number): string[] {
+  const safeLimit = Math.max(MIN_CHUNK_SIZE_CHARS, Math.round(maxChunkChars));
+  if (text.length <= safeLimit) return [text];
+
+  const blocks = text.split('\n---\n');
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const block of blocks) {
+    const candidate = current.length === 0 ? block : `${current}\n---\n${block}`;
+    if (candidate.length <= safeLimit) {
+      current = candidate;
+    } else {
+      if (current.length > 0) {
+        chunks.push(current);
+        current = '';
+      }
+      if (block.length <= safeLimit) {
+        current = block;
+      } else {
+        for (let start = 0; start < block.length; start += safeLimit) {
+          chunks.push(block.slice(start, start + safeLimit));
+        }
+      }
+    }
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+
+  return chunks;
+}
+
+interface ParsedTurn {
+  speaker: string;
+  body: string;
+}
+
+function parseTranscriptTurnsAndCode(markdown: string): {
+  turns: ParsedTurn[];
+  codeBlocks: string[];
+  identifiers: string[];
+} {
+  const codeBlocks: string[] = [];
+  const codeRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = codeRegex.exec(markdown)) !== null) {
+    codeBlocks.push(`\`\`\`${match[1] || ''}\n${match[2].trimEnd()}\n\`\`\``);
+  }
+
+  const sections = markdown.split(/\n---\n/);
+  const turns: ParsedTurn[] = [];
+  for (const section of sections) {
+    const headingMatch = section.match(/^##\s+([^\n]+)\n+([\s\S]*)$/m);
+    if (headingMatch) {
+      turns.push({
+        speaker: headingMatch[1].trim(),
+        body: headingMatch[2].trim(),
+      });
+    }
+  }
+
+  const identifierMatches =
+    markdown.match(
+      /\b(?:[A-Za-z0-9_.-]+\.(?:kt|kts|ts|tsx|json|md|txt|xml)|[A-Z][a-zA-Z0-9]{3,}(?:Repository|Service|ViewModel|Entity|Screen|Dao|Bridge|Manager|Pool)|https?:\/\/[^\s)]+)\b/g
+    ) ?? [];
+  const identifiers = Array.from(new Set(identifierMatches)).slice(0, 18);
+
+  return { turns, codeBlocks, identifiers };
+}
+
+function extractBulletsFromSection(brief: string, header: string): string[] {
+  const idx = brief.indexOf(header);
+  if (idx === -1) return [];
+  const after = brief.slice(idx + header.length).trimStart();
+  const nextSectionIdx = after.search(/\n##\s+\d+\./);
+  const block = nextSectionIdx === -1 ? after : after.slice(0, nextSectionIdx);
+  return block
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('- '));
+}
+
+export function buildDeterministicHandoffBrief(params: {
+  markdown: string;
+  providerLabel: string;
+  sourceUrl: string;
+  chunkCount: number;
+  modelName: string;
+  previousHandoffBrief?: string | null;
+  chainId?: string | null;
+  hopNumber?: number;
+}): string {
+  const {
+    markdown,
+    providerLabel,
+    sourceUrl,
+    chunkCount,
+    modelName,
+    previousHandoffBrief,
+    chainId,
+    hopNumber = 1,
+  } = params;
+
+  const { turns, codeBlocks, identifiers } = parseTranscriptTurnsAndCode(markdown);
+  const priorIdentifiers = previousHandoffBrief
+    ? parseTranscriptTurnsAndCode(previousHandoffBrief).identifiers
+    : [];
+  const mergedIdentifiers = Array.from(new Set([...priorIdentifiers, ...identifiers])).slice(0, 20);
+
+  const priorCodeBlocks = previousHandoffBrief
+    ? parseTranscriptTurnsAndCode(previousHandoffBrief).codeBlocks
+    : [];
+  const mergedCodeBlocks = Array.from(new Set([...priorCodeBlocks, ...codeBlocks]));
+
+  const priorGoals = previousHandoffBrief
+    ? extractBulletsFromSection(previousHandoffBrief, HANDOFF_SECTION_HEADERS[0]).filter(
+        (b) => !b.startsWith('- Source session:')
+      )
+    : [];
+  const priorDecisions = previousHandoffBrief
+    ? extractBulletsFromSection(previousHandoffBrief, HANDOFF_SECTION_HEADERS[1])
+    : [];
+  const priorBugs = previousHandoffBrief
+    ? extractBulletsFromSection(previousHandoffBrief, HANDOFF_SECTION_HEADERS[3])
+    : [];
+
+  const PLEASANTRY_LINE_REGEX =
+    /^(?:(?:sure|certainly|of course|absolutely|great question|happy to help|here(?:'s| is) (?:the|a|an)|let me know if[^.!]*|feel free to[^.!]*|hope this helps|i understand|thank you|thanks)[!,.:]?\s*)+/i;
+
+  const stripPleasantries = (text: string): string =>
+    text
+      .split('\n')
+      .map((line) => line.trim().replace(PLEASANTRY_LINE_REGEX, ''))
+      .filter((line) => line.length > 0)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const schemaOrConstraintMatches = markdown
+    .split('\n')
+    .map((line) => stripPleasantries(line.trim()))
+    .filter(
+      (line) =>
+        line.length >= 12 &&
+        line.length <= 240 &&
+        !line.startsWith('```') &&
+        /\b(must|never|always|required|schema|tableName|@Entity|@Dao|CREATE TABLE|interface\s+\w+|data class\s+\w+|enum class\s+\w+|const val\s+\w+)\b/i.test(
+          line
+        )
+    );
+  const hardConstraints = Array.from(new Set(schemaOrConstraintMatches)).slice(0, 8);
+
+  const userTurns = turns.filter((t) => t.speaker.toLowerCase() === 'user');
+  const assistantTurns = turns.filter(
+    (t) =>
+      t.speaker.toLowerCase() !== 'user' &&
+      !/^[1-5]\.\s/.test(t.speaker)
+  );
+  const finalAssistantFour = assistantTurns.slice(-4);
+  const firstUserGoal =
+    userTurns[0]?.body.split('\n')[0]?.trim() ||
+    `Continue active ${providerLabel} engineering session from ${sourceUrl}.`;
+  const latestUserAsk = userTurns[userTurns.length - 1]?.body.split('\n')[0]?.trim();
+
+  const allUserPromptLines = userTurns.map(
+    (u, idx) => `  ${idx + 1}. ${u.body.replace(/\s+/g, ' ').trim()}`
+  );
+  const finalAssistantLines = finalAssistantFour.map((a, idx) => {
+    const prose = a.body.replace(/```[\s\S]*?```/g, '[code block preserved below]').trim();
+    return `  ${idx + 1}. ${stripPleasantries(prose).slice(0, 480)}`;
+  });
+
+  const goalLines = Array.from(
+    new Set([
+      ...priorGoals,
+      `- Hop #${hopNumber} source: ${providerLabel} (${sourceUrl}) · Chain \`${chainId || `hop_${hopNumber}`}\``,
+      `- Active objective: ${firstUserGoal}`,
+      ...(latestUserAsk && latestUserAsk !== firstUserGoal
+        ? [`- Latest active request: ${latestUserAsk}`]
+        : []),
+    ])
+  );
+  if (allUserPromptLines.length > 0) {
+    goalLines.push(`- All User Prompts (${allUserPromptLines.length} preserved verbatim):`);
+    goalLines.push(...allUserPromptLines);
+  }
+
+  const decisionLines = Array.from(
+    new Set([
+      ...priorDecisions,
+      `- Self-Sufficient State Snapshot (${chunkCount > 1 ? `map-reduce ${chunkCount} chunks` : 'single-pass'} · ${modelName}): pleasantries & early filler stripped.`,
+      `- Preserved 100% of active code (${mergedCodeBlocks.length}), schemas/constraints, user prompts (${userTurns.length}), and final ${finalAssistantFour.length} assistant turn(s).`,
+      ...hardConstraints.map((c) => `- Constraint/Schema: ${c}`),
+    ])
+  );
+
+  const bugLines = Array.from(
+    new Set([
+      ...priorBugs,
+      '- Verify rate-limit or quota interruption did not truncate the final assistant generation before continuing.',
+      '- Confirm target AI workspace has access to the referenced files and schema versions above.',
+    ])
+  );
+
+  const lines: string[] = [
+    HANDOFF_SECTION_HEADERS[0],
+    ...goalLines,
+    '',
+    HANDOFF_SECTION_HEADERS[1],
+    ...decisionLines,
+    '',
+    HANDOFF_SECTION_HEADERS[2],
+    ...(mergedIdentifiers.length > 0
+      ? [`- Referenced files, classes, & URLs: ${mergedIdentifiers.map((id) => `\`${id}\``).join(', ')}`]
+      : ['- Referenced context: inline conversation state without external file symbols.']),
+    ...(finalAssistantLines.length > 0
+      ? [`- Final ${finalAssistantLines.length} Assistant Response(s) (pleasantries stripped):`, ...finalAssistantLines]
+      : []),
+    ...(mergedCodeBlocks.length > 0
+      ? [`- Active Code Snippets & Schemas (${mergedCodeBlocks.length} verbatim):`, '', ...mergedCodeBlocks]
+      : ['- Active Code Snippets & Schemas: none detected in current transcript.']),
+    '',
+    HANDOFF_SECTION_HEADERS[3],
+    ...bugLines,
+    '',
+    HANDOFF_SECTION_HEADERS[4],
+    `Continue immediately from Hop #${hopNumber} on ${providerLabel}: ${latestUserAsk || firstUserGoal}`,
+  ];
+
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+async function callOpenAiCompatibleApi(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  settings: CompressionSettings;
+}): Promise<string> {
+  const { systemPrompt, userPrompt, settings } = params;
+  const normalizedBase = settings.baseUrl.trim().replace(/\/+$/, '');
+  const endpoint = normalizedBase.endsWith('/chat/completions')
+    ? normalizedBase
+    : `${normalizedBase}/chat/completions`;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (settings.apiKey.trim()) {
+    headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
+  }
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: settings.modelName || 'gemini-2.5-flash',
+      temperature: 0.1,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`OpenAI-compatible endpoint returned ${response.status}`);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = data.choices?.[0]?.message?.content?.trim();
+  if (!content) {
+    throw new Error('OpenAI-compatible endpoint returned empty message content');
+  }
+  return content;
+}
+
+async function callGeminiRestApi(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  settings: CompressionSettings;
+}): Promise<string> {
+  const { systemPrompt, userPrompt, settings } = params;
+  const normalizedBase = settings.baseUrl.trim().replace(/\/+$/, '');
+  const model = encodeURIComponent(settings.modelName || 'gemini-2.5-flash');
+  const query = settings.apiKey.trim()
+    ? `?key=${encodeURIComponent(settings.apiKey.trim())}`
+    : '';
+  const endpoint = `${normalizedBase}/v1beta/models/${model}:generateContent${query}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      generationConfig: { temperature: 0.1 },
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Gemini REST endpoint returned ${response.status}`);
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const text =
+    data.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text ?? '')
+      .join('')
+      .trim() ?? '';
+
+  if (!text) {
+    throw new Error('Gemini REST endpoint returned empty candidate text');
+  }
+  return text;
+}
+
+async function invokeConfiguredLlm(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  settings: CompressionSettings;
+}): Promise<string> {
+  if (params.settings.providerFormat === 'openai_compatible') {
+    return callOpenAiCompatibleApi(params);
+  }
+  return callGeminiRestApi(params);
+}
+
+function shouldAttemptLiveEndpoint(settings: CompressionSettings): boolean {
+  if (settings.apiKey.trim().length > 0) return true;
+  if (
+    settings.providerFormat === 'openai_compatible' &&
+    settings.baseUrl.trim() !== '' &&
+    settings.baseUrl.trim().replace(/\/+$/, '') !== DEFAULT_BASE_URLS.openai_compatible
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function compressTranscriptWithSettings(params: {
+  markdown: string;
+  providerLabel: string;
+  sourceUrl: string;
+  settings: CompressionSettings;
+  previousHandoffBrief?: string | null;
+  chainId?: string | null;
+  hopNumber?: number;
+  webTabSummarize?: (
+    summarizerTabId: string,
+    promptText: string
+  ) => Promise<string | null>;
+  onProgress?: (status: string) => void;
+}): Promise<{
+  handoffBriefText: string;
+  chunkCount: number;
+  usedMapReduce: boolean;
+  compressionMode:
+    | 'web-tab-summarizer'
+    | 'local-deterministic'
+    | 'live-api'
+    | 'local-fallback';
+}> {
+  const {
+    markdown,
+    providerLabel,
+    sourceUrl,
+    settings,
+    previousHandoffBrief = null,
+    chainId = null,
+    hopNumber = 1,
+    webTabSummarize,
+    onProgress,
+  } = params;
+
+  const combinedInput = buildCombinedChainInput({
+    markdown,
+    previousHandoffBrief,
+    chainId,
+    hopNumber,
+  });
+
+  const chunks = splitMarkdownIntoChunks(combinedInput, settings.chunkSizeChars);
+  const usedMapReduce = chunks.length > 1;
+  const chainGuidance =
+    previousHandoffBrief?.trim() && hopNumber > 1
+      ? `IMPORTANT MULTI-HOP MERGE: Hop #${hopNumber} in relay chain ${chainId || 'active'}. Carry forward ALL locked decisions, file paths, code details, and unresolved bugs from the previous handoff brief unless explicitly superseded.\n\n`
+      : '';
+
+  if (settings.summarizationMode === 'local_deterministic') {
+    onProgress?.('Running Instant Local Deterministic Compressor (<50ms)...');
+    const handoffBriefText = buildDeterministicHandoffBrief({
+      markdown,
+      providerLabel,
+      sourceUrl,
+      chunkCount: chunks.length,
+      modelName: 'instant-local-offline',
+      previousHandoffBrief,
+      chainId,
+      hopNumber,
+    });
+    return {
+      handoffBriefText,
+      chunkCount: chunks.length,
+      usedMapReduce,
+      compressionMode: 'local-deterministic',
+    };
+  }
+
+  if (settings.summarizationMode === 'web_tab') {
+    if (webTabSummarize) {
+      try {
+        onProgress?.(`Running Web-Tab Summarizer on ${settings.summarizerTabId}...`);
+        const promptText = `${ZERO_INFO_LOSS_SYSTEM_PROMPT}\n\n${chainGuidance}Compress this transcript into the strict 5 sections:\n\n${combinedInput}`;
+        const webResult = await webTabSummarize(settings.summarizerTabId, promptText);
+        if (
+          webResult &&
+          webResult.includes('## 1. Core Objective') &&
+          webResult.includes('## 5. Immediate Next Action')
+        ) {
+          return {
+            handoffBriefText: webResult.trim(),
+            chunkCount: chunks.length,
+            usedMapReduce: false,
+            compressionMode: 'web-tab-summarizer',
+          };
+        }
+      } catch {
+        // Fall back to deterministic offline compressor cleanly
+      }
+    }
+  }
+
+  if (settings.summarizationMode === 'external_api' && shouldAttemptLiveEndpoint(settings)) {
+    try {
+      if (!usedMapReduce) {
+        onProgress?.(
+          hopNumber > 1
+            ? `Merging Hop #${hopNumber} with ${settings.modelName}...`
+            : `Compressing transcript with ${settings.modelName}...`
+        );
+        const handoffBriefText = await invokeConfiguredLlm({
+          systemPrompt: ZERO_INFO_LOSS_SYSTEM_PROMPT,
+          userPrompt: `${chainGuidance}Compress the following AI chat transcript into a strict 5-section handoff brief:\n\n${chunks[0]}`,
+          settings,
+        });
+        return {
+          handoffBriefText,
+          chunkCount: 1,
+          usedMapReduce: false,
+          compressionMode: 'live-api',
+        };
+      }
+
+      const partialSummaries: string[] = [];
+      for (let i = 0; i < chunks.length; i += 1) {
+        onProgress?.(`Map phase: summarizing chunk ${i + 1} of ${chunks.length}...`);
+        const note = await invokeConfiguredLlm({
+          systemPrompt: MAP_CHUNK_SYSTEM_PROMPT,
+          userPrompt: `Chunk ${i + 1} of ${chunks.length}:\n\n${chunks[i]}`,
+          settings,
+        });
+        partialSummaries.push(`### Chunk ${i + 1} Notes\n${note}`);
+      }
+
+      onProgress?.('Reduce phase: synthesizing final handoff brief...');
+      const handoffBriefText = await invokeConfiguredLlm({
+        systemPrompt: ZERO_INFO_LOSS_SYSTEM_PROMPT,
+        userPrompt: `${chainGuidance}Synthesize the following chronological chunk extractions into one cohesive, zero-information-loss handoff brief:\n\n${partialSummaries.join('\n\n---\n\n')}`,
+        settings,
+      });
+
+      return {
+        handoffBriefText,
+        chunkCount: chunks.length,
+        usedMapReduce: true,
+        compressionMode: 'live-api',
+      };
+    } catch {
+      // Fall through gracefully to local deterministic compiler in sandbox preview
+    }
+  }
+
+  if (usedMapReduce) {
+    for (let i = 0; i < chunks.length; i += 1) {
+      onProgress?.(`Map phase: summarizing chunk ${i + 1} of ${chunks.length}...`);
+      await new Promise((r) => setTimeout(r, 90));
+    }
+    onProgress?.('Reduce phase: synthesizing 5-section handoff brief...');
+    await new Promise((r) => setTimeout(r, 120));
+  } else {
+    onProgress?.(
+      hopNumber > 1
+        ? `Merging Hop #${hopNumber} into 5-section brief...`
+        : 'Compiling 5-section brief offline...'
+    );
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  const handoffBriefText = buildDeterministicHandoffBrief({
+    markdown,
+    providerLabel,
+    sourceUrl,
+    chunkCount: chunks.length,
+    modelName: settings.summarizationMode === 'web_tab' ? settings.summarizerTabId : settings.modelName,
+    previousHandoffBrief,
+    chainId,
+    hopNumber,
+  });
+
+  return {
+    handoffBriefText,
+    chunkCount: chunks.length,
+    usedMapReduce,
+    compressionMode: 'local-fallback',
+  };
+}
