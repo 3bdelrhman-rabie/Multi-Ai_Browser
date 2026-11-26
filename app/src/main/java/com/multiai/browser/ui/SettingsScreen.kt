@@ -158,12 +158,12 @@ fun SettingsScreen(
             HorizontalDivider()
 
             Text(
-                text = "Zero-Dependency Handoff Engine",
+                text = "Operit-Style Zero-Cookie Handoff Engine",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "Run completely self-contained without API keys via Web-Tab Summarizer or Instant Local Compression, or optionally connect an External API.",
+                text = "Runs completely cookie-free so WebView Google/Gemini session cookies are never touched. Defaults to Operit-Style Two-Tier Context Compaction offline, or optionally uses an isolated External API.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -178,6 +178,12 @@ fun SettingsScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.LOCAL_DETERMINISTIC ||
+                        summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER,
+                    onClick = { summarizationMode = SummarizationMode.LOCAL_DETERMINISTIC },
+                    label = { Text("Operit Smart Local (Default)", maxLines = 1) }
+                )
                 FilterChip(
                     selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
                         baseUrl.contains("pollinations.ai", ignoreCase = true),
@@ -223,16 +229,6 @@ fun SettingsScreen(
                     },
                     label = { Text("Local Proxy (127.0.0.1)", maxLines = 1) }
                 )
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER,
-                    onClick = { summarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER },
-                    label = { Text("Web-Tab Summarizer", maxLines = 1) }
-                )
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.LOCAL_DETERMINISTIC,
-                    onClick = { summarizationMode = SummarizationMode.LOCAL_DETERMINISTIC },
-                    label = { Text("Offline Local Extractor", maxLines = 1) }
-                )
             }
 
             Text(
@@ -240,21 +236,31 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.labelLarge
             )
 
+            val visibleModes = listOf(
+                SummarizationMode.LOCAL_DETERMINISTIC,
+                SummarizationMode.EXTERNAL_API
+            )
+            val normalizedMode = if (summarizationMode == SummarizationMode.EXTERNAL_API) {
+                SummarizationMode.EXTERNAL_API
+            } else {
+                SummarizationMode.LOCAL_DETERMINISTIC
+            }
+
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                SummarizationMode.entries.forEachIndexed { index, mode ->
+                visibleModes.forEachIndexed { index, mode ->
                     SegmentedButton(
-                        selected = summarizationMode == mode,
+                        selected = normalizedMode == mode,
                         onClick = { summarizationMode = mode },
                         shape = SegmentedButtonDefaults.itemShape(
                             index = index,
-                            count = SummarizationMode.entries.size
+                            count = visibleModes.size
                         )
                     ) {
                         Text(
-                            text = when (mode) {
-                                SummarizationMode.WEB_TAB_SUMMARIZER -> "Web-Tab"
-                                SummarizationMode.LOCAL_DETERMINISTIC -> "Instant Local"
-                                SummarizationMode.EXTERNAL_API -> "External API"
+                            text = if (mode == SummarizationMode.LOCAL_DETERMINISTIC) {
+                                "Operit Local (Offline)"
+                            } else {
+                                "External API (No Cookies)"
                             },
                             maxLines = 1
                         )
@@ -272,42 +278,16 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = summarizationMode.displayName,
+                        text = normalizedMode.displayName,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = summarizationMode.description,
+                        text = normalizedMode.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-            }
-
-            if (summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
-                Text(
-                    text = "Designated Summarizer Web Tab",
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    availableTabs.forEach { tab ->
-                        FilterChip(
-                            selected = summarizerTabId == tab.tabId,
-                            onClick = { summarizerTabId = tab.tabId },
-                            label = { Text(tab.customLabel, maxLines = 1) }
-                        )
-                    }
-                }
-                Text(
-                    text = "Runs evaluateJavascript on your logged-in ${availableTabs.firstOrNull { it.tabId == summarizerTabId }?.customLabel ?: summarizerTabId} slot (protected inside the 2-WebView RAM pool) and falls back to Instant Local if offline.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
             if (summarizationMode == SummarizationMode.EXTERNAL_API) {

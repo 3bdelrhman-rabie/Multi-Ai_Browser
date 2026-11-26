@@ -37,28 +37,56 @@ data class ExtractedTranscript(
  */
 object TranscriptExtractor {
 
-    fun buildScrollUpHydrationScript(maxDurationMs: Long = 4_000L): String {
-        val safeMaxMs = maxDurationMs.coerceIn(1_000L, 6_000L)
+    fun buildScrollUpHydrationScript(maxDurationMs: Long = 18_000L): String {
+        val safeMaxMs = maxDurationMs.coerceIn(1_000L, 20_000L)
         return """
             (function() {
               try {
-                if (window.__multiAiHydrationState && window.__multiAiHydrationState.timer) {
-                  clearTimeout(window.__multiAiHydrationState.timer);
+                if (window.__multiAiHydrationState) {
+                  if (window.__multiAiHydrationState.timer) {
+                    clearTimeout(window.__multiAiHydrationState.timer);
+                  }
+                  if (window.__multiAiHydrationState.observer) {
+                    try { window.__multiAiHydrationState.observer.disconnect(); } catch (_) {}
+                  }
                 }
+                var TURN_SELECTOR = 'user-query, model-response, article[data-testid^="conversation-turn-"], [data-message-author-role], [data-testid="user-message"], .font-claude-message, .font-claude-response, .ds-markdown';
+                var SPINNER_SELECTOR = '[role="progressbar"], mat-spinner, .loading';
+
+                function countRenderedTurns() {
+                  try { return document.querySelectorAll(TURN_SELECTOR).length; }
+                  catch (_) { return 0; }
+                }
+
+                function hasVisibleSpinner() {
+                  try {
+                    var nodes = document.querySelectorAll(SPINNER_SELECTOR);
+                    for (var i = 0; i < nodes.length; i++) {
+                      var el = nodes[i];
+                      if (!el) continue;
+                      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+                      var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                      var hidden = style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0');
+                      if (!hidden && (rect.width > 0 || rect.height > 0)) return true;
+                    }
+                  } catch (_) {}
+                  return false;
+                }
+
                 function findScrollContainer() {
                   var candidates = [];
-                  var main = document.querySelector('main');
-                  if (main) candidates.push(main);
-                  var explicit = document.querySelectorAll('[data-testid*="scroll"], [class*="overflow-y-auto"], [class*="overflow-auto"], infinite-scroller');
-                  for (var i = 0; i < explicit.length; i++) candidates.push(explicit[i]);
-                  var turn = document.querySelector('article[data-testid^="conversation-turn-"], [data-message-author-role], .font-claude-message, user-query, model-response, .ds-markdown');
+                  var turn = document.querySelector(TURN_SELECTOR);
                   var cur = turn ? turn.parentElement : null;
-                  while (cur && cur !== document.body) {
-                    candidates.push(cur);
+                  while (cur && cur !== document.body && cur !== document.documentElement) {
+                    if ((cur.scrollHeight || 0) > (cur.clientHeight || 0) + 20) {
+                      candidates.push(cur);
+                    }
                     cur = cur.parentElement;
                   }
+                  var explicit = document.querySelectorAll('main, infinite-scroller, [data-testid*="scroll"], [class*="overflow-y-auto"], [class*="overflow-auto"]');
+                  for (var i = 0; i < explicit.length; i++) candidates.push(explicit[i]);
                   var best = document.scrollingElement || document.documentElement || document.body;
-                  var bestRange = best ? (best.scrollHeight - best.clientHeight) : 0;
+                  var bestRange = best ? ((best.scrollHeight || 0) - (best.clientHeight || 0)) : 0;
                   for (var j = 0; j < candidates.length; j++) {
                     var el = candidates[j];
                     if (!el) continue;
@@ -73,54 +101,102 @@ object TranscriptExtractor {
 
                 var scroller = findScrollContainer();
                 if (!scroller || (scroller.scrollHeight - scroller.clientHeight) <= 40) {
-                  window.__multiAiHydrationState = { done: true };
+                    window.__multiAiHydrationState = { done: true, iterations: 0, turns: countRenderedTurns() };
                   return JSON.stringify({ started: true, immediate: true });
                 }
 
                 var state = {
                   done: false,
                   startedAt: Date.now(),
-                  lastHeight: scroller.scrollHeight,
-                  stableTopCycles: 0,
-                  timer: null
+                  iteration: 0,
+                  maxIterations: 25,
+                  consecutiveStableCycles: 0,
+                  prevTurnCount: countRenderedTurns(),
+                  prevScrollHeight: scroller.scrollHeight || 0,
+                  lastMutationAt: Date.now(),
+                  timer: null,
+                  observer: null
                 };
                 window.__multiAiHydrationState = state;
 
-                function step() {
+                if (typeof MutationObserver !== 'undefined') {
+                  state.observer = new MutationObserver(function() {
+                    state.lastMutationAt = Date.now();
+                  });
                   try {
-                    var elapsed = Date.now() - state.startedAt;
-                    if (elapsed >= $safeMaxMs) {
-                      state.done = true;
+                    state.observer.observe(scroller, { childList: true, subtree: true });
+                  } catch (_) {}
+                }
+
+                function finishHydration() {
+                  if (state.observer) {
+                    try { state.observer.disconnect(); } catch (_) {}
+                    state.observer = null;
+                  }
+                  try {
+                    if (scroller.scrollTo) {
+                      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+                    }
+                    scroller.scrollTop = scroller.scrollHeight;
+                  } catch (_) {}
+                  state.done = true;
+                }
+
+                function triggerScrollTop() {
+                  try {
+                    scroller.scrollTop = 0;
+                    scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+                    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -800, bubbles: true, cancelable: true }));
+                  } catch (_) {}
+                }
+
+                function runCycle() {
+                  var elapsed = Date.now() - state.startedAt;
+                  if (elapsed >= $safeMaxMs || state.iteration >= state.maxIterations) {
+                    finishHydration();
+                    return;
+                  }
+                  state.iteration += 1;
+                  state.prevTurnCount = countRenderedTurns();
+                  state.prevScrollHeight = scroller.scrollHeight || 0;
+                  triggerScrollTop();
+
+                  var waitStart = Date.now();
+                  function checkSettle() {
+                    var totalElapsed = Date.now() - state.startedAt;
+                    if (totalElapsed >= $safeMaxMs) {
+                      finishHydration();
                       return;
                     }
-                    var currentTop = scroller.scrollTop || 0;
-                    if (currentTop > 0) {
-                      var nextTop = Math.max(0, currentTop - Math.max(600, scroller.clientHeight * 1.5));
-                      scroller.scrollTop = nextTop;
-                      state.stableTopCycles = 0;
-                    } else {
-                      var newHeight = scroller.scrollHeight;
-                      if (newHeight > state.lastHeight) {
-                        state.lastHeight = newHeight;
-                        state.stableTopCycles = 0;
-                        scroller.scrollTop = 0;
-                      } else {
-                        state.stableTopCycles += 1;
-                        if (state.stableTopCycles >= 2) {
-                          state.done = true;
-                          return;
-                        }
-                      }
+                    var waitedMs = Date.now() - waitStart;
+                    var spinnerActive = hasVisibleSpinner();
+                    if (waitedMs < 1800 || (spinnerActive && waitedMs < 3500)) {
+                      state.timer = setTimeout(checkSettle, 250);
+                      return;
                     }
-                    state.timer = setTimeout(step, 200);
-                  } catch (_) {
-                    state.done = true;
+                    var curTurnCount = countRenderedTurns();
+                    var curHeight = scroller.scrollHeight || 0;
+                    var grew = curTurnCount > state.prevTurnCount || curHeight > state.prevScrollHeight + 16;
+                    if (grew) {
+                      state.consecutiveStableCycles = 0;
+                      state.prevTurnCount = curTurnCount;
+                      state.prevScrollHeight = curHeight;
+                    } else {
+                      state.consecutiveStableCycles += 1;
+                    }
+                    if (state.consecutiveStableCycles >= 3 || state.iteration >= state.maxIterations) {
+                      finishHydration();
+                      return;
+                    }
+                    state.timer = setTimeout(runCycle, 120);
                   }
+                  state.timer = setTimeout(checkSettle, 1800);
                 }
-                step();
+
+                runCycle();
                 return JSON.stringify({ started: true, immediate: false });
               } catch (e) {
-                window.__multiAiHydrationState = { done: true };
+                window.__multiAiHydrationState = { done: true, iterations: 0, turns: 0 };
                 return JSON.stringify({ started: false, immediate: true });
               }
             })();
@@ -131,7 +207,10 @@ object TranscriptExtractor {
         return """
             (function() {
               var s = window.__multiAiHydrationState;
-              return JSON.stringify({ done: Boolean(!s || s.done) });
+              return JSON.stringify({
+                done: Boolean(!s || s.done),
+                iterations: s ? (s.iteration || 0) : 0
+              });
             })();
         """.trimIndent()
     }

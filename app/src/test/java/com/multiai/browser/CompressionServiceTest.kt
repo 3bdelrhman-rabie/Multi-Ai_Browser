@@ -1,17 +1,29 @@
 package com.multiai.browser
 
+import com.multiai.browser.data.settings.CompressionSettings
+import com.multiai.browser.data.settings.SummarizationMode
 import com.multiai.browser.scraper.CompressionService
+import com.multiai.browser.scraper.WebTabSummarizerDelegate
+import kotlinx.coroutines.runBlocking
+import okhttp3.CookieJar
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompressionServiceTest {
 
     @Test
-    fun zeroInfoLossPromptEnforcesSelfSufficientStateSnapshotAndFiveSections() {
+    fun zeroInfoLossPromptEnforcesOperitTwoTierCompactionAndFiveSections() {
         val prompt = CompressionService.ZERO_INFO_LOSS_SYSTEM_PROMPT
-        assertTrue(prompt.isNotBlank())
-        assertTrue(prompt.contains("90%"))
+        assertTrue(prompt.contains("High-Density Lossless State Transfer"))
+        assertTrue(prompt.contains(">90%"))
+        assertTrue(prompt.contains("[CONTEXT COMPACTION — VERIFIED STATE]"))
+        assertTrue(prompt.contains("last 6 turns"))
+        assertTrue(prompt.contains("STRIP ONLY conversational pleasantries"))
+        assertTrue(prompt.contains("100% of active code blocks"))
+        assertTrue(prompt.contains("exact file paths"))
+        assertTrue(prompt.contains("data schemas"))
         assertTrue(prompt.contains("## 1. Core Objective & Current Goal"))
         assertTrue(prompt.contains("## 2. Locked Decisions & Constraints"))
         assertTrue(prompt.contains("## 3. Exact Technical State (Code, File Paths, Variables, APIs)"))
@@ -59,7 +71,7 @@ class CompressionServiceTest {
     }
 
     @Test
-    fun deterministicLocalCompressorPreservesCodeBlocksFilePathsAllUsersAndStripsPleasantries() {
+    fun operitTwoTierCompactorCompactsOlderTurnsAndKeepsLastSixTurnsVerbatim() {
         val transcript = listOf(
             "## User\n\nPrompt 1: Setup TopicEntity.kt in room database.",
             "## Claude #1\n\nAssistant reply 1 (early setup).",
@@ -81,11 +93,13 @@ class CompressionServiceTest {
             hopNumber = 1
         )
 
+        assertTrue(brief.contains("[CONTEXT COMPACTION — VERIFIED STATE]"))
         assertTrue(brief.contains("## 1. Core Objective & Current Goal"))
         assertTrue(brief.contains("## 2. Locked Decisions & Constraints"))
         assertTrue(brief.contains("## 3. Exact Technical State (Code, File Paths, Variables, APIs)"))
         assertTrue(brief.contains("## 4. Unresolved Bugs / Edge Cases"))
         assertTrue(brief.contains("## 5. Immediate Next Action"))
+        assertTrue(brief.contains("### Verbatim Tail Window (Last 6 Turns — 100% Untouched)"))
         assertTrue(brief.contains("TopicEntity.kt"))
         assertTrue(brief.contains("WebViewPool.kt"))
         assertTrue(brief.contains("CompressionService.kt"))
@@ -94,10 +108,39 @@ class CompressionServiceTest {
         assertTrue(brief.contains("Prompt 5:"))
         assertTrue(brief.contains("val MAX_ACTIVE_WEBVIEWS = 2"))
         assertTrue(brief.contains("fun verifyPoolCap() = pool.size <= 2"))
-        assertTrue(!brief.contains("Assistant reply 1 (early setup)."))
-        assertTrue(!brief.contains("Sure!"))
-        assertTrue(!brief.contains("Certainly!"))
-        assertTrue(brief.contains("Assistant reply 2."))
+        // Older Turn 2 early filler is compacted away, while last 6 turns (Turn 5..Turn 10) stay verbatim
+        assertFalse(brief.contains("Assistant reply 1 (early setup)."))
+        assertTrue(brief.contains("Assistant reply 3 with CookieManager details."))
+        assertTrue(brief.contains("Assistant reply 4."))
         assertTrue(brief.contains("Assistant reply 5."))
     }
+
+    @Test
+    fun compressionDefaultsToCookieFreeLocalCompactorAndNeverCallsWebTabDelegate() = runBlocking {
+        val defaults = CompressionSettings()
+        assertEquals(SummarizationMode.LOCAL_DETERMINISTIC, defaults.summarizationMode)
+
+        var delegateInvoked = false
+        val delegate = WebTabSummarizerDelegate { _, _, _ ->
+            delegateInvoked = true
+            "SHOULD NOT BE CALLED"
+        }
+
+        val service = CompressionService()
+        val clientField = CompressionService::class.java.getDeclaredField("httpClient")
+        clientField.isAccessible = true
+        val okHttp = clientField.get(service) as okhttp3.OkHttpClient
+        assertEquals(CookieJar.NO_COOKIES, okHttp.cookieJar)
+
+        val legacyResult = service.compressTranscript(
+            markdownTranscript = "### Turn 1\n\nFix Gemini session.\n\n---\n\n### Turn 2\n\nUpdated CookieJar.",
+            settings = CompressionSettings(summarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER),
+            webTabDelegate = delegate
+        )
+
+        assertFalse(delegateInvoked)
+        assertEquals("local-deterministic", legacyResult.compressionModeLabel)
+        assertTrue(legacyResult.handoffBriefText.contains("[CONTEXT COMPACTION — VERIFIED STATE]"))
+    }
 }
+

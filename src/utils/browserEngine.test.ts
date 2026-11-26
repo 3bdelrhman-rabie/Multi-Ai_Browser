@@ -588,36 +588,11 @@ test('Topic Workspaces decouple topics from account slots, restore URLs/slots on
   assert.equal(restored.topics[0].activeAccountSlotId, 'gemini-1');
 });
 
-test('Zero-dependency summarization modes default to web_tab and run offline deterministic local compressor cleanly', async () => {
-  assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizationMode, 'web_tab');
+test('Operit-Style Smart Local Compactor defaults to cookie-free local_deterministic and preserves 6-turn verbatim tail', async () => {
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizationMode, 'local_deterministic');
   assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizerTabId, 'deepseek-1');
 
-  let invokedTabId = '';
-  const webTabResult = await compressTranscriptWithSettings({
-    markdown: '## User\n\nFix `WebViewPool.kt` LRU eviction.\n\n---\n\n## ChatGPT\n\n```kotlin\nval maxPool = 2\n```',
-    providerLabel: 'ChatGPT #1',
-    sourceUrl: 'https://chatgpt.com',
-    settings: DEFAULT_COMPRESSION_SETTINGS,
-    webTabSummarize: async (tabId) => {
-      invokedTabId = tabId;
-      return [
-        '## 1. Core Objective & Current Goal',
-        '- Fix WebViewPool.kt LRU eviction',
-        '## 2. Locked Decisions & Constraints',
-        '- Keep MAX_ACTIVE_WEBVIEWS = 2',
-        '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
-        '- `WebViewPool.kt`',
-        '## 4. Unresolved Bugs / Edge Cases',
-        '- None',
-        '## 5. Immediate Next Action',
-        'Verify LRU restoration.',
-      ].join('\n');
-    },
-  });
-  assert.equal(invokedTabId, 'deepseek-1');
-  assert.equal(webTabResult.compressionMode, 'web-tab-summarizer');
-
-  // Instant Local Deterministic Mode (<50ms, zero network): preserves 100% code blocks, file paths, all user prompts, final 4 assistant turns
+  let invokedWebTab = false;
   const multiTurnTranscript = [
     '## User\n\nPrompt 1: inspect TopicEntity.kt\n\n---\n\n## Claude\n\nAssistant 1 early reply',
     '## User\n\nPrompt 2: inspect TopicDao.kt\n\n---\n\n## Claude\n\nAssistant 2 reply',
@@ -626,23 +601,28 @@ test('Zero-dependency summarization modes default to web_tab and run offline det
     '## User\n\nPrompt 5: verify WebViewPool.kt\n\n---\n\n## Claude\n\nAssistant 5 latest reply\n\n```kotlin\nconst val MAX_ACTIVE_WEBVIEWS = 2\n```',
   ].join('\n---\n');
 
+  // Legacy web_tab mode also routes cleanly to cookie-free local-deterministic without calling webTabSummarize
   const localResult = await compressTranscriptWithSettings({
     markdown: multiTurnTranscript,
     providerLabel: 'Claude #1',
     sourceUrl: 'https://claude.ai/chat/99',
-    settings: {
-      ...DEFAULT_COMPRESSION_SETTINGS,
-      summarizationMode: 'local_deterministic',
+    settings: DEFAULT_COMPRESSION_SETTINGS,
+    webTabSummarize: async () => {
+      invokedWebTab = true;
+      return 'SHOULD_NOT_BE_CALLED';
     },
   });
 
+  assert.equal(invokedWebTab, false);
   assert.equal(localResult.compressionMode, 'local-deterministic');
+  assert.ok(localResult.handoffBriefText.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
+  assert.ok(localResult.handoffBriefText.includes('### Verbatim Tail Window (Last 6 Turns — 100% Untouched)'));
   for (let i = 1; i <= 5; i += 1) {
     assert.ok(localResult.handoffBriefText.includes(`Prompt ${i}:`), `Missing Prompt ${i}`);
   }
   assert.equal(localResult.handoffBriefText.includes('Assistant 1 early reply'), false);
-  for (let i = 2; i <= 5; i += 1) {
-    assert.ok(localResult.handoffBriefText.includes(`Assistant ${i}`), `Missing final Assistant ${i}`);
+  for (let i = 3; i <= 5; i += 1) {
+    assert.ok(localResult.handoffBriefText.includes(`Assistant ${i}`), `Missing tail Assistant ${i}`);
   }
   assert.ok(localResult.handoffBriefText.includes('const val MAX_ACTIVE_WEBVIEWS = 2'));
   assert.ok(localResult.handoffBriefText.includes('TopicEntity.kt'));
@@ -706,9 +686,10 @@ test('Quota-aware transfer toggle defaults OFF for strict-quota Claude and only 
   assert.equal(shouldDefaultAttachRawMd(0, false), false);
 });
 
-test('High-Density Lossless State Transfer prompt & local compiler strip pleasantries while keeping code, schemas, and constraints verbatim', () => {
+test('High-Density Lossless State Transfer prompt & Operit two-tier compiler strip older pleasantries while keeping code, schemas, constraints, and 6-turn tail verbatim', () => {
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('High-Density Lossless State Transfer'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('>90%'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('STRIP ONLY conversational pleasantries'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('100% of active code blocks'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('exact file paths'));
@@ -716,7 +697,13 @@ test('High-Density Lossless State Transfer prompt & local compiler strip pleasan
 
   const transcript = [
     '## User\n\nImplement TopicEntity schema in app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt. Must never drop activeChainId.',
-    '## Claude #1\n\nSure! Happy to help! Here is the Room schema:\n\n```kotlin\n@Entity(tableName = "topics")\ndata class TopicEntity(val topicId: String, val activeChainId: String?)\n```',
+    '## Claude #1\n\nSure! Happy to help! Early exploratory greeting.',
+    '## User\n\nAdd TopicDao interface.',
+    '## Claude #1\n\nAdded TopicDao upsert.',
+    '## User\n\nWire BrowserDatabase v4.',
+    '## Claude #1\n\nRegistered TopicEntity in BrowserDatabase.kt.',
+    '## User\n\nVerify Room annotation.',
+    '## Claude #1\n\nFinal Room schema:\n\n```kotlin\n@Entity(tableName = "topics")\ndata class TopicEntity(val topicId: String, val activeChainId: String?)\n```',
   ].join('\n---\n');
 
   const brief = buildDeterministicHandoffBrief({
@@ -724,11 +711,15 @@ test('High-Density Lossless State Transfer prompt & local compiler strip pleasan
     providerLabel: 'Claude #1',
     sourceUrl: 'https://claude.ai/chat/101',
     chunkCount: 1,
-    modelName: 'instant-local-offline',
+    modelName: 'operit-local-offline',
   });
 
+  assert.ok(brief.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
   assert.equal(brief.includes('Sure!'), false);
   assert.equal(brief.includes('Happy to help!'), false);
+  assert.equal(brief.includes('Early exploratory greeting.'), false);
+  assert.ok(brief.includes('### Verbatim Tail Window (Last 6 Turns — 100% Untouched)'));
+  assert.ok(brief.includes('Added TopicDao upsert.'));
   assert.ok(brief.includes('app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt'));
   assert.ok(brief.includes('@Entity(tableName = "topics")'));
   assert.ok(brief.includes('Must never drop activeChainId'));
@@ -2035,6 +2026,7 @@ test('Multi-turn wrapper prevention splits outer wrappers and deterministic comp
     sourceUrl: 'https://chatgpt.com/c/wrapped',
     settings: { ...DEFAULT_COMPRESSION_SETTINGS, summarizationMode: 'local_deterministic' },
   });
+  assert.ok(compressed.handoffBriefText.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
   assert.ok(compressed.handoffBriefText.includes('Prompt 1:'));
   assert.ok(compressed.handoffBriefText.includes('Prompt 5:'));
   assert.equal(compressed.handoffBriefText.includes('Assistant 1 early reply'), false);
@@ -2042,7 +2034,7 @@ test('Multi-turn wrapper prevention splits outer wrappers and deterministic comp
   assert.ok(compressed.handoffBriefText.includes('AppCompatDelegate.setDefaultNightMode'));
 });
 
-test('Android Google Sign-In cookie preservation, AppCompat dark mode, and async WebView isolation are synchronized', () => {
+test('Android Google Sign-In cookie preservation, cookie-free summarization, and AppCompat dark mode are synchronized', () => {
   const libsToml = fs.readFileSync(path.resolve(process.cwd(), 'gradle/libs.versions.toml'), 'utf-8');
   assert.ok(libsToml.includes('appcompat = "1.7.0"'));
   assert.ok(libsToml.includes('androidx-appcompat'));
@@ -2080,16 +2072,19 @@ test('Android Google Sign-In cookie preservation, AppCompat dark mode, and async
     path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/scraper/CompressionService.kt'),
     'utf-8'
   );
-  assert.ok(compressionService.includes('extractFinalTurnFromTranscript'));
-  assert.ok(compressionService.includes('buildCheckStreamingScript'));
+  assert.ok(compressionService.includes('CookieJar.NO_COOKIES'));
+  assert.ok(compressionService.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
+  assert.ok(compressionService.includes('VERBATIM_TAIL_TURNS = 6'));
 
   const browserVm = fs.readFileSync(
     path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt'),
     'utf-8'
   );
   assert.ok(browserVm.includes('getOrCreateAsync'));
-  assert.ok(browserVm.includes('activateSlotIsolationAsync'));
-  assert.ok(browserVm.includes('extractFinalTurnFromTranscript'));
+  assert.ok(browserVm.includes('webTabDelegate = null'));
+  assert.equal(browserVm.includes('runBackgroundWebTabSummarizer'), false);
+  assert.ok(browserVm.includes('buildScrollUpHydrationScript(18_000L)'));
+  assert.ok(browserVm.includes('withTimeoutOrNull(18_500L)'));
 });
 
 test('Long-chat threshold enforces +25,000 char increment gating and mutes while suppressed', () => {
@@ -2206,7 +2201,11 @@ test('attachMarkdownFileToDomContainer dispatches synthetic paste and updates in
   assert.deepEqual(fileInputEvents, ['input', 'change']);
 });
 
-test('Quick Provider Presets expose Pollinations AI keyless, NVIDIA NIM, OpenRouter, Local Proxy, Web-Tab, and Local modes', () => {
+test('Quick Provider Presets expose Operit Smart Local default, Pollinations AI keyless, NVIDIA NIM, OpenRouter, and Local Proxy', () => {
+  const localDefault = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'local-deterministic');
+  assert.ok(localDefault);
+  assert.equal(localDefault.summarizationMode, 'local_deterministic');
+
   const pollinations = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'pollinations');
   assert.ok(pollinations);
   assert.equal(pollinations.baseUrl, 'https://text.pollinations.ai/openai');
@@ -2228,7 +2227,7 @@ test('Quick Provider Presets expose Pollinations AI keyless, NVIDIA NIM, OpenRou
   assert.equal(localProxy.baseUrl, 'http://127.0.0.1:8080/v1');
 });
 
-test('All 6 daily-driver Android Kotlin fixes and GitHub Actions CI configs are in place and synchronized', () => {
+test('Operit two-tier compaction, cookie-free summarization, 18s deep-scroll hydrator, fixed CompressionServiceTest, and CI configs are synced', () => {
   const readApp = (relPath: string) =>
     fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
 
@@ -2239,21 +2238,39 @@ test('All 6 daily-driver Android Kotlin fixes and GitHub Actions CI configs are 
   const browserVm = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
   assert.ok(browserVm.includes('lastThresholdAlertCharCountByTab'));
   assert.ok(browserVm.includes('extractTranscriptWithHydration'));
+  assert.ok(browserVm.includes('Hydrating full chat history...'));
   assert.ok(browserVm.includes('buildAttachMarkdownFileScript'));
 
   const transcriptExtractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
-  assert.ok(transcriptExtractorKt.includes('buildScrollUpHydrationScript'));
+  assert.ok(transcriptExtractorKt.includes('buildScrollUpHydrationScript(maxDurationMs: Long = 18_000L)'));
+  assert.ok(transcriptExtractorKt.includes('maxIterations: 25'));
+  assert.ok(transcriptExtractorKt.includes('waitedMs < 1800'));
+  assert.ok(transcriptExtractorKt.includes('consecutiveStableCycles >= 3'));
+  assert.ok(transcriptExtractorKt.includes('MutationObserver'));
+  assert.ok(transcriptExtractorKt.includes('WheelEvent'));
+  assert.ok(transcriptExtractorKt.includes('[role="progressbar"], mat-spinner, .loading'));
   assert.ok(transcriptExtractorKt.includes('buildHydrationStatusScript'));
 
   const compressionServiceKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
   assert.ok(compressionServiceKt.includes('High-Density Lossless State Transfer'));
+  assert.ok(compressionServiceKt.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
+  assert.ok(compressionServiceKt.includes('CookieJar.NO_COOKIES'));
   assert.ok(compressionServiceKt.includes("button[data-testid='send-button']"));
   assert.ok(compressionServiceKt.includes('.send-button'));
+
+  const compressionSettingsRepo = readApp('app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt');
+  assert.ok(compressionSettingsRepo.includes('SummarizationMode = SummarizationMode.LOCAL_DETERMINISTIC'));
+
+  const compressionTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+  assert.equal(compressionTestKt.includes('Self-Sufficient State Snapshot'), false);
+  assert.ok(compressionTestKt.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
+  assert.ok(compressionTestKt.includes('CookieJar.NO_COOKIES'));
 
   const settingsScreenKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
   assert.ok(settingsScreenKt.includes('text.pollinations.ai/openai'));
   assert.ok(settingsScreenKt.includes('integrate.api.nvidia.com'));
   assert.ok(settingsScreenKt.includes('openrouter.ai'));
+  assert.ok(settingsScreenKt.includes('Operit Local (Offline)'));
 
   const handoffInjectorKt = readApp('app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt');
   assert.ok(handoffInjectorKt.includes('buildAttachMarkdownFileScript'));

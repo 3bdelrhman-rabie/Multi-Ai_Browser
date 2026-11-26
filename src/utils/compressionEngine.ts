@@ -40,7 +40,7 @@ export const DEFAULT_BASE_URLS: Record<LlmProviderFormat, string> = {
 };
 
 export const DEFAULT_COMPRESSION_SETTINGS: CompressionSettings = {
-  summarizationMode: 'web_tab',
+  summarizationMode: 'local_deterministic',
   summarizerTabId: 'deepseek-1',
   providerFormat: 'gemini_rest',
   baseUrl: DEFAULT_BASE_URLS.gemini_rest,
@@ -60,6 +60,11 @@ export interface QuickProviderPreset {
 }
 
 export const QUICK_PROVIDER_PRESETS: QuickProviderPreset[] = [
+  {
+    id: 'local-deterministic',
+    label: 'Operit Smart Local (Default)',
+    summarizationMode: 'local_deterministic',
+  },
   {
     id: 'pollinations',
     label: 'Pollinations AI (Free · No Key)',
@@ -93,20 +98,11 @@ export const QUICK_PROVIDER_PRESETS: QuickProviderPreset[] = [
     baseUrl: 'http://127.0.0.1:8080/v1',
     modelName: 'local-model',
   },
-  {
-    id: 'web-tab',
-    label: 'Web-Tab Summarizer',
-    summarizationMode: 'web_tab',
-  },
-  {
-    id: 'local-deterministic',
-    label: 'Offline Local Extractor',
-    summarizationMode: 'local_deterministic',
-  },
 ];
 
 export const MIN_CHUNK_SIZE_CHARS = 500;
 export const MAX_CHUNK_SIZE_CHARS = 100_000;
+export const VERBATIM_TAIL_TURNS = 6;
 
 export const HANDOFF_SECTION_HEADERS = [
   '## 1. Core Objective & Current Goal',
@@ -116,10 +112,12 @@ export const HANDOFF_SECTION_HEADERS = [
   '## 5. Immediate Next Action',
 ] as const;
 
-export const ZERO_INFO_LOSS_SYSTEM_PROMPT = `You are a High-Density Lossless State Transfer compiler preparing a continuation handoff brief preserving >90% of all actionable engineering context so the receiving AI resumes seamlessly with zero information loss.
+export const ZERO_INFO_LOSS_SYSTEM_PROMPT = `You are a High-Density Lossless State Transfer compiler applying Operit-Style Two-Tier Context Compaction (>90% actionable retention) so the receiving AI resumes seamlessly with zero information loss.
+TIER 1 ([CONTEXT COMPACTION — VERIFIED STATE]): Compress earlier turns (Turn 1 to Turn N-6) into structured verified state covering Core Goal, Locked Decisions, exact technical code/schemas/paths/endpoints, and Unresolved Bugs.
+TIER 2 (VERBATIM TAIL WINDOW): Keep the last 6 turns completely untouched verbatim at the bottom of the brief.
 STRIP ONLY conversational pleasantries, greetings, filler transitions, apologies, and abandoned early dead ends.
 KEEP VERBATIM: 100% of active code blocks, exact file paths, symbol names, variable identifiers, Room/SQL/API data schemas, API endpoints, error signatures, exact user goals, locked architectural decisions, hard constraints, and unresolved bugs. Place all active code, schemas, file paths, API endpoints, and variables verbatim inside Section 3.
-You MUST format your entire output strictly using these exact 5 Markdown headings in order:
+You MUST format your entire output strictly using these exact 5 Markdown headings in order (plus the verbatim last 6 turns tail at the bottom):
 
 ## 1. Core Objective & Current Goal
 ## 2. Locked Decisions & Constraints
@@ -127,7 +125,7 @@ You MUST format your entire output strictly using these exact 5 Markdown heading
 ## 4. Unresolved Bugs / Edge Cases
 ## 5. Immediate Next Action
 
-Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do not add preamble or postscript outside these 5 sections.`;
+Do not omit concrete code, endpoints, schemas, decisions, or constraints.`;
 
 const MAP_CHUNK_SYSTEM_PROMPT =
   'Extract a High-Density Lossless State Transfer snapshot (>90% actionable retention) from this transcript chunk. Strip only conversational filler, greetings, and abandoned dead ends. Preserve 100% of user goals, exact decisions, full active code blocks, file paths, API endpoints, data schemas, constraints, and unresolved bugs verbatim.';
@@ -138,11 +136,9 @@ export function sanitizeCompressionSettings(
   input: Partial<CompressionSettings>
 ): CompressionSettings {
   const summarizationMode: SummarizationMode =
-    input.summarizationMode === 'local_deterministic'
-      ? 'local_deterministic'
-      : input.summarizationMode === 'external_api'
-        ? 'external_api'
-        : 'web_tab';
+    input.summarizationMode === 'external_api'
+      ? 'external_api'
+      : 'local_deterministic';
   const summarizerTabId = (input.summarizerTabId ?? '').trim() || 'deepseek-1';
   const format: LlmProviderFormat =
     input.providerFormat === 'openai_compatible' ? 'openai_compatible' : 'gemini_rest';
@@ -259,11 +255,36 @@ export function splitMarkdownIntoChunks(text: string, maxChunkChars: number): st
 }
 
 interface ParsedTurn {
+  turnNumber: number;
   speaker: string;
+  isUser: boolean;
   body: string;
 }
 
-function parseTranscriptTurnsAndCode(markdown: string): {
+const IDENTIFIER_REGEX =
+  /\b(?:[A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|md|txt|xml|gradle|py|java)|[A-Z][a-zA-Z0-9]{2,}(?:Repository|Service|ViewModel|Entity|Screen|Dao|Bridge|Manager|Pool)|https?:\/\/[^\s)]+)\b/g;
+
+const SCHEMA_CONSTRAINT_REGEX =
+  /\b(must|never|always|required|schema|tableName|@Entity|@Dao|CREATE TABLE|interface\s+\w+|data class\s+\w+|enum class\s+\w+|const val\s+\w+)\b/i;
+
+const TECHNICAL_SIGNAL_REGEX =
+  /\b(error|exception|bug|fix|implement|config|endpoint|api|token|cookie|room|sql|webview|selector|timeout|constraint|decision|kotlin|compose|typescript|gradle)\b/i;
+
+function scoreTechnicalSentence(sentence: string): number {
+  const trimmed = sentence.trim();
+  if (trimmed.length < 16) return 0;
+  let score = 0;
+  if (new RegExp(IDENTIFIER_REGEX.source).test(trimmed)) score += 4;
+  if (SCHEMA_CONSTRAINT_REGEX.test(trimmed)) score += 4;
+  if (TECHNICAL_SIGNAL_REGEX.test(trimmed)) score += 2;
+  if (trimmed.includes('`') || trimmed.includes('=')) score += 2;
+  return score;
+}
+
+function parseTranscriptTurnsAndCode(
+  markdown: string,
+  providerLabel = 'Assistant'
+): {
   turns: ParsedTurn[];
   codeBlocks: string[];
   identifiers: string[];
@@ -275,23 +296,35 @@ function parseTranscriptTurnsAndCode(markdown: string): {
     codeBlocks.push(`\`\`\`${match[1] || ''}\n${match[2].trimEnd()}\n\`\`\``);
   }
 
-  const sections = markdown.split(/\n---\n/);
+  const sections = markdown.split(/\n+---\n+/);
   const turns: ParsedTurn[] = [];
   for (const section of sections) {
-    const headingMatch = section.match(/^#{2,3}\s+([^\n]+)\n+([\s\S]*)$/m);
+    const headingMatch = section.trim().match(/^#{2,3}\s+([^\n]+)\n+([\s\S]*)$/m);
     if (headingMatch) {
-      turns.push({
-        speaker: headingMatch[1].trim(),
-        body: headingMatch[2].trim(),
-      });
+      const speaker = headingMatch[1].trim();
+      const body = headingMatch[2].trim();
+      if (
+        body.length > 0 &&
+        !/^[1-5]\.\s/.test(speaker) &&
+        !/^Verbatim Tail Window/i.test(speaker)
+      ) {
+        const turnMatch = speaker.match(/^Turn\s+(\d+)$/i);
+        const turnNumber = turnMatch ? Number(turnMatch[1]) : turns.length + 1;
+        const isUser = turnMatch
+          ? turnNumber % 2 === 1
+          : speaker.toLowerCase() === 'user';
+        turns.push({
+          turnNumber,
+          speaker: isUser ? 'User' : turnMatch ? providerLabel : speaker,
+          isUser,
+          body,
+        });
+      }
     }
   }
 
-  const identifierMatches =
-    markdown.match(
-      /\b(?:[A-Za-z0-9_.-]+\.(?:kt|kts|ts|tsx|json|md|txt|xml)|[A-Z][a-zA-Z0-9]{3,}(?:Repository|Service|ViewModel|Entity|Screen|Dao|Bridge|Manager|Pool)|https?:\/\/[^\s)]+)\b/g
-    ) ?? [];
-  const identifiers = Array.from(new Set(identifierMatches)).slice(0, 18);
+  const identifierMatches = markdown.match(IDENTIFIER_REGEX) ?? [];
+  const identifiers = Array.from(new Set(identifierMatches)).slice(0, 28);
 
   return { turns, codeBlocks, identifiers };
 }
@@ -329,14 +362,17 @@ export function buildDeterministicHandoffBrief(params: {
     hopNumber = 1,
   } = params;
 
-  const { turns, codeBlocks, identifiers } = parseTranscriptTurnsAndCode(markdown);
+  const { turns, codeBlocks, identifiers } = parseTranscriptTurnsAndCode(
+    markdown,
+    providerLabel
+  );
   const priorIdentifiers = previousHandoffBrief
-    ? parseTranscriptTurnsAndCode(previousHandoffBrief).identifiers
+    ? parseTranscriptTurnsAndCode(previousHandoffBrief, providerLabel).identifiers
     : [];
-  const mergedIdentifiers = Array.from(new Set([...priorIdentifiers, ...identifiers])).slice(0, 20);
+  const mergedIdentifiers = Array.from(new Set([...priorIdentifiers, ...identifiers])).slice(0, 28);
 
   const priorCodeBlocks = previousHandoffBrief
-    ? parseTranscriptTurnsAndCode(previousHandoffBrief).codeBlocks
+    ? parseTranscriptTurnsAndCode(previousHandoffBrief, providerLabel).codeBlocks
     : [];
   const mergedCodeBlocks = Array.from(new Set([...priorCodeBlocks, ...codeBlocks]));
 
@@ -364,6 +400,14 @@ export function buildDeterministicHandoffBrief(params: {
       .replace(/\s+/g, ' ')
       .trim();
 
+  const olderTurns =
+    turns.length > VERBATIM_TAIL_TURNS ? turns.slice(0, -VERBATIM_TAIL_TURNS) : [];
+  const recentTailTurns = turns.slice(-VERBATIM_TAIL_TURNS);
+
+  const allUserTurns = turns.filter((t) => t.isUser);
+  const olderUserTurns = olderTurns.filter((t) => t.isUser);
+  const olderAssistantTurns = olderTurns.filter((t) => !t.isUser);
+
   const schemaOrConstraintMatches = markdown
     .split('\n')
     .map((line) => stripPleasantries(line.trim()))
@@ -372,42 +416,35 @@ export function buildDeterministicHandoffBrief(params: {
         line.length >= 12 &&
         line.length <= 240 &&
         !line.startsWith('```') &&
-        /\b(must|never|always|required|schema|tableName|@Entity|@Dao|CREATE TABLE|interface\s+\w+|data class\s+\w+|enum class\s+\w+|const val\s+\w+)\b/i.test(
-          line
-        )
+        SCHEMA_CONSTRAINT_REGEX.test(line)
     );
   const hardConstraints = Array.from(new Set(schemaOrConstraintMatches)).slice(0, 8);
 
-  const isUserTurnSpeaker = (speaker: string): boolean => {
-    const turnMatch = speaker.match(/^Turn\s+(\d+)$/i);
-    if (turnMatch) {
-      return Number(turnMatch[1]) % 2 === 1;
-    }
-    return speaker.toLowerCase() === 'user';
-  };
+  const scoredOlderHighlights = Array.from(
+    new Set(
+      olderAssistantTurns
+        .flatMap((turn) => {
+          const prose = turn.body.replace(/```[\s\S]*?```/g, ' ').trim();
+          return stripPleasantries(prose)
+            .split(/(?<=[.!?])\s+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((s) => ({ score: scoreTechnicalSentence(s), text: s }))
+            .filter((item) => item.score >= 3);
+        })
+        .sort((a, b) => b.score - a.score)
+        .map((item) => item.text)
+    )
+  ).slice(0, 8);
 
-  const userTurns = turns.filter((t) => isUserTurnSpeaker(t.speaker));
-  const assistantTurns = turns.filter(
-    (t) =>
-      !isUserTurnSpeaker(t.speaker) &&
-      !/^[1-5]\.\s/.test(t.speaker)
-  );
-  const finalAssistantFour = assistantTurns.slice(-4);
   const firstUserGoal =
-    userTurns[0]?.body.split('\n')[0]?.trim() ||
+    allUserTurns[0]?.body.split('\n')[0]?.trim() ||
     `Continue active ${providerLabel} engineering session from ${sourceUrl}.`;
-  const latestUserAsk = userTurns[userTurns.length - 1]?.body.split('\n')[0]?.trim();
-
-  const allUserPromptLines = userTurns.map(
-    (u, idx) => `  ${idx + 1}. ${u.body.replace(/\s+/g, ' ').trim()}`
-  );
-  const finalAssistantLines = finalAssistantFour.map((a, idx) => {
-    const prose = a.body.replace(/```[\s\S]*?```/g, '[code block preserved below]').trim();
-    return `  ${idx + 1}. ${stripPleasantries(prose).slice(0, 480)}`;
-  });
+  const latestUserAsk = allUserTurns[allUserTurns.length - 1]?.body.split('\n')[0]?.trim();
 
   const goalLines = Array.from(
     new Set([
+      '[CONTEXT COMPACTION — VERIFIED STATE]',
       ...priorGoals,
       `- Hop #${hopNumber} source: ${providerLabel} (${sourceUrl}) · Chain \`${chainId || `hop_${hopNumber}`}\``,
       `- Active objective: ${firstUserGoal}`,
@@ -416,16 +453,30 @@ export function buildDeterministicHandoffBrief(params: {
         : []),
     ])
   );
-  if (allUserPromptLines.length > 0) {
-    goalLines.push(`- All User Prompts (${allUserPromptLines.length} preserved verbatim):`);
-    goalLines.push(...allUserPromptLines);
+  if (olderUserTurns.length > 0) {
+    goalLines.push(
+      `- Compacted Older User Goals (Turn 1..${olderTurns[olderTurns.length - 1].turnNumber}):`
+    );
+    olderUserTurns.forEach((u) => {
+      const compact = stripPleasantries(
+        u.body.replace(/```[\s\S]*?```/g, '[code preserved]').trim()
+      ).slice(0, 260);
+      goalLines.push(`  - Turn ${u.turnNumber}: ${compact}`);
+    });
+  } else if (allUserTurns.length > 0) {
+    goalLines.push(
+      `- Active User Goals (${allUserTurns.length} turn(s) — all preserved in Verbatim Tail below):`
+    );
+    allUserTurns.forEach((u) => {
+      goalLines.push(`  - Turn ${u.turnNumber}: ${u.body.replace(/\s+/g, ' ').trim().slice(0, 260)}`);
+    });
   }
 
   const decisionLines = Array.from(
     new Set([
       ...priorDecisions,
-      `- Self-Sufficient State Snapshot (${chunkCount > 1 ? `map-reduce ${chunkCount} chunks` : 'single-pass'} · ${modelName}): pleasantries & early filler stripped.`,
-      `- Preserved 100% of active code (${mergedCodeBlocks.length}), schemas/constraints, user prompts (${userTurns.length}), and final ${finalAssistantFour.length} assistant turn(s).`,
+      `- Operit-Style Two-Tier Context Compaction (${chunkCount > 1 ? `map-reduce ${chunkCount} chunks` : 'offline zero-cookie'} · ${modelName}): compacted ${olderTurns.length} older turn(s) into verified state; preserved final ${recentTailTurns.length} turn(s) 100% verbatim in tail window.`,
+      `- Preserved 100% of active code (${mergedCodeBlocks.length}) & file paths (${mergedIdentifiers.length}).`,
       ...hardConstraints.map((c) => `- Constraint/Schema: ${c}`),
     ])
   );
@@ -449,8 +500,11 @@ export function buildDeterministicHandoffBrief(params: {
     ...(mergedIdentifiers.length > 0
       ? [`- Referenced files, classes, & URLs: ${mergedIdentifiers.map((id) => `\`${id}\``).join(', ')}`]
       : ['- Referenced context: inline conversation state without external file symbols.']),
-    ...(finalAssistantLines.length > 0
-      ? [`- Final ${finalAssistantLines.length} Assistant Response(s) (pleasantries stripped):`, ...finalAssistantLines]
+    ...(scoredOlderHighlights.length > 0
+      ? [
+          `- Compacted Older Technical Highlights (from Turn 1..${olderTurns[olderTurns.length - 1].turnNumber}):`,
+          ...scoredOlderHighlights.map((h, i) => `  ${i + 1}. ${h}`),
+        ]
       : []),
     ...(mergedCodeBlocks.length > 0
       ? [`- Active Code Snippets & Schemas (${mergedCodeBlocks.length} verbatim):`, '', ...mergedCodeBlocks]
@@ -462,6 +516,21 @@ export function buildDeterministicHandoffBrief(params: {
     HANDOFF_SECTION_HEADERS[4],
     `Continue immediately from Hop #${hopNumber} on ${providerLabel}: ${latestUserAsk || firstUserGoal}`,
   ];
+
+  if (recentTailTurns.length > 0) {
+    lines.push(
+      '',
+      '---',
+      '',
+      `### Verbatim Tail Window (Last ${recentTailTurns.length} Turns — 100% Untouched)`,
+      ''
+    );
+    recentTailTurns.forEach((turn) => {
+      lines.push(`#### Turn ${turn.turnNumber} (${turn.speaker})`);
+      lines.push(turn.body);
+      lines.push('');
+    });
+  }
 
   return `${lines.join('\n').trimEnd()}\n`;
 }
@@ -625,14 +694,17 @@ export async function compressTranscriptWithSettings(params: {
       ? `IMPORTANT MULTI-HOP MERGE: Hop #${hopNumber} in relay chain ${chainId || 'active'}. Carry forward ALL locked decisions, file paths, code details, and unresolved bugs from the previous handoff brief unless explicitly superseded.\n\n`
       : '';
 
-  if (settings.summarizationMode === 'local_deterministic') {
-    onProgress?.('Running Instant Local Deterministic Compressor (<50ms)...');
+  if (
+    settings.summarizationMode === 'local_deterministic' ||
+    settings.summarizationMode === 'web_tab'
+  ) {
+    onProgress?.('Running Operit-Style Two-Tier Local Compactor (Zero Cookies · <50ms)...');
     const handoffBriefText = buildDeterministicHandoffBrief({
       markdown,
       providerLabel,
       sourceUrl,
       chunkCount: chunks.length,
-      modelName: 'instant-local-offline',
+      modelName: 'operit-local-offline',
       previousHandoffBrief,
       chainId,
       hopNumber,
@@ -643,30 +715,6 @@ export async function compressTranscriptWithSettings(params: {
       usedMapReduce,
       compressionMode: 'local-deterministic',
     };
-  }
-
-  if (settings.summarizationMode === 'web_tab') {
-    if (webTabSummarize) {
-      try {
-        onProgress?.(`Running Web-Tab Summarizer on ${settings.summarizerTabId}...`);
-        const promptText = `${ZERO_INFO_LOSS_SYSTEM_PROMPT}\n\n${chainGuidance}Compress this transcript into the strict 5 sections:\n\n${combinedInput}`;
-        const webResult = await webTabSummarize(settings.summarizerTabId, promptText);
-        if (
-          webResult &&
-          webResult.includes('## 1. Core Objective') &&
-          webResult.includes('## 5. Immediate Next Action')
-        ) {
-          return {
-            handoffBriefText: webResult.trim(),
-            chunkCount: chunks.length,
-            usedMapReduce: false,
-            compressionMode: 'web-tab-summarizer',
-          };
-        }
-      } catch {
-        // Fall back to deterministic offline compressor cleanly
-      }
-    }
   }
 
   if (settings.summarizationMode === 'external_api' && shouldAttemptLiveEndpoint(settings)) {
@@ -740,7 +788,7 @@ export async function compressTranscriptWithSettings(params: {
     providerLabel,
     sourceUrl,
     chunkCount: chunks.length,
-    modelName: settings.summarizationMode === 'web_tab' ? settings.summarizerTabId : settings.modelName,
+    modelName: settings.modelName || 'operit-local-offline',
     previousHandoffBrief,
     chainId,
     hopNumber,

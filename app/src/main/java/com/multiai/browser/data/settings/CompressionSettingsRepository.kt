@@ -13,16 +13,16 @@ enum class SummarizationMode(
     val description: String
 ) {
     WEB_TAB_SUMMARIZER(
-        displayName = "Web-Tab Summarizer",
-        description = "Uses a free logged-in web tab (DeepSeek or Gemini) in the background via evaluateJavascript—zero API keys or proxies required."
+        displayName = "Operit Local Fallback (Zero Cookies)",
+        description = "Hidden background WebView tab hijacking is disabled to prevent CookieManager conflicts; routes cleanly to the Operit-Style Smart Local Compactor."
     ),
     LOCAL_DETERMINISTIC(
-        displayName = "Instant Local (Offline)",
-        description = "Pure offline Kotlin parser preserving 100% of code blocks, file paths, all user prompts, and the final 4 assistant responses in <50ms."
+        displayName = "Operit Smart Local (Offline · Default)",
+        description = "Operit-style two-tier compaction: structural summary of older turns + verbatim last-6-turns tail. Zero API keys, zero cookies, <50ms."
     ),
     EXTERNAL_API(
-        displayName = "External API",
-        description = "Optional OpenAI-compatible gateway or Google Gemini REST endpoint."
+        displayName = "External API (No Cookies)",
+        description = "Optional OpenAI-compatible or Gemini REST endpoint isolated with CookieJar.NO_COOKIES (never touches WebView session cookies)."
     )
 }
 
@@ -44,7 +44,7 @@ enum class LlmProviderFormat(
 }
 
 data class CompressionSettings(
-    val summarizationMode: SummarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER,
+    val summarizationMode: SummarizationMode = SummarizationMode.LOCAL_DETERMINISTIC,
     val summarizerTabId: String = DEFAULT_SUMMARIZER_TAB_ID,
     val providerFormat: LlmProviderFormat = LlmProviderFormat.GEMINI_REST,
     val baseUrl: String = LlmProviderFormat.GEMINI_REST.defaultBaseUrl,
@@ -61,8 +61,9 @@ data class CompressionSettings(
 }
 
 /**
- * Persists zero-dependency summarization preferences (Web-Tab Summarizer, Instant Local Offline,
- * or optional External API) in [EncryptedSharedPreferences] backed by Android Keystore [MasterKey].
+ * Persists zero-cookie summarization preferences (Operit Smart Local Offline default,
+ * or optional External API with CookieJar.NO_COOKIES) in [EncryptedSharedPreferences]
+ * backed by Android Keystore [MasterKey].
  */
 class CompressionSettingsRepository(appContext: Context) {
 
@@ -73,7 +74,13 @@ class CompressionSettingsRepository(appContext: Context) {
     fun getCurrent(): CompressionSettings = _settings.value
 
     fun saveSettings(updated: CompressionSettings) {
+        val effectiveMode = if (updated.summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
+            SummarizationMode.LOCAL_DETERMINISTIC
+        } else {
+            updated.summarizationMode
+        }
         val sanitized = updated.copy(
+            summarizationMode = effectiveMode,
             summarizerTabId = updated.summarizerTabId.trim()
                 .ifBlank { CompressionSettings.DEFAULT_SUMMARIZER_TAB_ID },
             baseUrl = updated.baseUrl.trim().trimEnd('/'),
@@ -105,10 +112,15 @@ class CompressionSettingsRepository(appContext: Context) {
     private fun readFromPrefs(): CompressionSettings {
         val modeName = prefs.getString(
             KEY_SUMMARIZATION_MODE,
-            SummarizationMode.WEB_TAB_SUMMARIZER.name
+            SummarizationMode.LOCAL_DETERMINISTIC.name
         )
-        val summarizationMode = SummarizationMode.entries.firstOrNull { it.name == modeName }
-            ?: SummarizationMode.WEB_TAB_SUMMARIZER
+        val parsedMode = SummarizationMode.entries.firstOrNull { it.name == modeName }
+            ?: SummarizationMode.LOCAL_DETERMINISTIC
+        val summarizationMode = if (parsedMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
+            SummarizationMode.LOCAL_DETERMINISTIC
+        } else {
+            parsedMode
+        }
         val summarizerTabId = prefs.getString(
             KEY_SUMMARIZER_TAB_ID,
             CompressionSettings.DEFAULT_SUMMARIZER_TAB_ID

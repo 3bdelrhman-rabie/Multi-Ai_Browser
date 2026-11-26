@@ -644,7 +644,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 isExtracting = true,
                 longChatAlert = null,
-                compressionStatusMessage = "Scrolling & hydrating ${targetTab.customLabel} chat history..."
+                compressionStatusMessage = "Hydrating full chat history..."
             )
         }
 
@@ -1108,11 +1108,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         profile: com.multiai.browser.scraper.ScraperProfile,
         timestampMs: Long
     ) = withContext(Dispatchers.Main) {
-        webViewPool.evaluateJavascriptAsync(tabId, TranscriptExtractor.buildScrollUpHydrationScript(4_000L))
+        webViewPool.evaluateJavascriptAsync(tabId, TranscriptExtractor.buildScrollUpHydrationScript(18_000L))
         val statusScript = TranscriptExtractor.buildHydrationStatusScript()
-        withTimeoutOrNull(4_200L) {
+        withTimeoutOrNull(18_500L) {
             while (true) {
-                delay(180L)
+                delay(250L)
                 val statusRaw = webViewPool.evaluateJavascriptAsync(tabId, statusScript)
                 val done = statusRaw?.let { parseEvalJsonObject(it)?.optBoolean("done", true) } ?: true
                 if (done) return@withTimeoutOrNull true
@@ -1149,11 +1149,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 isExtracting = true,
                 longChatAlert = null,
-                compressionStatusMessage = if (openTargetPicker) {
-                    "Hydrating & extracting ${targetTab.customLabel} (Hop #$hopNumber)..."
-                } else {
-                    "Hydrating & extracting chat for summary..."
-                }
+                compressionStatusMessage = "Hydrating full chat history..."
             )
         }
 
@@ -1208,15 +1204,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 var chunkCount = 1
                 var compressionError: String? = null
 
-                val webTabDelegate = WebTabSummarizerDelegate { preferredTabId, promptText, onProgress ->
-                    runBackgroundWebTabSummarizer(
-                        sourceTabId = targetTab.tabId,
-                        preferredTabId = preferredTabId,
-                        promptText = promptText,
-                        onProgress = onProgress
-                    )
-                }
-
                 try {
                     val compressionResult = compressionService.compressTranscript(
                         markdownTranscript = transcript.markdownContent,
@@ -1226,7 +1213,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         hopNumber = hopNumber,
                         sourceProviderLabel = targetTab.customLabel,
                         sourceUrl = targetTab.currentUrl,
-                        webTabDelegate = webTabDelegate,
+                        webTabDelegate = null,
                         onProgress = { status ->
                             _uiState.update { it.copy(compressionStatusMessage = status) }
                         }
@@ -1336,112 +1323,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
-    }
-
-    private suspend fun runBackgroundWebTabSummarizer(
-        sourceTabId: String,
-        preferredTabId: String,
-        promptText: String,
-        onProgress: (String) -> Unit
-    ): String? {
-        val state = _uiState.value
-        val candidateTab = state.tabs[preferredTabId]?.takeIf { it.tabId != sourceTabId }
-            ?: state.orderedTabs.firstOrNull { it.tabId != sourceTabId && (it.preset == AiPreset.DEEPSEEK || it.preset == AiPreset.GEMINI) }
-            ?: state.orderedTabs.firstOrNull { it.tabId != sourceTabId }
-            ?: return null
-
-        onProgress("Preparing ${candidateTab.customLabel} in background slot (LRU cap 2)...")
-        webViewPool.getOrCreateAsync(
-            tabId = candidateTab.tabId,
-            preset = candidateTab.preset,
-            initialUrl = candidateTab.preset.freshChatUrl,
-            isDesktopMode = candidateTab.isDesktopMode,
-            switchCookieIsolation = true,
-            protectedTabId = sourceTabId
-        )
-        withContext(Dispatchers.Main) {
-            webViewPool.loadUrl(candidateTab.tabId, candidateTab.preset.freshChatUrl)
-        }
-        syncPoolState()
-
-        val profile = scraperConfigRepository.getProfile(
-            providerId = candidateTab.preset.id,
-            currentUrl = candidateTab.preset.freshChatUrl
-        )
-        val readyScript = HandoffInjector.buildReadyCheckScript(profile)
-        val ready = withTimeoutOrNull(10_000L) {
-            while (true) {
-                val eval = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, readyScript)
-                if (HandoffInjector.parseReadyCheckResult(eval)) return@withTimeoutOrNull true
-                delay(250L)
-            }
-            @Suppress("UNREACHABLE_CODE")
-            false
-        } ?: false
-
-        if (!ready) {
-            restoreSourceIsolation(sourceTabId)
-            return null
-        }
-
-        onProgress("Injecting compression prompt into ${candidateTab.customLabel}...")
-        val injectEval = webViewPool.evaluateJavascriptAsync(
-            candidateTab.tabId,
-            HandoffInjector.buildInjectPromptScript(profile, promptText)
-        )
-        if (!HandoffInjector.parseInjectionResult(injectEval).injected) {
-            restoreSourceIsolation(sourceTabId)
-            return null
-        }
-
-        delay(200L)
-        webViewPool.evaluateJavascriptAsync(
-            candidateTab.tabId,
-            CompressionService.buildClickSubmitScript(profile)
-        )
-
-        onProgress("Waiting for ${candidateTab.customLabel} response...")
-        val extractScript = TranscriptExtractor.buildExtractionScript(profile)
-        val streamingScript = CompressionService.buildCheckStreamingScript()
-        val scraped = withTimeoutOrNull(25_000L) {
-            var stableCycles = 0
-            var lastText = ""
-            while (true) {
-                delay(700L)
-                val streamingRaw = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, streamingScript)
-                val streaming = streamingRaw?.let { parseEvalJsonObject(it)?.optBoolean("streaming", true) } ?: true
-                if (streaming) continue
-
-                val rawExtract = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, extractScript) ?: continue
-                val transcript = TranscriptExtractor.parseEvaluateJavascriptResult(
-                    rawEvalResult = rawExtract,
-                    providerId = candidateTab.preset.id,
-                    providerLabel = candidateTab.customLabel,
-                    fallbackUrl = candidateTab.preset.freshChatUrl,
-                    fallbackTitle = candidateTab.customLabel
-                )
-                val finalTurnText = CompressionService.extractFinalTurnFromTranscript(transcript)
-                if (finalTurnText.length > 80 && CompressionService.hasFiveSectionHeadings(finalTurnText)) {
-                    if (finalTurnText == lastText) {
-                        stableCycles += 1
-                    } else {
-                        stableCycles = 0
-                        lastText = finalTurnText
-                    }
-                    if (stableCycles >= 1) return@withTimeoutOrNull finalTurnText
-                }
-            }
-            @Suppress("UNREACHABLE_CODE")
-            null
-        }
-
-        restoreSourceIsolation(sourceTabId)
-        return scraped
-    }
-
-    private suspend fun restoreSourceIsolation(sourceTabId: String) {
-        val sourceTab = _uiState.value.tabs[sourceTabId] ?: return
-        webViewPool.activateSlotIsolationAsync(sourceTab.tabId, sourceTab.preset)
     }
 
     private fun parseEvalJsonObject(rawEvalResult: String): JSONObject? {

@@ -1834,10 +1834,10 @@ function SettingsScreenMirror({
 
         <div>
           <p className="text-xs font-semibold text-slate-900">
-            Zero-Dependency Handoff Engine
+            Operit-Style Zero-Cookie Handoff Engine
           </p>
           <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-            Run 100% self-contained with Web-Tab Summarizer or Instant Local Compression, or optionally connect an External API.
+            Runs completely cookie-free so WebView Google/Gemini session cookies are never touched. Defaults to Operit-Style Two-Tier Context Compaction offline, or optionally uses an isolated External API.
           </p>
         </div>
 
@@ -1875,35 +1875,21 @@ function SettingsScreenMirror({
           <div
             role="radiogroup"
             aria-label="Summarization Mode"
-            className="mt-1.5 grid grid-cols-3 rounded-xl border border-slate-200 bg-slate-100 p-0.5"
+            className="mt-1.5 grid grid-cols-2 rounded-xl border border-slate-200 bg-slate-100 p-0.5"
           >
             <button
               type="button"
               role="radio"
-              data-testid="mode-radio-web_tab"
-              aria-checked={summarizationMode === 'web_tab'}
-              onClick={() => setSummarizationMode('web_tab')}
-              className={`min-h-[34px] rounded-[10px] px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
-                summarizationMode === 'web_tab'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Web-Tab
-            </button>
-            <button
-              type="button"
-              role="radio"
               data-testid="mode-radio-local_deterministic"
-              aria-checked={summarizationMode === 'local_deterministic'}
+              aria-checked={summarizationMode !== 'external_api'}
               onClick={() => setSummarizationMode('local_deterministic')}
-              className={`min-h-[34px] rounded-[10px] px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
-                summarizationMode === 'local_deterministic'
+              className={`min-h-[34px] rounded-[10px] px-2 py-1 text-[11px] font-semibold whitespace-nowrap ${
+                summarizationMode !== 'external_api'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Instant Local
+              Operit Local (Offline)
             </button>
             <button
               type="button"
@@ -1911,73 +1897,39 @@ function SettingsScreenMirror({
               data-testid="mode-radio-external_api"
               aria-checked={summarizationMode === 'external_api'}
               onClick={() => setSummarizationMode('external_api')}
-              className={`min-h-[34px] rounded-[10px] px-1.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+              className={`min-h-[34px] rounded-[10px] px-2 py-1 text-[11px] font-semibold whitespace-nowrap ${
                 summarizationMode === 'external_api'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              External API
+              External API (No Cookies)
             </button>
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] leading-relaxed text-slate-700">
-          {summarizationMode === 'web_tab' && (
+          {summarizationMode !== 'external_api' && (
             <>
               <p className="font-semibold text-slate-900">
-                Web-Tab Summarizer (Default · Zero API Keys)
+                Operit Smart Local Compactor (Default · Offline · Zero Cookies)
               </p>
               <p className="mt-1">
-                Uses a free logged-in web tab (DeepSeek or Gemini) in the background via evaluateJavascript to generate and scrape the 5-section brief—protected inside the 2-WebView RAM pool.
-              </p>
-            </>
-          )}
-          {summarizationMode === 'local_deterministic' && (
-            <>
-              <p className="font-semibold text-slate-900">
-                Instant Local Deterministic Compressor (&lt;50ms · Offline)
-              </p>
-              <p className="mt-1">
-                Zero network calls. Preserves 100% of <code className="font-mono">&lt;pre&gt;&lt;code&gt;</code> blocks, file paths, all user prompts, and the final 4 assistant responses.
+                Two-tier compaction: structural summary of older turns (<code className="font-mono">[CONTEXT COMPACTION — VERIFIED STATE]</code>) plus the final 6 turns preserved 100% verbatim at the bottom. Zero WebView tab hijacking.
               </p>
             </>
           )}
           {summarizationMode === 'external_api' && (
             <>
               <p className="font-semibold text-slate-900">
-                External OpenAI-Compatible / Gemini REST Endpoint
+                External OpenAI-Compatible / Gemini REST Endpoint (CookieJar.NO_COOKIES)
               </p>
               <p className="mt-1">
-                Optional remote or local proxy gateway with chunked map-reduce compression.
+                Optional remote or local proxy gateway with chunked map-reduce compression, isolated from WebView session cookies.
               </p>
             </>
           )}
         </div>
-
-        {summarizationMode === 'web_tab' && (
-          <div>
-            <label
-              htmlFor="summarizer-tab-select"
-              className="block text-[11px] font-semibold text-slate-700"
-            >
-              Designated Summarizer Web Tab
-            </label>
-            <select
-              id="summarizer-tab-select"
-              data-testid="summarizer-tab-select"
-              value={summarizerTabId}
-              onChange={(e) => setSummarizerTabId(e.target.value)}
-              className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-            >
-              {availableTabs.map((tab) => (
-                <option key={tab.tabId} value={tab.tabId}>
-                  {tab.customLabel} ({getPreset(tab.presetId).host})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
 
         {summarizationMode === 'external_api' && (
           <>

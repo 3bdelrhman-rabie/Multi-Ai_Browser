@@ -73,7 +73,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings with Dark Mode for Websites, Quick Provider Presets (Pollinations AI keyless, NVIDIA NIM, OpenRouter, Local Proxy), Summarization Modes, and live scraper_profiles.json editor.',
+    summary: 'Material 3 settings with Dark Mode for Websites, Operit Smart Local default, Quick Provider Presets (Pollinations AI, NVIDIA NIM, OpenRouter, Local Proxy), and live scraper_profiles.json editor.',
     content: settingsScreenKt,
   },
   {
@@ -145,7 +145,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'DOM scraper with scroll-up lazy-load hydration (4s max), individual turn bubble extraction, and clean chronological ### Turn 1..N Markdown output.',
+    summary: 'DOM scraper with MutationObserver & spinner-aware deep-scroll hydration (25 cycles / 18s max), individual turn bubble extraction, and chronological ### Turn 1..N Markdown.',
     content: transcriptExtractorKt,
   },
   {
@@ -153,7 +153,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'High-Density Lossless State Transfer (>90% retention) compressor with visible Send-button clicking + Enter fallback in Web-Tab Summarizer mode.',
+    summary: 'Operit-Style Two-Tier Context Compactor (rolling verified state + verbatim last-6-turns tail) with CookieJar.NO_COOKIES and zero WebView cookie interference.',
     content: compressionServiceKt,
   },
   {
@@ -169,7 +169,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Topic Workspaces, hydrated full-chat scraping, threshold suppression & +25k step tracking, DataTransfer .md injection, and SAF Markdown exports.',
+    summary: 'Orchestrates Topic Workspaces, 18s deep-scroll hydrated scraping, cookie-free Operit compaction, threshold suppression, DataTransfer .md injection, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -193,7 +193,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionSettingsRepository.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'EncryptedSharedPreferences persisting SummarizationMode (WEB_TAB_SUMMARIZER default, LOCAL_DETERMINISTIC, EXTERNAL_API), summarizerTabId, and API settings.',
+    summary: 'EncryptedSharedPreferences persisting SummarizationMode (LOCAL_DETERMINISTIC Operit Smart Local default, EXTERNAL_API with CookieJar.NO_COOKIES) and API settings.',
     content: compressionSettingsRepositoryKt,
   },
   {
@@ -353,7 +353,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractorTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 unit tests verifying chronological Markdown formatting, triple-backtick fences, and <main> heuristic fallback scraping.',
+    summary: 'JUnit 4 unit tests verifying chronological Markdown formatting, ChatGPT/Claude/Gemini extraction, and 25-cycle / 18s MutationObserver deep-scroll hydration.',
     content: transcriptExtractorTestKt,
   },
   {
@@ -369,7 +369,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionServiceTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying Self-Sufficient State Snapshot prompt, pleasantry stripping, chunk splitting, multi-hop merge, and offline deterministic local compressor.',
+    summary: 'JUnit 4 tests verifying Operit Two-Tier Context Compaction ([CONTEXT COMPACTION — VERIFIED STATE] + verbatim last-6-turns tail), CookieJar.NO_COOKIES, and zero webTabDelegate invocation.',
     content: compressionServiceTestKt,
   },
   {

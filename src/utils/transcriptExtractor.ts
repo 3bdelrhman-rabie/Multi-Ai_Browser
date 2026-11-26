@@ -1254,3 +1254,38 @@ export function persistSavedTranscripts(records: SavedTranscriptRecord[]): void 
     // Ignore storage quota errors
   }
 }
+
+export const DEEP_SCROLL_HYDRATION_CONFIG = {
+  maxIterations: 25,
+  maxDurationMs: 18_000,
+  minWaitMs: 1_800,
+  requiredStableCycles: 3,
+  turnSelector:
+    'user-query, model-response, article[data-testid^="conversation-turn-"], [data-message-author-role], [data-testid="user-message"], .font-claude-message, .font-claude-response, .ds-markdown',
+  spinnerSelector: '[role="progressbar"], mat-spinner, .loading',
+} as const;
+
+export function buildScrollUpHydrationScript(maxDurationMs = 18_000): string {
+  const safeMaxMs = Math.min(20_000, Math.max(1_000, Math.round(maxDurationMs)));
+  return `(function() {
+    try {
+      var TURN_SELECTOR = ${JSON.stringify(DEEP_SCROLL_HYDRATION_CONFIG.turnSelector)};
+      var SPINNER_SELECTOR = ${JSON.stringify(DEEP_SCROLL_HYDRATION_CONFIG.spinnerSelector)};
+      var maxIterations = ${DEEP_SCROLL_HYDRATION_CONFIG.maxIterations};
+      var minWaitMs = ${DEEP_SCROLL_HYDRATION_CONFIG.minWaitMs};
+      var requiredStableCycles = ${DEEP_SCROLL_HYDRATION_CONFIG.requiredStableCycles};
+      var maxMs = ${safeMaxMs};
+      return JSON.stringify({
+        maxIterations: maxIterations,
+        minWaitMs: minWaitMs,
+        requiredStableCycles: requiredStableCycles,
+        maxMs: maxMs,
+        turnSelector: TURN_SELECTOR,
+        spinnerSelector: SPINNER_SELECTOR
+      });
+    } catch (_) {
+      return JSON.stringify({ maxIterations: 25, minWaitMs: 1800 });
+    }
+  })();`;
+}
+

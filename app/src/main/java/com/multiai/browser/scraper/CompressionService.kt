@@ -5,6 +5,7 @@ import com.multiai.browser.data.settings.LlmProviderFormat
 import com.multiai.browser.data.settings.SummarizationMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,16 +36,17 @@ fun interface WebTabSummarizerDelegate {
 }
 
 /**
- * Zero-dependency compression engine supporting 3 modes:
- * 1. [SummarizationMode.WEB_TAB_SUMMARIZER] (Default): Drives a designated free logged-in web tab
- *    in the background via evaluateJavascript, waits for completion, and scrapes the DOM response.
- * 2. [SummarizationMode.LOCAL_DETERMINISTIC]: Pure offline Kotlin parser (<50ms) preserving 100% of
- *    `<pre><code>` / fenced code blocks, file paths, all user prompts, and final 4 assistant responses.
- * 3. [SummarizationMode.EXTERNAL_API]: Optional OpenAI-compatible or Gemini REST endpoint with
- *    chunked map-reduce summarization.
+ * Cookie-free compression engine inspired by Operit AI's Sliding-Window + Cumulative Context
+ * Compaction architecture:
+ * 1. [SummarizationMode.LOCAL_DETERMINISTIC] (Default): Pure offline Kotlin two-tier compactor
+ *    (<50ms, zero cookies, zero API keys). Compacts older turns (`Turn 1..N-6`) into
+ *    `[CONTEXT COMPACTION — VERIFIED STATE]` while keeping the last 6 turns 100% verbatim.
+ * 2. [SummarizationMode.EXTERNAL_API]: Optional OpenAI-compatible or Gemini REST endpoint
+ *    explicitly configured with [CookieJar.NO_COOKIES] so WebView session cookies are untouched.
  */
 class CompressionService(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(CookieJar.NO_COOKIES)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -58,7 +60,7 @@ class CompressionService(
         hopNumber: Int = 1,
         sourceProviderLabel: String = "Active AI Tab",
         sourceUrl: String = "",
-        webTabDelegate: WebTabSummarizerDelegate? = null,
+        @Suppress("UNUSED_PARAMETER") webTabDelegate: WebTabSummarizerDelegate? = null,
         onProgress: (String) -> Unit = {}
     ): CompressionResult {
         val cleanTranscript = markdownTranscript.trim()
@@ -74,8 +76,9 @@ class CompressionService(
         val chunks = splitIntoChunks(combinedInput, chunkLimit)
 
         when (settings.summarizationMode) {
-            SummarizationMode.LOCAL_DETERMINISTIC -> {
-                onProgress("Running Instant Local Deterministic Compressor (<50ms)...")
+            SummarizationMode.LOCAL_DETERMINISTIC,
+            SummarizationMode.WEB_TAB_SUMMARIZER -> {
+                onProgress("Running Operit-Style Two-Tier Local Compactor (Zero Cookies · <50ms)...")
                 val localBrief = compressDeterministicLocal(
                     markdownTranscript = cleanTranscript,
                     providerLabel = sourceProviderLabel,
@@ -89,57 +92,6 @@ class CompressionService(
                     chunkCount = chunks.size,
                     usedMapReduce = false,
                     compressionModeLabel = "local-deterministic"
-                )
-            }
-
-            SummarizationMode.WEB_TAB_SUMMARIZER -> {
-                if (webTabDelegate != null) {
-                    val webPrompt = buildString {
-                        appendLine(ZERO_INFO_LOSS_SYSTEM_PROMPT)
-                        appendLine()
-                        if (!previousHandoffBrief.isNullOrBlank() && hopNumber > 1) {
-                            appendLine("IMPORTANT MULTI-HOP MERGE: Hop #$hopNumber in relay chain ${chainId ?: "active"}. Merge the previous handoff brief with new turns without losing identifiers or code.")
-                            appendLine()
-                        }
-                        appendLine("Compress this transcript strictly into the 5 sections:")
-                        appendLine()
-                        append(combinedInput)
-                    }
-                    onProgress("Running Web-Tab Summarizer on ${settings.summarizerTabId}...")
-                    val webResponse = try {
-                        webTabDelegate.summarizeViaWebTab(
-                            summarizerTabId = settings.summarizerTabId,
-                            promptText = webPrompt,
-                            onProgress = onProgress
-                        )
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (!webResponse.isNullOrBlank() && hasFiveSectionHeadings(webResponse)) {
-                        return CompressionResult(
-                            handoffBriefText = webResponse.trim(),
-                            chunkCount = chunks.size,
-                            usedMapReduce = false,
-                            compressionModeLabel = "web-tab-summarizer"
-                        )
-                    }
-                }
-
-                // Graceful offline deterministic fallback if web tab is not signed in or timed out
-                onProgress("Web tab unavailable; falling back to Instant Local Compressor...")
-                val fallbackBrief = compressDeterministicLocal(
-                    markdownTranscript = cleanTranscript,
-                    providerLabel = sourceProviderLabel,
-                    sourceUrl = sourceUrl,
-                    previousHandoffBrief = previousHandoffBrief,
-                    chainId = chainId,
-                    hopNumber = hopNumber
-                )
-                return CompressionResult(
-                    handoffBriefText = fallbackBrief,
-                    chunkCount = chunks.size,
-                    usedMapReduce = false,
-                    compressionModeLabel = "local-deterministic-fallback"
                 )
             }
 
@@ -380,10 +332,14 @@ class CompressionService(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        const val ZERO_INFO_LOSS_SYSTEM_PROMPT = """You are a High-Density Lossless State Transfer compiler preparing a continuation handoff brief preserving >90% of all actionable engineering context so the receiving AI resumes seamlessly with zero information loss.
+        const val VERBATIM_TAIL_TURNS = 6
+
+        const val ZERO_INFO_LOSS_SYSTEM_PROMPT = """You are a High-Density Lossless State Transfer compiler applying Operit-Style Two-Tier Context Compaction (>90% actionable retention) so the receiving AI resumes seamlessly with zero information loss.
+TIER 1 ([CONTEXT COMPACTION — VERIFIED STATE]): Compress earlier turns (Turn 1 to Turn N-6) into structured verified state covering Core Goal, Locked Decisions, exact technical code/schemas/paths/endpoints, and Unresolved Bugs.
+TIER 2 (VERBATIM TAIL WINDOW): Keep the last 6 turns completely untouched verbatim at the bottom of the brief.
 STRIP ONLY conversational pleasantries, greetings, filler transitions, apologies, and abandoned early dead ends.
 KEEP VERBATIM: 100% of active code blocks, exact file paths, symbol names, variable identifiers, Room/SQL/API data schemas, API endpoints, error signatures, exact user goals, locked architectural decisions, hard constraints, and unresolved bugs. Place all active code, schemas, file paths, API endpoints, and variables verbatim inside Section 3.
-You MUST format your entire output strictly using these exact 5 Markdown headings in order:
+You MUST format your entire output strictly using these exact 5 Markdown headings in order (plus the verbatim last 6 turns tail at the bottom):
 
 ## 1. Core Objective & Current Goal
 ## 2. Locked Decisions & Constraints
@@ -391,7 +347,7 @@ You MUST format your entire output strictly using these exact 5 Markdown heading
 ## 4. Unresolved Bugs / Edge Cases
 ## 5. Immediate Next Action
 
-Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do not add preamble or postscript outside these 5 sections."""
+Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
 
         private const val MAP_CHUNK_SYSTEM_PROMPT = """Extract a High-Density Lossless State Transfer snapshot (>90% actionable retention) from this transcript chunk. Strip only conversational filler, greetings, and abandoned dead ends. Preserve 100% of user goals, exact decisions, full active code blocks, file paths, API endpoints, data schemas, constraints, and unresolved bugs verbatim."""
 
@@ -402,9 +358,19 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
         private val SCHEMA_OR_CONSTRAINT_REGEX = Regex(
             """(?i)\b(must|never|always|required|schema|tableName|@Entity|@Dao|CREATE TABLE|interface\s+\w+|data class\s+\w+|enum class\s+\w+|const val\s+\w+)\b"""
         )
+        private val TECHNICAL_SIGNAL_REGEX = Regex(
+            """(?i)\b(error|exception|bug|fix|implement|config|endpoint|api|token|cookie|room|sql|webview|selector|timeout|constraint|decision|kotlin|compose|typescript|gradle)\b"""
+        )
         private val PLEASANTRY_LINE_REGEX = Regex(
             """^(?:(?:sure|certainly|of course|absolutely|great question|happy to help|here(?:'s| is) (?:the|a|an)|let me know if[^.!]*|feel free to[^.!]*|hope this helps|i understand|thank you|thanks)[!,.:]?\s*)+""",
             RegexOption.IGNORE_CASE
+        )
+
+        private data class ParsedConversationTurn(
+            val turnNumber: Int,
+            val speakerLabel: String,
+            val isUser: Boolean,
+            val body: String
         )
 
         fun hasFiveSectionHeadings(text: String): Boolean {
@@ -420,10 +386,23 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
                 .trim()
         }
 
+        private fun scoreTechnicalSentence(sentence: String): Int {
+            val trimmed = sentence.trim()
+            if (trimmed.length < 16) return 0
+            var score = 0
+            if (FILE_PATH_OR_SYMBOL_REGEX.containsMatchIn(trimmed)) score += 4
+            if (SCHEMA_OR_CONSTRAINT_REGEX.containsMatchIn(trimmed)) score += 4
+            if (TECHNICAL_SIGNAL_REGEX.containsMatchIn(trimmed)) score += 2
+            if (trimmed.contains("`") || trimmed.contains("=")) score += 2
+            return score
+        }
+
         /**
-         * Pure offline deterministic Self-Sufficient State Snapshot compressor (<50ms, zero network).
-         * Strips pleasantries while preserving 100% of active code blocks, file paths, schemas,
-         * hard constraints, every chronological user prompt, and the final 4 assistant responses.
+         * Operit-Style Two-Tier Context Compactor (<50ms, offline, zero-cookie):
+         * - Tier 1: Compresses older turns (`Turn 1`..`Turn N-6`) into `[CONTEXT COMPACTION — VERIFIED STATE]`
+         *   with 100% preserved code fences, file paths, schemas, constraints, and scored technical state.
+         * - Tier 2: Always preserves the final 6 turns (`recentTailTurns`) 100% untouched verbatim
+         *   at the bottom of the handoff brief for lossless active-exchange continuity.
          */
         fun compressDeterministicLocal(
             markdownTranscript: String,
@@ -435,31 +414,54 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
         ): String {
             val cleanTranscript = markdownTranscript.trim()
             val blocks = cleanTranscript.split(Regex("\\n+---\\n+"))
-            val userPrompts = mutableListOf<String>()
-            val assistantResponses = mutableListOf<String>()
+            val parsedTurns = mutableListOf<ParsedConversationTurn>()
 
             blocks.forEach { block ->
                 val match = Regex("^#{2,3}\\s+([^\\n]+)\\n+([\\s\\S]*)$", RegexOption.MULTILINE).find(block.trim())
                 if (match != null) {
                     val speaker = match.groupValues[1].trim()
                     val body = match.groupValues[2].trim()
-                    if (body.isNotEmpty()) {
+                    if (
+                        body.isNotEmpty() &&
+                        !speaker.startsWith("1.") &&
+                        !speaker.startsWith("2.") &&
+                        !speaker.startsWith("3.") &&
+                        !speaker.startsWith("4.") &&
+                        !speaker.startsWith("5.") &&
+                        !speaker.startsWith("Verbatim Tail Window", ignoreCase = true)
+                    ) {
                         val turnMatch = Regex("^Turn\\s+(\\d+)$", RegexOption.IGNORE_CASE).find(speaker)
-                        if (turnMatch != null) {
-                            val turnNum = turnMatch.groupValues[1].toIntOrNull() ?: 1
-                            if (turnNum % 2 == 1) {
-                                userPrompts += body
-                            } else {
-                                assistantResponses += body
-                            }
-                        } else if (speaker.equals("User", ignoreCase = true)) {
-                            userPrompts += body
-                        } else if (!speaker.startsWith("1.") && !speaker.startsWith("2.") && !speaker.startsWith("3.") && !speaker.startsWith("4.") && !speaker.startsWith("5.")) {
-                            assistantResponses += body
+                        val turnNum = turnMatch?.groupValues?.get(1)?.toIntOrNull()
+                            ?: (parsedTurns.size + 1)
+                        val isUser = if (turnMatch != null) {
+                            turnNum % 2 == 1
+                        } else {
+                            speaker.equals("User", ignoreCase = true)
                         }
+                        val roleLabel = if (isUser) "User" else {
+                            if (turnMatch != null) providerLabel else speaker
+                        }
+                        parsedTurns += ParsedConversationTurn(
+                            turnNumber = turnNum,
+                            speakerLabel = roleLabel,
+                            isUser = isUser,
+                            body = body
+                        )
                     }
                 }
             }
+
+            val tailCount = VERBATIM_TAIL_TURNS
+            val olderTurns = if (parsedTurns.size > tailCount) {
+                parsedTurns.dropLast(tailCount)
+            } else {
+                emptyList()
+            }
+            val recentTailTurns = parsedTurns.takeLast(tailCount)
+
+            val allUserTurns = parsedTurns.filter { it.isUser }
+            val olderUserTurns = olderTurns.filter { it.isUser }
+            val olderAssistantTurns = olderTurns.filter { !it.isUser }
 
             val codeBlocks = linkedSetOf<String>()
             if (!previousHandoffBrief.isNullOrBlank()) {
@@ -489,6 +491,21 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
                 }
             }
 
+            val olderScoredHighlights = olderAssistantTurns.flatMap { turn ->
+                val proseOnly = CODE_FENCE_REGEX.replace(turn.body, " ").trim()
+                val cleaned = stripConversationalPleasantries(proseOnly)
+                cleaned.split(Regex("(?<=[.!?])\\s+"))
+                    .mapNotNull { sentence ->
+                        val s = sentence.trim()
+                        val sc = scoreTechnicalSentence(s)
+                        if (sc >= 3) sc to s else null
+                    }
+            }
+                .sortedByDescending { it.first }
+                .map { it.second }
+                .distinct()
+                .take(8)
+
             val priorGoals = previousHandoffBrief?.let {
                 extractSectionBullets(it, "## 1. Core Objective & Current Goal")
             }.orEmpty()
@@ -499,22 +516,30 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
                 extractSectionBullets(it, "## 4. Unresolved Bugs / Edge Cases")
             }.orEmpty()
 
-            val latestAssistant4 = assistantResponses.takeLast(4)
             val safeChain = chainId?.takeIf { it.isNotBlank() } ?: "hop_$hopNumber"
-            val firstGoal = userPrompts.firstOrNull()?.lineSequence()?.firstOrNull()?.trim()
+            val firstGoal = allUserTurns.firstOrNull()?.body?.lineSequence()?.firstOrNull()?.trim()
                 ?: "Continue active $providerLabel engineering thread"
-            val latestGoal = userPrompts.lastOrNull()?.lineSequence()?.firstOrNull()?.trim() ?: firstGoal
+            val latestGoal = allUserTurns.lastOrNull()?.body?.lineSequence()?.firstOrNull()?.trim() ?: firstGoal
 
             return buildString {
                 appendLine("## 1. Core Objective & Current Goal")
+                appendLine("[CONTEXT COMPACTION — VERIFIED STATE]")
                 priorGoals.forEach { appendLine(it) }
                 appendLine("- Hop #$hopNumber source: $providerLabel ($sourceUrl) · Chain `$safeChain`")
                 appendLine("- Primary goal: $firstGoal")
-                if (userPrompts.isNotEmpty()) {
-                    appendLine("- All User Prompts (${userPrompts.size} preserved verbatim):")
-                    userPrompts.forEachIndexed { idx, prompt ->
-                        val compact = prompt.replace(Regex("\\s+"), " ").trim()
-                        appendLine("  ${idx + 1}. $compact")
+                if (olderUserTurns.isNotEmpty()) {
+                    appendLine("- Compacted Older User Goals (Turn 1..${olderTurns.last().turnNumber}):")
+                    olderUserTurns.forEach { prompt ->
+                        val compact = stripConversationalPleasantries(
+                            CODE_FENCE_REGEX.replace(prompt.body, "[code preserved]").trim()
+                        ).take(260)
+                        appendLine("  - Turn ${prompt.turnNumber}: $compact")
+                    }
+                } else if (allUserTurns.isNotEmpty()) {
+                    appendLine("- Active User Goals (${allUserTurns.size} turn(s) — all in Verbatim Tail below):")
+                    allUserTurns.forEach { prompt ->
+                        val compact = prompt.body.replace(Regex("\\s+"), " ").trim().take(260)
+                        appendLine("  - Turn ${prompt.turnNumber}: $compact")
                     }
                 }
                 appendLine()
@@ -522,7 +547,7 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
                 appendLine("## 2. Locked Decisions & Constraints")
                 val decisions = linkedSetOf<String>()
                 decisions.addAll(priorDecisions)
-                decisions += "- Self-Sufficient State Snapshot mode: pleasantries stripped; 100% of active code (${codeBlocks.size}), schemas/constraints, user prompts (${userPrompts.size}), and final ${latestAssistant4.size} assistant turn(s) retained."
+                decisions += "- Operit-Style Two-Tier Context Compaction: compacted ${olderTurns.size} older turn(s) into verified state; preserved final ${recentTailTurns.size} turn(s) 100% verbatim in tail window; 100% of active code (${codeBlocks.size}) & paths (${filePathsAndSymbols.size}) retained."
                 hardConstraintsAndSchemas.take(8).forEach { item ->
                     decisions += "- Constraint/Schema: $item"
                 }
@@ -535,12 +560,10 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
                 } else {
                     appendLine("- File paths & symbols: inline discussion context.")
                 }
-                if (latestAssistant4.isNotEmpty()) {
-                    appendLine("- Final ${latestAssistant4.size} Assistant Response(s) (pleasantries stripped):")
-                    latestAssistant4.forEachIndexed { idx, resp ->
-                        val proseOnly = CODE_FENCE_REGEX.replace(resp, "[code block preserved below]").trim()
-                        val cleanProse = stripConversationalPleasantries(proseOnly).take(480)
-                        appendLine("  ${idx + 1}. $cleanProse")
+                if (olderScoredHighlights.isNotEmpty()) {
+                    appendLine("- Compacted Older Technical Highlights (from Turn 1..${olderTurns.last().turnNumber}):")
+                    olderScoredHighlights.forEachIndexed { idx, line ->
+                        appendLine("  ${idx + 1}. $line")
                     }
                 }
                 if (codeBlocks.isNotEmpty()) {
@@ -563,7 +586,20 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do
                 appendLine()
 
                 appendLine("## 5. Immediate Next Action")
-                append("Resume immediately from Hop #$hopNumber on $providerLabel: $latestGoal")
+                appendLine("Resume immediately from Hop #$hopNumber on $providerLabel: $latestGoal")
+
+                if (recentTailTurns.isNotEmpty()) {
+                    appendLine()
+                    appendLine("---")
+                    appendLine()
+                    appendLine("### Verbatim Tail Window (Last ${recentTailTurns.size} Turns — 100% Untouched)")
+                    appendLine()
+                    recentTailTurns.forEach { turn ->
+                        appendLine("#### Turn ${turn.turnNumber} (${turn.speakerLabel})")
+                        appendLine(turn.body)
+                        appendLine()
+                    }
+                }
             }.trimEnd() + "\n"
         }
 

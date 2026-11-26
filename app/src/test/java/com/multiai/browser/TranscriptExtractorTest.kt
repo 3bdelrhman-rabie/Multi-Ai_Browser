@@ -175,4 +175,16 @@ class TranscriptExtractorTest {
         assertTrue(script.contains("if (!headingBody)"))
         assertTrue(script.contains(".sr-only"))
     }
+
+    @Test
+    fun deepScrollHydrationScriptEnforcesMutationObserverAndSpinnerSettling() {
+        val hydrator = TranscriptExtractor.buildScrollUpHydrationScript()
+        assertTrue(hydrator.contains("maxIterations: 25"))
+        assertTrue(hydrator.contains("1800"))
+        assertTrue(hydrator.contains("consecutiveStableCycles >= 3"))
+        assertTrue(hydrator.contains("MutationObserver"))
+        assertTrue(hydrator.contains("WheelEvent"))
+        assertTrue(hydrator.contains("[role=\"progressbar\"], mat-spinner, .loading"))
+        assertTrue(hydrator.contains("scroller.scrollTo"))
+    }
 }

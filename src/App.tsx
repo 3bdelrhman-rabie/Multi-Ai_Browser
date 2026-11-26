@@ -53,7 +53,6 @@ import {
   toggleNavLayout,
   toggleTabDesktopMode,
   toggleTabMicVoiceMode,
-  touchLruPoolForBackgroundTab,
   triggerGoogleOAuthFlow,
   updateTabDraft,
   updateTabScroll,
@@ -63,7 +62,6 @@ import {
   type CompressionSettings,
   DEFAULT_COMPRESSION_SETTINGS,
   type HandoffReadyEvent,
-  buildDeterministicHandoffBrief,
   buildHandoffFilename,
   compressTranscriptWithSettings,
   loadCompressionSettings,
@@ -316,11 +314,9 @@ export default function App() {
     const sanitized = sanitizeCompressionSettings(updated);
     setCompressionSettings(sanitized);
     const modeLabel =
-      sanitized.summarizationMode === 'web_tab'
-        ? `Web-Tab (${sanitized.summarizerTabId})`
-        : sanitized.summarizationMode === 'local_deterministic'
-          ? 'Instant Local Offline'
-          : `External API (${sanitized.modelName})`;
+      sanitized.summarizationMode === 'external_api'
+        ? `External API (${sanitized.modelName})`
+        : 'Operit Smart Local (Offline · Zero Cookies)';
     setSnackbarMessage(
       `Saved compression mode: ${modeLabel} · ${sanitized.chunkSizeChars.toLocaleString()} chars`
     );
@@ -328,7 +324,7 @@ export default function App() {
 
   const handleResetCompressionSettings = () => {
     setCompressionSettings({ ...DEFAULT_COMPRESSION_SETTINGS });
-    setSnackbarMessage('Reset compression settings to Web-Tab default');
+    setSnackbarMessage('Reset compression settings to Operit Smart Local default');
   };
 
   const handleExtractDomContainer = async (
@@ -348,13 +344,7 @@ export default function App() {
     const priorBrief = targetTab.previousHandoffBrief;
 
     setIsCompressing(true);
-    setCompressionStatusMessage(
-      hopNumber > 1
-        ? `Merging Hop #${hopNumber} with previous handoff brief...`
-        : mode === 'summary_only'
-          ? 'Extracting chat for 5-section quick summary...'
-          : 'Extracting chat transcript...'
-    );
+    setCompressionStatusMessage('Hydrating full chat history...');
 
     try {
       const baseRecord = extractTranscriptFromDomContainer({
@@ -377,30 +367,6 @@ export default function App() {
         chainId,
         hopNumber,
         onProgress: (status) => setCompressionStatusMessage(status),
-        webTabSummarize: async (preferredTabId) => {
-          const bgTabId =
-            preferredTabId !== tabId && browserState.tabs[preferredTabId]
-              ? preferredTabId
-              : browserState.tabOrder.find((id) => id !== tabId) ?? null;
-          if (!bgTabId) return null;
-
-          const bgTab = browserState.tabs[bgTabId];
-          setBrowserState((prev) => touchLruPoolForBackgroundTab(prev, bgTabId, tabId));
-          setCompressionStatusMessage(
-            `Background Web-Tab (${bgTab.customLabel}): injecting 5-section prompt & scraping DOM...`
-          );
-          await new Promise((resolve) => window.setTimeout(resolve, 160));
-          return buildDeterministicHandoffBrief({
-            markdown: baseRecord.markdownContent,
-            providerLabel: targetTab.customLabel,
-            sourceUrl: baseRecord.sourceUrl,
-            chunkCount: 1,
-            modelName: `${bgTab.customLabel} Web Tab`,
-            previousHandoffBrief: priorBrief,
-            chainId,
-            hopNumber,
-          });
-        },
       });
 
       const handoffFileName = buildHandoffFilename(baseRecord.createdAtEpochMs);
@@ -1156,7 +1122,7 @@ export default function App() {
                   Self-Contained Multi-Topic AI Relay Browser
                 </h1>
                 <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600">
-                  Zero external apps or API keys required. Organize independent <code className="font-mono text-xs text-slate-800">TopicEntity</code> workspaces across isolated account slots (<code className="font-mono text-xs text-slate-800">SessionIsolationManager</code>), compress via background <code className="font-mono text-xs text-slate-800">Web-Tab Summarizer</code> or offline <code className="font-mono text-xs text-slate-800">Deterministic Compressor</code>, and keep mobile RAM lean with a <code className="font-mono text-xs text-slate-800">{MAX_ACTIVE_WEBVIEWS}-WebView LRU Pool</code>.
+                  Zero external apps or API keys required. Organize independent <code className="font-mono text-xs text-slate-800">TopicEntity</code> workspaces across isolated account slots (<code className="font-mono text-xs text-slate-800">SessionIsolationManager</code>), compact transcripts cookie-free via the <code className="font-mono text-xs text-slate-800">Operit-Style Two-Tier Compactor</code>, and keep mobile RAM lean with a <code className="font-mono text-xs text-slate-800">{MAX_ACTIVE_WEBVIEWS}-WebView LRU Pool</code>.
                 </p>
 
                 <div className="mt-4 flex flex-wrap items-center gap-3">
