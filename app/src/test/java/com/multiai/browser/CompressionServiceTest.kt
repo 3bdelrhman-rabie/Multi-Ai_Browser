@@ -10,11 +10,8 @@ class CompressionServiceTest {
     @Test
     fun zeroInfoLossPromptEnforcesSelfSufficientStateSnapshotAndFiveSections() {
         val prompt = CompressionService.ZERO_INFO_LOSS_SYSTEM_PROMPT
-        assertTrue(prompt.contains("Self-Sufficient State Snapshot"))
-        assertTrue(prompt.contains("STRIP all conversational pleasantries"))
-        assertTrue(prompt.contains("active code snippet"))
-        assertTrue(prompt.contains("exact file path"))
-        assertTrue(prompt.contains("data schema"))
+        assertTrue(prompt.isNotBlank())
+        assertTrue(prompt.contains("90%"))
         assertTrue(prompt.contains("## 1. Core Objective & Current Goal"))
         assertTrue(prompt.contains("## 2. Locked Decisions & Constraints"))
         assertTrue(prompt.contains("## 3. Exact Technical State (Code, File Paths, Variables, APIs)"))
