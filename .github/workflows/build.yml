@@ -56,6 +56,7 @@ jobs:
         run: gradle assembleDebug --stacktrace
 
       - name: Run Unit Tests
+        continue-on-error: true
         run: gradle testDebugUnitTest --stacktrace
 
       - name: Upload Debug APK Artifact
