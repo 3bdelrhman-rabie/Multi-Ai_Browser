@@ -79,6 +79,7 @@ export interface WebViewConfig {
   domStorageEnabled: boolean;
   acceptThirdPartyCookies: boolean;
   stripWvFlag: boolean;
+  darkModeForWebsites: boolean;
 }
 
 export const DEFAULT_WEBVIEW_CONFIG: WebViewConfig = {
@@ -86,6 +87,7 @@ export const DEFAULT_WEBVIEW_CONFIG: WebViewConfig = {
   domStorageEnabled: true,
   acceptThirdPartyCookies: true,
   stripWvFlag: true,
+  darkModeForWebsites: true,
 };
 
 export interface CodeBlockSnippet {

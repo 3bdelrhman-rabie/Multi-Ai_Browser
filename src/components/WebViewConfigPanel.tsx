@@ -45,6 +45,12 @@ const CONFIG_ROWS: ConfigToggleRow[] = [
     apiSymbol: 'UserAgentSanitizer.toChromeMobileUserAgent(rawUa)',
     description: 'Removes the Android WebView wv flag so Google OAuth avoids 403 disallowed_useragent.',
   },
+  {
+    key: 'darkModeForWebsites',
+    title: 'Dark Mode for Websites',
+    apiSymbol: 'WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true)',
+    description: 'Enforces WebView algorithmic darkening, #121212 surface, and native site dark themes.',
+  },
 ];
 
 export function WebViewConfigPanel({

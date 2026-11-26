@@ -5,6 +5,7 @@ import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
@@ -23,6 +24,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import com.multiai.browser.data.export.TranscriptExporter
 import com.multiai.browser.model.AiPreset
 import com.multiai.browser.scraper.ScraperConfigRepository
@@ -81,6 +84,7 @@ class WebViewPool(
     private val tabLastKnownUrls = LinkedHashMap<String, String>()
     val sessionIsolationManager = SessionIsolationManager(appContext)
     private var activeSlotId: String? = null
+    private var darkModeEnabled: Boolean = true
 
     init {
         CookieManager.getInstance().apply {
@@ -195,6 +199,24 @@ class WebViewPool(
             loadWithOverviewMode = true
         }
         webView.reload()
+    }
+
+    fun setDarkModeForWebsites(enabled: Boolean) {
+        darkModeEnabled = enabled
+        val themeScript = buildDarkModeInjectionScript(enabled)
+        instances.values.forEach { webView ->
+            webView.post {
+                applyDarkModeSettings(webView, enabled)
+                webView.evaluateJavascript(themeScript, null)
+            }
+        }
+    }
+
+    private fun applyDarkModeSettings(webView: WebView, enabled: Boolean) {
+        webView.setBackgroundColor(if (enabled) DARK_SURFACE_COLOR else Color.WHITE)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, enabled)
+        }
     }
 
     fun getIfInitialized(tabId: String): WebView? = instances[tabId]
@@ -386,6 +408,7 @@ class WebViewPool(
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = resolvedUa
         }
+        applyDarkModeSettings(webView, darkModeEnabled)
     }
 
     private fun configureCookies(webView: WebView) {
@@ -506,6 +529,7 @@ class WebViewPool(
                 if (resolvedUrl.isNotBlank()) {
                     tabLastKnownUrls[tabId] = resolvedUrl
                 }
+                wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 listener.onMainFrameRecovered(tabId)
                 listener.onTabUpdated(
                     tabId = tabId,
@@ -565,6 +589,7 @@ class WebViewPool(
                     currentUrl = resolvedUrl
                 )
                 val observerScript = QuotaDetectorBridge.buildObserverScript(profile)
+                wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 wv.evaluateJavascript(observerScript, null)
                 wv.evaluateJavascript(KEYBOARD_FOCUS_SCROLL_SCRIPT, null)
             }
@@ -646,6 +671,7 @@ class WebViewPool(
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                view?.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 sessionIsolationManager.snapshotSlotCookies(
                     tabId = tabId,
                     domains = SessionIsolationManager.domainsForPreset(preset.homeUrl)
@@ -668,6 +694,51 @@ class WebViewPool(
     companion object {
         const val MAX_ACTIVE_WEBVIEWS = 2
         private const val BLOB_BRIDGE_NAME = "AndroidBlobBridge"
+        private val DARK_SURFACE_COLOR = Color.parseColor("#121212")
+
+        fun buildDarkModeInjectionScript(enabled: Boolean): String {
+            return if (enabled) {
+                """
+                    (function() {
+                      try {
+                        var root = document.documentElement;
+                        if (root) {
+                          root.classList.add('dark');
+                          root.classList.remove('light');
+                          root.setAttribute('data-theme', 'dark');
+                          root.style.colorScheme = 'dark';
+                        }
+                        if (window.localStorage) {
+                          var keys = ['theme', 'color-theme', 'appearance', '__app_theme'];
+                          for (var i = 0; i < keys.length; i++) {
+                            if (!window.localStorage.getItem(keys[i])) {
+                              window.localStorage.setItem(keys[i], 'dark');
+                            }
+                          }
+                          if (!window.localStorage.getItem('darkMode')) {
+                            window.localStorage.setItem('darkMode', 'true');
+                          }
+                        }
+                      } catch (_) {}
+                    })();
+                """.trimIndent()
+            } else {
+                """
+                    (function() {
+                      try {
+                        var root = document.documentElement;
+                        if (root) {
+                          root.classList.remove('dark');
+                          root.style.colorScheme = '';
+                          if (root.getAttribute('data-theme') === 'dark') {
+                            root.removeAttribute('data-theme');
+                          }
+                        }
+                      } catch (_) {}
+                    })();
+                """.trimIndent()
+            }
+        }
 
         fun buildBlobFetchScript(blobUrl: String, fileName: String, mimeType: String?): String {
             val qUrl = JSONObject.quote(blobUrl)

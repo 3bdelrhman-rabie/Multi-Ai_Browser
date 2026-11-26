@@ -73,7 +73,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings for Summarization Modes, plus live in-app Edit Scraper Selectors JSON editor (Save & Reset to Defaults) backed by filesDir.',
+    summary: 'Material 3 settings with Dark Mode for Websites toggle, Summarization Modes, and live in-app Edit Scraper Selectors JSON editor backed by filesDir.',
     content: settingsScreenKt,
   },
   {
@@ -105,7 +105,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool with IME focus/visualViewport active-input scrollIntoView injection, error recovery, OAuth popups, UA switching, and Downloads.',
+    summary: '2-slot LRU WebView pool with default #121212 WebView Dark Mode (WebSettingsCompat algorithmic darkening + theme JS), IME focus scrollIntoView, error recovery, OAuth popups, UA switching, and Downloads.',
     content: webViewPoolKt,
   },
   {
@@ -145,7 +145,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Builds evaluateJavascript() DOM scraper prioritizing explicit role attributes, multi-paragraph turn preservation, footer/login boilerplate exclusion, and smart grouped <main> fallback.',
+    summary: 'Builds evaluateJavascript() DOM scraper with exact ChatGPT /uc/ guest & logged-in turn handling, role-attribute priority, sr-only/upsell/boilerplate exclusion, and smart grouped <main> fallback.',
     content: transcriptExtractorKt,
   },
   {
@@ -185,7 +185,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SessionStateRepository.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'Jetpack DataStore Preferences repository persisting activeTopicId, multi-account tabs, URLs, Desktop UA flags, cooldown timers, and relay chain state.',
+    summary: 'Jetpack DataStore Preferences repository persisting activeTopicId, darkModeForWebsites, multi-account tabs, URLs, Desktop UA flags, cooldown timers, and relay chain state.',
     content: sessionStateRepositoryKt,
   },
   {
@@ -273,7 +273,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'app/build.gradle.kts',
     group: 'Gradle & Assets',
     language: 'gradle',
-    summary: 'Module Gradle build script with Compose BOM, Room, KSP, DataStore, OkHttp, unitTests.isReturnDefaultValues, and org.json test dependency.',
+    summary: 'Module Gradle build script with Compose BOM, androidx.webkit, Room, KSP, DataStore, OkHttp, unitTests.isReturnDefaultValues, and org.json test dependency.',
     content: appBuildGradle,
   },
   {
@@ -289,7 +289,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'libs.versions.toml',
     group: 'Gradle & Assets',
     language: 'toml',
-    summary: 'Version catalog for AGP 8.7.2, Kotlin 2.0.21, org.jetbrains.kotlin.plugin.compose, KSP, Compose BOM, Room, DataStore, OkHttp, and Security Crypto.',
+    summary: 'Version catalog for AGP 8.7.2, Kotlin 2.0.21, org.jetbrains.kotlin.plugin.compose, androidx.webkit 1.12.1, KSP, Compose BOM, Room, DataStore, OkHttp, and Security Crypto.',
     content: libsVersionsToml,
   },
   {

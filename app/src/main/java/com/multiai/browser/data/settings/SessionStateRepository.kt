@@ -32,13 +32,14 @@ data class PersistedSessionState(
     val activeTabId: String,
     val activeTopicId: String = "topic-a",
     val layoutMode: NavigationLayoutMode,
+    val darkModeForWebsites: Boolean = true,
     val tabs: List<PersistedTabSlot>
 )
 
 /**
  * Persists open multi-account tabs, active topic workspace ID, custom slot labels,
- * last visited chat URLs, per-tab Desktop/Mobile UA state, cooldown timers, and active
- * multi-hop relay chain metadata in Jetpack DataStore Preferences.
+ * last visited chat URLs, per-tab Desktop/Mobile UA state, WebView dark mode toggle,
+ * cooldown timers, and active multi-hop relay chain metadata in Jetpack DataStore Preferences.
  */
 class SessionStateRepository(private val appContext: Context) {
 
@@ -86,6 +87,7 @@ class SessionStateRepository(private val appContext: Context) {
                 put("activeTabId", state.activeTabId)
                 put("activeTopicId", state.activeTopicId)
                 put("layoutMode", state.layoutMode.name)
+                put("darkModeForWebsites", state.darkModeForWebsites)
                 put("tabs", tabsArray)
             }.toString()
         }
@@ -133,11 +135,13 @@ class SessionStateRepository(private val appContext: Context) {
                     tabs.first().tabId
                 }
                 val activeTopicId = root.optString("activeTopicId").ifBlank { "topic-a" }
+                val darkModeForWebsites = root.optBoolean("darkModeForWebsites", true)
 
                 PersistedSessionState(
                     activeTabId = activeTabId,
                     activeTopicId = activeTopicId,
                     layoutMode = layoutMode,
+                    darkModeForWebsites = darkModeForWebsites,
                     tabs = tabs
                 )
             } catch (_: Exception) {

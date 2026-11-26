@@ -178,6 +178,7 @@ data class BrowserUiState(
     val isInjectingHandoff: Boolean = false,
     val injectionStatusMessage: String? = null,
     val isSettingsOpen: Boolean = false,
+    val darkModeForWebsites: Boolean = true,
     val showAddAccountDialog: Boolean = false,
     val showNewTopicDialog: Boolean = false,
     val savedTranscriptCount: Int = 0,

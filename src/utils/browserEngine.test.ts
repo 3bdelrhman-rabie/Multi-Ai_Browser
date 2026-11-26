@@ -1510,5 +1510,319 @@ test('transcriptExtractor prioritizes role attributes, preserves multi-block tur
   assert.equal(fallbackRes.markdownContent.includes('ChatGPT is AI and can make mistakes'), false);
 });
 
+test('ChatGPT /uc/ guest 4-turn extraction captures user prompts without 1. ####, upsells, or <main> fallback', () => {
+  interface MockNode {
+    nodeType: 1 | 3;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: MockNode[];
+    parent?: MockNode;
+    el?: Element;
+  }
+
+  const allPreorder: MockNode[] = [];
+  const mkText = (text: string): MockNode => ({ nodeType: 3, text, childNodes: [] });
+  const mkEl = (
+    tagName: string,
+    attrs: Record<string, string> = {},
+    children: MockNode[] = []
+  ): MockNode => {
+    const node: MockNode = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs,
+      childNodes: children,
+    };
+    children.forEach((c) => {
+      c.parent = node;
+    });
+    return node;
+  };
+  const assignLinks = (n: MockNode) => {
+    if (n.nodeType === 1) allPreorder.push(n);
+    n.childNodes.forEach((c) => {
+      c.parent = n;
+      assignLinks(c);
+    });
+  };
+
+  const splitClasses = (node: MockNode) =>
+    (node.attrs?.class ?? '').split(/\s+/).filter(Boolean);
+
+  const matchesCompound = (node: MockNode, compound: string): boolean => {
+    const tokenRe = /([a-zA-Z0-9-]+)|(\.[a-zA-Z0-9_-]+)|(\[[^\]]+\])/g;
+    const tokens = compound.trim().match(tokenRe);
+    if (!tokens || tokens.length === 0) return false;
+    const tag = (node.tagName ?? '').toLowerCase();
+    const attrs = node.attrs ?? {};
+    return tokens.every((tok) => {
+      if (tok.startsWith('.')) {
+        return splitClasses(node).includes(tok.slice(1));
+      }
+      if (tok.startsWith('[')) {
+        const prefixMatch = tok.match(/^\[([a-zA-Z0-9_-]+)\^=['"]([^'"]+)['"]\]$/);
+        if (prefixMatch) {
+          return (attrs[prefixMatch[1]] ?? '').startsWith(prefixMatch[2]);
+        }
+        const subMatch = tok.match(/^\[([a-zA-Z0-9_-]+)\*=['"]([^'"]+)['"]\]$/);
+        if (subMatch) {
+          return (attrs[subMatch[1]] ?? '').includes(subMatch[2]);
+        }
+        const eqMatch = tok.match(/^\[([a-zA-Z0-9_-]+)=['"]([^'"]+)['"]\]$/);
+        if (eqMatch) {
+          return attrs[eqMatch[1]] === eqMatch[2];
+        }
+        const bareMatch = tok.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+        if (bareMatch) {
+          return bareMatch[1] in attrs;
+        }
+        return false;
+      }
+      return tag === tok.toLowerCase();
+    });
+  };
+
+  const matchesSelectorList = (node: MockNode, selList: string): boolean =>
+    selList
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .some((part) => matchesCompound(node, part));
+
+  const getText = (n: MockNode): string =>
+    n.nodeType === 3 ? (n.text ?? '') : n.childNodes.map(getText).join('');
+
+  const containsNode = (a: MockNode, b: MockNode): boolean => {
+    if (a === b) return true;
+    let cur: MockNode | undefined = b.parent;
+    while (cur) {
+      if (cur === a) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const wrapNode = (raw: MockNode): Element => {
+    if (raw.el) return raw.el;
+    const element = {
+      get nodeType() {
+        return raw.nodeType;
+      },
+      get tagName() {
+        return raw.tagName ?? '';
+      },
+      get className() {
+        return raw.attrs?.class ?? '';
+      },
+      get nodeValue() {
+        return raw.text ?? '';
+      },
+      get textContent() {
+        return getText(raw);
+      },
+      get childNodes() {
+        return raw.childNodes.map(wrapNode);
+      },
+      get children() {
+        return raw.childNodes.filter((c) => c.nodeType === 1).map(wrapNode);
+      },
+      hasAttribute(name: string) {
+        return Boolean(raw.attrs && name in raw.attrs);
+      },
+      getAttribute(name: string) {
+        return raw.attrs?.[name] ?? null;
+      },
+      matches(selector: string) {
+        return matchesSelectorList(raw, selector);
+      },
+      closest(selector: string) {
+        let cur: MockNode | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelectorList(cur, selector)) {
+            return wrapNode(cur);
+          }
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains(other: Element) {
+        const otherRaw = (other as unknown as { __raw: MockNode }).__raw;
+        return containsNode(raw, otherRaw);
+      },
+      compareDocumentPosition(other: Element) {
+        const otherRaw = (other as unknown as { __raw: MockNode }).__raw;
+        const i1 = allPreorder.indexOf(raw);
+        const i2 = allPreorder.indexOf(otherRaw);
+        if (i1 < i2) return 4;
+        if (i1 > i2) return 2;
+        return 0;
+      },
+      querySelector(selector: string) {
+        return element.querySelectorAll(selector)[0] ?? null;
+      },
+      querySelectorAll(selector: string) {
+        const out: Element[] = [];
+        const walk = (cur: MockNode) => {
+          for (const child of cur.childNodes) {
+            if (child.nodeType === 1) {
+              if (matchesSelectorList(child, selector)) out.push(wrapNode(child));
+              walk(child);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode(deep?: boolean): Element {
+        const cloneRaw = (n: MockNode): MockNode => {
+          const copy: MockNode = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cloneRaw) : [],
+          };
+          copy.childNodes.forEach((c) => {
+            c.parent = copy;
+          });
+          return copy;
+        };
+        return wrapNode(cloneRaw(raw));
+      },
+      remove() {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = element as unknown as Element;
+    return raw.el;
+  };
+
+  // Simulated ChatGPT /uc/ guest view DOM matching real failure pattern:
+  // 4 <article data-testid="conversation-turn-N">, sr-only h5/h6 labels, no data-message-author-role on turns 1-4,
+  // right-aligned user bubble + .whitespace-pre-wrap, .markdown.prose assistant body, UI buttons & upsells
+  const ucDom = mkEl('DIV', {}, [
+    mkEl('MAIN', {}, [
+      mkEl('ARTICLE', { 'data-testid': 'conversation-turn-1' }, [
+        mkEl('H5', { class: 'sr-only' }, [mkText('You said:')]),
+        mkEl('DIV', { class: 'user-message-bubble-color' }, [
+          mkEl('DIV', { class: 'whitespace-pre-wrap' }, [mkText('hi')]),
+        ]),
+      ]),
+      mkEl('ARTICLE', { 'data-testid': 'conversation-turn-2' }, [
+        mkEl('H6', { class: 'sr-only' }, [mkText('ChatGPT said:')]),
+        mkEl('DIV', { class: 'markdown prose' }, [
+          mkEl('P', {}, [mkText('Hello! How can I help you today?')]),
+        ]),
+        mkEl('BUTTON', { 'data-testid': 'copy-turn-action-button' }, [mkText('Copy')]),
+      ]),
+      mkEl('ARTICLE', { 'data-testid': 'conversation-turn-3' }, [
+        mkEl('H5', { class: 'sr-only' }, [mkText('You said:')]),
+        mkEl('DIV', { class: 'user-message-bubble-color' }, [
+          mkEl('DIV', { class: 'whitespace-pre-wrap' }, [
+            mkText('can you give me a introduce your self in 50 words'),
+          ]),
+        ]),
+      ]),
+      mkEl('ARTICLE', { 'data-testid': 'conversation-turn-4' }, [
+        mkEl('H6', { class: 'sr-only' }, [mkText('ChatGPT said:')]),
+        mkEl('DIV', {}, [mkText('Writing')]),
+        mkEl('DIV', { class: 'markdown prose' }, [
+          mkEl('P', {}, [
+            mkText(
+              "I'm ChatGPT, an AI language model created by OpenAI to assist with writing, coding, learning, and problem-solving."
+            ),
+          ]),
+        ]),
+        mkEl('BUTTON', { 'data-testid': 'copy-turn-action-button' }, [mkText('Copy')]),
+        mkEl('DIV', {}, [
+          mkEl('P', {}, [mkText('Get better writing help')]),
+          mkEl('P', {}, [mkText('Log in for more personalized help')]),
+        ]),
+      ]),
+      mkEl('DIV', { role: 'contentinfo' }, [
+        mkText('ChatGPT is AI and can make mistakes. Check important info.'),
+      ]),
+    ]),
+  ]);
+  assignLinks(ucDom);
+
+  const config = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+  const ucResult = extractTranscriptFromDomContainer({
+    container: wrapNode(ucDom),
+    profile: resolveScraperProfile(config, 'chatgpt', 'https://chatgpt.com/uc/68a9-test'),
+    sourceUrl: 'https://chatgpt.com/uc/68a9-test',
+    pageTitle: 'ChatGPT Guest Chat',
+    timestampMs: 1764004484000,
+  });
+
+  assert.equal(ucResult.messageCount, 4);
+  assert.equal(ucResult.usedHeuristicFallback, false);
+  assert.ok(ucResult.markdownContent.includes('## User\n\nhi'));
+  assert.ok(ucResult.markdownContent.includes('Hello! How can I help you today?'));
+  assert.ok(
+    ucResult.markdownContent.includes(
+      '## User\n\ncan you give me a introduce your self in 50 words'
+    )
+  );
+  assert.ok(
+    ucResult.markdownContent.includes("I'm ChatGPT, an AI language model created by OpenAI")
+  );
+  assert.equal(ucResult.markdownContent.includes('####'), false);
+  assert.equal(ucResult.markdownContent.includes('You said:'), false);
+  assert.equal(ucResult.markdownContent.includes('ChatGPT said:'), false);
+  assert.equal(ucResult.markdownContent.includes('Get better writing help'), false);
+  assert.equal(ucResult.markdownContent.includes('Log in for more personalized help'), false);
+  assert.equal(ucResult.markdownContent.includes('ChatGPT is AI and can make mistakes'), false);
+});
+
+test('WebView Dark Mode defaults to true, persists across sessions, and syncs across Android + Gradle files', () => {
+  const initialState = createInitialBrowserState();
+  assert.equal(initialState.config.darkModeForWebsites, true);
+
+  const disabled = updateWebViewConfig(initialState, { darkModeForWebsites: false });
+  assert.equal(disabled.config.darkModeForWebsites, false);
+  const restored = parsePersistedBrowserSession(serializeBrowserSession(disabled));
+  assert.equal(restored?.config.darkModeForWebsites, false);
+
+  const libsToml = fs.readFileSync(path.resolve(process.cwd(), 'gradle/libs.versions.toml'), 'utf-8');
+  assert.ok(libsToml.includes('webkit = "1.12.1"'));
+  assert.ok(libsToml.includes('androidx-webkit'));
+  assert.ok(libsToml.includes('org.jetbrains.kotlin.plugin.compose'));
+
+  const appGradle = fs.readFileSync(path.resolve(process.cwd(), 'app/build.gradle.kts'), 'utf-8');
+  assert.ok(appGradle.includes('implementation(libs.androidx.webkit)'));
+
+  const webViewPool = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/webview/WebViewPool.kt'),
+    'utf-8'
+  );
+  assert.ok(webViewPool.includes('WebSettingsCompat.setAlgorithmicDarkeningAllowed'));
+  assert.ok(webViewPool.includes('WebViewFeature.ALGORITHMIC_DARKENING'));
+  assert.ok(webViewPool.includes('#121212'));
+  assert.ok(webViewPool.includes('buildDarkModeInjectionScript'));
+
+  const settingsScreen = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt'),
+    'utf-8'
+  );
+  assert.ok(settingsScreen.includes('Dark Mode for Websites'));
+
+  const sessionRepo = fs.readFileSync(
+    path.resolve(
+      process.cwd(),
+      'app/src/main/java/com/multiai/browser/data/settings/SessionStateRepository.kt'
+    ),
+    'utf-8'
+  );
+  assert.ok(sessionRepo.includes('darkModeForWebsites'));
+});
+
+
 
 

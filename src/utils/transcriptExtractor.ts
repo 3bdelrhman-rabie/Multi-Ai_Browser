@@ -429,6 +429,45 @@ function detectLanguageFromElement(preEl: Element, codeEl: Element | null): stri
   return '';
 }
 
+function isRootContainer(el: Element): boolean {
+  const tag = (el.tagName ?? '').toLowerCase();
+  return tag === 'main' || tag === 'body' || tag === 'html';
+}
+
+function isBoilerplateString(text: string): boolean {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return true;
+  if (/^[#\s]+$/.test(normalized)) return true;
+  const lower = normalized.toLowerCase();
+  if (
+    normalized.length <= 320 &&
+    (lower.includes('chatgpt is ai and can make mistakes') ||
+      lower.includes('chatgpt can make mistakes') ||
+      lower.includes('get better writing help') ||
+      lower.includes('log in for more personalized help') ||
+      lower.includes("you'll get smarter responses") ||
+      lower.includes('you\u2019ll get smarter responses') ||
+      lower.includes('sign up for free') ||
+      lower.includes('log in or sign up') ||
+      lower.includes('by messaging chatgpt, you agree') ||
+      lower.includes('check important info') ||
+      lower.includes('claude can make mistakes') ||
+      lower.includes('gemini may display inaccurate info') ||
+      lower.includes('ai-generated, for reference only'))
+  ) {
+    return true;
+  }
+  if (
+    normalized.length <= 80 &&
+    /^(writing|copy|edit|copy code|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
+      normalized
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function extractSegmentsFromElements(
   rootEls: Element[],
   stripSelectors: string[]
@@ -438,7 +477,7 @@ function extractSegmentsFromElements(
 
   const flushText = () => {
     const joined = textBuffer.join('').replace(/\n{3,}/g, '\n\n').trim();
-    if (joined) {
+    if (joined && !isBoilerplateString(joined)) {
       segments.push({ type: 'text', language: '', content: joined });
     }
     textBuffer = [];
@@ -450,10 +489,47 @@ function extractSegmentsFromElements(
     'header',
     'aside',
     'form',
+    'button',
+    '.sr-only',
+    "[aria-hidden='true']",
+    "[data-testid='copy-turn-action-button']",
+    "[data-testid='copy-code-button']",
+    '.code-header-actions',
     "[role='contentinfo']",
     "[role='alert']",
     ...stripSelectors,
   ];
+
+  const stripBoilerplateLeafBlocks = (rootClone: Element) => {
+    if (typeof rootClone.querySelectorAll !== 'function') return;
+    try {
+      const blocks = Array.from(
+        rootClone.querySelectorAll('div, p, span, section, h1, h2, h3, h4, h5, h6')
+      );
+      for (const candidate of blocks) {
+        if (
+          typeof candidate.querySelector === 'function' &&
+          candidate.querySelector('pre, article')
+        ) {
+          continue;
+        }
+        if (
+          typeof candidate.querySelectorAll === 'function' &&
+          candidate.querySelectorAll('p, div, ul, ol').length >= 2
+        ) {
+          continue;
+        }
+        const txt = (candidate.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (!txt || isBoilerplateString(txt)) {
+          if (typeof candidate.remove === 'function') {
+            candidate.remove();
+          }
+        }
+      }
+    } catch {
+      // Ignore query failures in minimal mock trees
+    }
+  };
 
   const walk = (
     node: Node,
@@ -496,11 +572,23 @@ function extractSegmentsFromElements(
 
     const headingMatch = tag.match(/^h([1-6])$/);
     if (headingMatch) {
-      if (textBuffer.length > 0) textBuffer.push('\n');
-      const level = Number(headingMatch[1]);
-      textBuffer.push(`${'#'.repeat(level)} `);
+      const startIdx = textBuffer.length;
       el.childNodes.forEach((child) => walk(child, listContext));
-      textBuffer.push('\n\n');
+      const headingBody = textBuffer
+        .slice(startIdx)
+        .join('')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!headingBody) {
+        textBuffer.length = startIdx;
+        return;
+      }
+      const level = Number(headingMatch[1]);
+      textBuffer.splice(
+        startIdx,
+        textBuffer.length - startIdx,
+        `${startIdx > 0 ? '\n' : ''}${'#'.repeat(level)} ${headingBody}\n\n`
+      );
       return;
     }
 
@@ -523,16 +611,25 @@ function extractSegmentsFromElements(
     }
 
     if (tag === 'li') {
-      if (
-        textBuffer.length > 0 &&
-        textBuffer[textBuffer.length - 1] !== '\n'
-      ) {
-        textBuffer.push('\n');
+      const liStartIdx = textBuffer.length;
+      el.childNodes.forEach((child) => walk(child, listContext));
+      const liBody = textBuffer
+        .slice(liStartIdx)
+        .join('')
+        .replace(/^\n+|\n+$/g, '')
+        .trim();
+      if (!liBody || /^[#\s]+$/.test(liBody)) {
+        textBuffer.length = liStartIdx;
+        return;
       }
       const prefix = listContext?.ordered ? `${listContext.index}. ` : '- ';
-      textBuffer.push(prefix);
-      el.childNodes.forEach((child) => walk(child, listContext));
-      textBuffer.push('\n');
+      const needsLeadingNewline =
+        liStartIdx > 0 && textBuffer[liStartIdx - 1] !== '\n';
+      textBuffer.splice(
+        liStartIdx,
+        textBuffer.length - liStartIdx,
+        `${needsLeadingNewline ? '\n' : ''}${prefix}${liBody}\n`
+      );
       return;
     }
 
@@ -552,11 +649,16 @@ function extractSegmentsFromElements(
     const clone = rootEl.cloneNode(true) as Element;
     for (const selector of allStripSelectors) {
       try {
-        clone.querySelectorAll(selector).forEach((el) => el.remove());
+        clone.querySelectorAll(selector).forEach((el) => {
+          if (typeof el.remove === 'function') {
+            el.remove();
+          }
+        });
       } catch {
         // Ignore invalid user-supplied selector
       }
     }
+    stripBoilerplateLeafBlocks(clone);
     if (idx > 0 && textBuffer.length > 0) {
       textBuffer.push('\n\n');
     }
@@ -590,8 +692,10 @@ function isChromeOrHiddenElement(el: Element): boolean {
 }
 
 function isBoilerplateText(el: Element, hasExplicitRole: boolean): boolean {
+  if (isRootContainer(el)) return true;
   const raw = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
   if (!raw) return true;
+  if (/^[#\s]+$/.test(raw)) return true;
 
   let isContainerWithTurnsOrCode = false;
   if (typeof el.querySelector === 'function' && el.querySelector('pre, article, section, ul, ol')) {
@@ -608,9 +712,11 @@ function isBoilerplateText(el: Element, hasExplicitRole: boolean): boolean {
 
   const lower = raw.toLowerCase();
   const hasKnownBoilerplate =
-    raw.length <= 260 &&
+    raw.length <= 320 &&
     (lower.includes('chatgpt is ai and can make mistakes') ||
       lower.includes('chatgpt can make mistakes') ||
+      lower.includes('get better writing help') ||
+      lower.includes('log in for more personalized help') ||
       lower.includes("you'll get smarter responses") ||
       lower.includes('you\u2019ll get smarter responses') ||
       lower.includes('sign up for free') ||
@@ -621,19 +727,43 @@ function isBoilerplateText(el: Element, hasExplicitRole: boolean): boolean {
       lower.includes('gemini may display inaccurate info') ||
       lower.includes('ai-generated, for reference only'));
 
-  if (hasKnownBoilerplate && (!hasExplicitRole || raw.length <= 160)) {
+  if (hasKnownBoilerplate && (!hasExplicitRole || raw.length <= 200)) {
     return true;
   }
   if (
     !hasExplicitRole &&
     raw.length <= 80 &&
-    /^(log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
+    /^(writing|copy|edit|copy code|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
       raw
     )
   ) {
     return true;
   }
   return false;
+}
+
+function matchesSafe(el: Element, selector: string): boolean {
+  if (!selector.trim() || typeof el.matches !== 'function') return false;
+  try {
+    return el.matches(selector);
+  } catch {
+    return false;
+  }
+}
+
+function queryElementSafe(root: Element, selector: string): Element[] {
+  if (!selector.trim() || typeof root.querySelectorAll !== 'function') return [];
+  try {
+    return Array.from(root.querySelectorAll(selector));
+  } catch {
+    return [];
+  }
+}
+
+function filterOutermostNodes(nodes: Element[]): Element[] {
+  return nodes.filter(
+    (el) => !nodes.some((other) => other !== el && other.contains(el))
+  );
 }
 
 function inferTurnRole(
@@ -643,6 +773,7 @@ function inferTurnRole(
 ): 'user' | 'assistant' {
   const explicit = (
     el.getAttribute('data-message-author-role') ??
+    el.getAttribute('data-turn') ??
     el.getAttribute('data-author') ??
     el.getAttribute('data-role') ??
     ''
@@ -652,25 +783,54 @@ function inferTurnRole(
   if (explicit === 'user' || explicit === 'human') return 'user';
   if (explicit === 'assistant' || explicit === 'model') return 'assistant';
 
+  const innerRoleEl =
+    typeof el.querySelector === 'function'
+      ? (() => {
+          try {
+            return el.querySelector('[data-message-author-role], [data-turn], [data-author]');
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+  if (innerRoleEl) {
+    const innerExplicit = (
+      innerRoleEl.getAttribute('data-message-author-role') ??
+      innerRoleEl.getAttribute('data-turn') ??
+      innerRoleEl.getAttribute('data-author') ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    if (innerExplicit === 'user' || innerExplicit === 'human') return 'user';
+    if (innerExplicit === 'assistant' || innerExplicit === 'model') return 'assistant';
+  }
+
+  const hasUserBubble =
+    matchesSafe(el, '.user-message-bubble-color, [class*="user-message"]') ||
+    queryElementSafe(el, '.user-message-bubble-color, [class*="user-message"]').length > 0;
+  const hasAssistantContent =
+    matchesSafe(el, ".markdown, .prose, [data-testid='copy-turn-action-button']") ||
+    queryElementSafe(el, ".markdown, .prose, [data-testid='copy-turn-action-button']").length > 0;
+
+  if (hasUserBubble && !hasAssistantContent) return 'user';
+  if (hasAssistantContent && !hasUserBubble) return 'assistant';
+
   if (profile) {
-    try {
-      if (profile.userMessageSelector.trim() && el.matches(profile.userMessageSelector)) {
-        return 'user';
-      }
-      if (
-        profile.assistantMessageSelector.trim() &&
-        el.matches(profile.assistantMessageSelector)
-      ) {
-        return 'assistant';
-      }
-    } catch {
-      // Ignore invalid selector
-    }
+    if (matchesSafe(el, profile.userMessageSelector)) return 'user';
+    if (matchesSafe(el, profile.assistantMessageSelector)) return 'assistant';
+  }
+
+  const testId = el.getAttribute('data-testid') ?? '';
+  const turnMatch = testId.match(/^conversation-turn-(\d+)$/);
+  if (turnMatch) {
+    const turnNum = Number(turnMatch[1]);
+    return turnNum % 2 === 1 ? 'user' : 'assistant';
   }
 
   const attrText = [
     explicit,
-    el.getAttribute('data-testid') ?? '',
+    testId,
     typeof el.className === 'string' ? el.className : '',
     el.getAttribute('aria-label') ?? '',
   ]
@@ -683,27 +843,59 @@ function inferTurnRole(
   return index % 2 === 0 ? 'user' : 'assistant';
 }
 
+function resolveContentRootsForTurn(
+  el: Element,
+  role: 'user' | 'assistant',
+  isChatGptTurn: boolean
+): Element[] {
+  if (!isChatGptTurn) return [el];
+  if (role === 'user') {
+    const userWrap = queryElementSafe(el, '.whitespace-pre-wrap');
+    if (userWrap.length > 0) return filterOutermostNodes(userWrap);
+    const userBubble = queryElementSafe(
+      el,
+      '.user-message-bubble-color, [class*="user-message"]'
+    );
+    if (userBubble.length > 0) return filterOutermostNodes(userBubble);
+    return [el];
+  }
+  const mdRoots = queryElementSafe(el, '.markdown, .prose').filter(
+    (node) => !isBoilerplateText(node, false)
+  );
+  if (mdRoots.length > 0) return filterOutermostNodes(mdRoots);
+  return [el];
+}
+
 function runHeuristicFallbackDomScraper(
-  container: Element
-): { els: Element[]; role: 'user' | 'assistant' }[] {
+  container: Element,
+  profile?: ScraperProfile
+): { els: Element[]; sortAnchor: Element; role: 'user' | 'assistant' }[] {
   const mainRoot = container.querySelector('main') ?? container;
 
   const articles = Array.from(mainRoot.querySelectorAll('article')).filter(
-    (el) => !isChromeOrHiddenElement(el) && !isBoilerplateText(el, false)
+    (el) =>
+      !isRootContainer(el) &&
+      !isChromeOrHiddenElement(el) &&
+      !isBoilerplateText(el, false)
   );
-  const topArticles = articles.filter(
-    (el) => !articles.some((other) => other !== el && other.contains(el))
-  );
+  const topArticles = filterOutermostNodes(articles);
   if (topArticles.length > 0) {
-    return topArticles.map((el, idx) => ({
-      els: [el],
-      role: inferTurnRole(el, idx),
-    }));
+    return topArticles.map((el, idx) => {
+      const role = inferTurnRole(el, idx, profile);
+      const isGptLike =
+        /^conversation-turn-/.test(el.getAttribute('data-testid') ?? '') ||
+        profile?.providerId === 'chatgpt';
+      return {
+        els: resolveContentRootsForTurn(el, role, isGptLike),
+        sortAnchor: el,
+        role,
+      };
+    });
   }
 
   const getMeaningfulChildren = (node: Element): Element[] =>
     Array.from(node.children).filter((child) => {
-      if (isChromeOrHiddenElement(child) || isBoilerplateText(child, false)) {
+      if (isRootContainer(child) || isChromeOrHiddenElement(child) || isBoilerplateText(child, false)) {
         return false;
       }
       const textLen = (child.textContent ?? '').replace(/\s+/g, ' ').trim().length;
@@ -726,7 +918,7 @@ function runHeuristicFallbackDomScraper(
   }
 
   const branchChildren = getMeaningfulChildren(cursor);
-  const results: { els: Element[]; role: 'user' | 'assistant' }[] = [];
+  const results: { els: Element[]; sortAnchor: Element; role: 'user' | 'assistant' }[] = [];
 
   const hasContainerTurns = branchChildren.some((child) =>
     /^(article|section|div)$/.test(child.tagName.toLowerCase())
@@ -736,11 +928,19 @@ function runHeuristicFallbackDomScraper(
     for (const block of branchChildren) {
       const bTag = block.tagName.toLowerCase();
       if (/^(article|section|div)$/.test(bTag)) {
-        results.push({ els: [block], role: inferTurnRole(block, results.length) });
+        results.push({
+          els: [block],
+          sortAnchor: block,
+          role: inferTurnRole(block, results.length, profile),
+        });
       } else if (results.length > 0 && /^(ul|ol|pre|blockquote)$/.test(bTag)) {
         results[results.length - 1].els.push(block);
       } else {
-        results.push({ els: [block], role: inferTurnRole(block, results.length) });
+        results.push({
+          els: [block],
+          sortAnchor: block,
+          role: inferTurnRole(block, results.length, profile),
+        });
       }
     }
     return results;
@@ -756,7 +956,8 @@ function runHeuristicFallbackDomScraper(
         if (currentGroup.length > 0) {
           results.push({
             els: currentGroup,
-            role: inferTurnRole(currentGroup[0], results.length),
+            sortAnchor: currentGroup[0],
+            role: inferTurnRole(currentGroup[0], results.length, profile),
           });
         }
         currentGroup = [node];
@@ -765,7 +966,8 @@ function runHeuristicFallbackDomScraper(
     if (currentGroup.length > 0) {
       results.push({
         els: currentGroup,
-        role: inferTurnRole(currentGroup[0], results.length),
+        sortAnchor: currentGroup[0],
+        role: inferTurnRole(currentGroup[0], results.length, profile),
       });
     }
   }
@@ -775,8 +977,8 @@ function runHeuristicFallbackDomScraper(
 
 /**
  * Mirrors Android WebView.evaluateJavascript() DOM extraction directly against a mounted container.
- * Automatically prioritizes explicit role attributes, excludes footers/disclaimers/login banners,
- * and triggers a smart grouped semantic fallback when configured selectors match 0 messages.
+ * Handles logged-in & /uc/ guest ChatGPT turns, prioritizes explicit role attributes,
+ * excludes footers/disclaimers/login/upsell banners, and triggers smart grouped fallback.
  */
 export function extractTranscriptFromDomContainer(params: {
   container: Element;
@@ -809,60 +1011,66 @@ export function extractTranscriptFromDomContainer(params: {
   };
 
   const seen: Element[] = [];
-  const items: { els: Element[]; role: 'user' | 'assistant' }[] = [];
+  const items: { els: Element[]; sortAnchor: Element; role: 'user' | 'assistant' }[] = [];
   let usedHeuristicFallback = false;
 
   const pushUnique = (
     el: Element,
     role: 'user' | 'assistant',
-    hasExplicitRole: boolean
+    hasExplicitRole: boolean,
+    contentRoots?: Element[]
   ) => {
-    if (isChromeOrHiddenElement(el) || isBoilerplateText(el, hasExplicitRole)) {
+    if (isRootContainer(el) || isChromeOrHiddenElement(el) || isBoilerplateText(el, hasExplicitRole)) {
       return;
     }
     if (seen.includes(el)) return;
     if (seen.some((other) => other.contains(el) || el.contains(other))) return;
     seen.push(el);
-    items.push({ els: [el], role });
+    items.push({
+      els: contentRoots && contentRoots.length > 0 ? contentRoots : [el],
+      sortAnchor: el,
+      role,
+    });
   };
 
-  // Priority 1A: Explicit [data-message-author-role] turns across container
-  querySafe('[data-message-author-role]').forEach((el) => {
-    const attrRole = (el.getAttribute('data-message-author-role') ?? '')
-      .trim()
-      .toLowerCase();
-    if (attrRole === 'user' || attrRole === 'human') {
-      pushUnique(el, 'user', true);
-    } else if (attrRole === 'assistant' || attrRole === 'model') {
-      pushUnique(el, 'assistant', true);
-    }
+  // Priority 1A: Exact ChatGPT turn wrappers (logged-in & /uc/ guest chats)
+  const chatGptTurns = filterOutermostNodes(
+    querySafe('article[data-testid^="conversation-turn-"], [data-message-author-role], [data-turn]')
+  );
+  chatGptTurns.forEach((el) => {
+    const resolvedRole = inferTurnRole(el, items.length, profile);
+    const hasExplicit = Boolean(
+      el.getAttribute('data-message-author-role') ||
+        el.getAttribute('data-turn') ||
+        queryElementSafe(el, '[data-message-author-role], [data-turn]').length > 0
+    );
+    const contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
+    pushUnique(el, resolvedRole, hasExplicit, contentRoots);
   });
 
   // Priority 1B: Provider explicit user & assistant selectors
-  querySafe(profile.userMessageSelector).forEach((el) =>
-    pushUnique(el, 'user', true)
-  );
-  querySafe(profile.assistantMessageSelector).forEach((el) =>
-    pushUnique(el, 'assistant', true)
-  );
+  if (items.length === 0) {
+    querySafe(profile.userMessageSelector).forEach((el) =>
+      pushUnique(el, 'user', true)
+    );
+    querySafe(profile.assistantMessageSelector).forEach((el) =>
+      pushUnique(el, 'assistant', true)
+    );
+  }
 
   // Priority 2: Combined messageTurnSelector (leaf turns only)
   if (items.length === 0 && profile.messageTurnSelector.trim()) {
     const turnNodes = querySafe(profile.messageTurnSelector).filter(
-      (el) => !isChromeOrHiddenElement(el) && !isBoilerplateText(el, false)
+      (el) => !isRootContainer(el) && !isChromeOrHiddenElement(el) && !isBoilerplateText(el, false)
     );
-    turnNodes.forEach((el) => {
-      const wrapsAnotherTurn = turnNodes.some(
-        (other) => other !== el && el.contains(other)
-      );
-      if (wrapsAnotherTurn) return;
+    filterOutermostNodes(turnNodes).forEach((el) => {
       pushUnique(el, inferTurnRole(el, items.length, profile), false);
     });
   }
 
   // Priority 3: Smart grouped semantic fallback
   if (items.length === 0) {
-    const fallbackItems = runHeuristicFallbackDomScraper(container);
+    const fallbackItems = runHeuristicFallbackDomScraper(container, profile);
     if (fallbackItems.length > 0) {
       usedHeuristicFallback = true;
       fallbackItems.forEach((item) => items.push(item));
@@ -870,8 +1078,8 @@ export function extractTranscriptFromDomContainer(params: {
   }
 
   items.sort((a, b) => {
-    const elA = a.els[0];
-    const elB = b.els[0];
+    const elA = a.sortAnchor;
+    const elB = b.sortAnchor;
     if (elA === elB) return 0;
     const pos = elA.compareDocumentPosition(elB);
     if (pos & 4) return -1;

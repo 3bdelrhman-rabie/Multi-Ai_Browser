@@ -145,10 +145,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                             activeTabId = restored.activeTabId,
                             activeTopicId = restored.activeTopicId.ifBlank { state.activeTopicId },
                             layoutMode = restored.layoutMode,
+                            darkModeForWebsites = restored.darkModeForWebsites,
                             tabs = restoredTabs
                         )
                     }
+                    webViewPool.setDarkModeForWebsites(restored.darkModeForWebsites)
+                } else {
+                    webViewPool.setDarkModeForWebsites(_uiState.value.darkModeForWebsites)
                 }
+            } else {
+                webViewPool.setDarkModeForWebsites(_uiState.value.darkModeForWebsites)
             }
 
             withContext(Dispatchers.IO) {
@@ -1462,6 +1468,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setDarkModeForWebsites(enabled: Boolean) {
+        _uiState.update { it.copy(darkModeForWebsites = enabled) }
+        webViewPool.setDarkModeForWebsites(enabled)
+        schedulePersistSession()
+    }
+
     private fun schedulePersistSession() {
         persistSessionJob?.cancel()
         persistSessionJob = viewModelScope.launch(Dispatchers.IO) {
@@ -1471,6 +1483,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeTabId = snapshot.activeTabId,
                 activeTopicId = snapshot.activeTopicId,
                 layoutMode = snapshot.layoutMode,
+                darkModeForWebsites = snapshot.darkModeForWebsites,
                 tabs = snapshot.orderedTabs.map { tab ->
                     PersistedTabSlot(
                         tabId = tab.tabId,

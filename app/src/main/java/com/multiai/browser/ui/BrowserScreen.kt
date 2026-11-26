@@ -123,6 +123,8 @@ fun BrowserScreen(
         SettingsScreen(
             currentSettings = compressionSettings,
             availableTabs = orderedTabs,
+            darkModeForWebsites = uiState.darkModeForWebsites,
+            onToggleDarkModeForWebsites = viewModel::setDarkModeForWebsites,
             scraperProfilesJson = viewModel.getEditableScraperProfilesJson(),
             onSaveScraperProfilesJson = viewModel::saveScraperProfilesJson,
             onResetScraperProfilesToDefaults = viewModel::resetScraperProfilesToDefaults,

@@ -58,9 +58,15 @@ object TranscriptExtractor {
                 }
 
                 function querySafe(root, selector) {
-                  if (!selector) return [];
+                  if (!root || !selector) return [];
                   try { return Array.prototype.slice.call(root.querySelectorAll(selector)); }
                   catch (e) { return []; }
+                }
+
+                function isRootContainer(el) {
+                  if (!el || el.nodeType !== 1) return true;
+                  var tag = (el.tagName || '').toLowerCase();
+                  return tag === 'main' || tag === 'body' || tag === 'html';
                 }
 
                 function detectLanguage(preEl, codeEl) {
@@ -77,6 +83,34 @@ object TranscriptExtractor {
                   return '';
                 }
 
+                function isBoilerplateString(text) {
+                  var normalized = String(text || '').replace(/\s+/g, ' ').trim();
+                  if (!normalized) return true;
+                  if (/^[#\s]+$/.test(normalized)) return true;
+                  var lower = normalized.toLowerCase();
+                  if (normalized.length <= 320 && (
+                    lower.indexOf('chatgpt is ai and can make mistakes') !== -1 ||
+                    lower.indexOf('chatgpt can make mistakes') !== -1 ||
+                    lower.indexOf('get better writing help') !== -1 ||
+                    lower.indexOf('log in for more personalized help') !== -1 ||
+                    lower.indexOf("you'll get smarter responses") !== -1 ||
+                    lower.indexOf('you\u2019ll get smarter responses') !== -1 ||
+                    lower.indexOf('sign up for free') !== -1 ||
+                    lower.indexOf('log in or sign up') !== -1 ||
+                    lower.indexOf('by messaging chatgpt, you agree') !== -1 ||
+                    lower.indexOf('check important info') !== -1 ||
+                    lower.indexOf('claude can make mistakes') !== -1 ||
+                    lower.indexOf('gemini may display inaccurate info') !== -1 ||
+                    lower.indexOf('ai-generated, for reference only') !== -1
+                  )) {
+                    return true;
+                  }
+                  if (normalized.length <= 80 && /^(writing|copy|edit|copy code|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(normalized)) {
+                    return true;
+                  }
+                  return false;
+                }
+
                 function extractSegments(rootEls) {
                   var nodesList = Array.isArray(rootEls) ? rootEls : [rootEls];
                   var segments = [];
@@ -84,7 +118,7 @@ object TranscriptExtractor {
 
                   function flushText() {
                     var joined = textBuffer.join('').replace(/\n{3,}/g, '\n\n').trim();
-                    if (joined) {
+                    if (joined && !isBoilerplateString(joined)) {
                       segments.push({ type: 'text', language: '', content: joined });
                     }
                     textBuffer = [];
@@ -96,10 +130,31 @@ object TranscriptExtractor {
                     'header',
                     'aside',
                     'form',
+                    'button',
+                    '.sr-only',
+                    "[aria-hidden='true']",
+                    "[data-testid='copy-turn-action-button']",
+                    "[data-testid='copy-code-button']",
+                    '.code-header-actions',
                     "[role='contentinfo']",
                     "[role='alert']"
                   ];
                   var allStripSelectors = baseNoiseSelectors.concat(cfg.stripSelectors || []);
+
+                  function stripBoilerplateLeafBlocks(rootClone) {
+                    var blocks = querySafe(rootClone, 'div, p, span, section, h1, h2, h3, h4, h5, h6');
+                    for (var b = 0; b < blocks.length; b++) {
+                      var candidate = blocks[b];
+                      if (!candidate || !candidate.parentNode) continue;
+                      if (candidate.querySelector && candidate.querySelector('pre, article')) continue;
+                      var childContainerCount = querySafe(candidate, 'p, div, ul, ol').length;
+                      if (childContainerCount >= 2) continue;
+                      var txt = (candidate.textContent || '').replace(/\s+/g, ' ').trim();
+                      if (!txt || isBoilerplateString(txt)) {
+                        if (candidate.remove) candidate.remove();
+                      }
+                    }
+                  }
 
                   function walk(node, listContext) {
                     if (!node) return;
@@ -141,15 +196,19 @@ object TranscriptExtractor {
 
                     var headingMatch = tag.match(/^h([1-6])$/);
                     if (headingMatch) {
-                      if (textBuffer.length > 0) textBuffer.push('\n');
-                      var hashes = '';
-                      var level = parseInt(headingMatch[1], 10);
-                      for (var h = 0; h < level; h++) hashes += '#';
-                      textBuffer.push(hashes + ' ');
+                      var startIdx = textBuffer.length;
                       for (var hc = 0; hc < node.childNodes.length; hc++) {
                         walk(node.childNodes[hc], listContext);
                       }
-                      textBuffer.push('\n\n');
+                      var headingBody = textBuffer.slice(startIdx).join('').replace(/\s+/g, ' ').trim();
+                      if (!headingBody) {
+                        textBuffer.length = startIdx;
+                        return;
+                      }
+                      var hashes = '';
+                      var level = parseInt(headingMatch[1], 10);
+                      for (var h = 0; h < level; h++) hashes += '#';
+                      textBuffer.splice(startIdx, textBuffer.length - startIdx, (startIdx > 0 ? '\n' : '') + hashes + ' ' + headingBody + '\n\n');
                       return;
                     }
 
@@ -170,17 +229,20 @@ object TranscriptExtractor {
                     }
 
                     if (tag === 'li') {
-                      if (textBuffer.length > 0 && textBuffer[textBuffer.length - 1] !== '\n') {
-                        textBuffer.push('\n');
+                      var liStartIdx = textBuffer.length;
+                      for (var ic = 0; ic < node.childNodes.length; ic++) {
+                        walk(node.childNodes[ic], listContext);
+                      }
+                      var liBody = textBuffer.slice(liStartIdx).join('').replace(/^\n+|\n+$/g, '').trim();
+                      if (!liBody || /^[#\s]+$/.test(liBody)) {
+                        textBuffer.length = liStartIdx;
+                        return;
                       }
                       var prefix = (listContext && listContext.ordered)
                         ? (listContext.index + '. ')
                         : '- ';
-                      textBuffer.push(prefix);
-                      for (var ic = 0; ic < node.childNodes.length; ic++) {
-                        walk(node.childNodes[ic], listContext);
-                      }
-                      textBuffer.push('\n');
+                      var needsLeadingNewline = liStartIdx > 0 && textBuffer[liStartIdx - 1] !== '\n';
+                      textBuffer.splice(liStartIdx, textBuffer.length - liStartIdx, (needsLeadingNewline ? '\n' : '') + prefix + liBody + '\n');
                       return;
                     }
 
@@ -199,11 +261,13 @@ object TranscriptExtractor {
                   }
 
                   for (var r = 0; r < nodesList.length; r++) {
+                    if (!nodesList[r]) continue;
                     var clone = nodesList[r].cloneNode(true);
                     for (var s = 0; s < allStripSelectors.length; s++) {
                       var noise = querySafe(clone, allStripSelectors[s]);
-                      noise.forEach(function(n) { n.remove(); });
+                      noise.forEach(function(n) { if (n && n.remove) n.remove(); });
                     }
+                    stripBoilerplateLeafBlocks(clone);
                     if (r > 0 && textBuffer.length > 0) {
                       textBuffer.push('\n\n');
                     }
@@ -236,8 +300,10 @@ object TranscriptExtractor {
                 }
 
                 function isBoilerplateText(el, hasExplicitRole) {
+                  if (isRootContainer(el)) return true;
                   var raw = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
                   if (!raw) return true;
+                  if (/^[#\s]+$/.test(raw)) return true;
                   if (!hasExplicitRole) {
                     if (el.querySelector && el.querySelector('pre, article, section, ul, ol')) {
                       return false;
@@ -247,9 +313,11 @@ object TranscriptExtractor {
                     }
                   }
                   var lower = raw.toLowerCase();
-                  if (raw.length <= 260 && (
+                  if (raw.length <= 320 && (
                     lower.indexOf('chatgpt is ai and can make mistakes') !== -1 ||
                     lower.indexOf('chatgpt can make mistakes') !== -1 ||
+                    lower.indexOf('get better writing help') !== -1 ||
+                    lower.indexOf('log in for more personalized help') !== -1 ||
                     lower.indexOf("you'll get smarter responses") !== -1 ||
                     lower.indexOf('you\u2019ll get smarter responses') !== -1 ||
                     lower.indexOf('sign up for free') !== -1 ||
@@ -260,7 +328,7 @@ object TranscriptExtractor {
                     lower.indexOf('gemini may display inaccurate info') !== -1 ||
                     lower.indexOf('ai-generated, for reference only') !== -1
                   )) {
-                    if (!hasExplicitRole || raw.length <= 160) return true;
+                    if (!hasExplicitRole || raw.length <= 200) return true;
                   }
                   if (!hasExplicitRole && raw.length <= 80 && /^(log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(raw)) {
                     return true;
@@ -269,91 +337,153 @@ object TranscriptExtractor {
                 }
 
                 function inferTurnRole(el, index) {
-                  var explicit = (el.getAttribute && (el.getAttribute('data-message-author-role') || el.getAttribute('data-author') || el.getAttribute('data-role'))) || '';
+                  var explicit = (el.getAttribute && (
+                    el.getAttribute('data-message-author-role') ||
+                    el.getAttribute('data-turn') ||
+                    el.getAttribute('data-author') ||
+                    el.getAttribute('data-role')
+                  )) || '';
                   var explicitLower = explicit.trim().toLowerCase();
                   if (explicitLower === 'user' || explicitLower === 'human') return 'user';
                   if (explicitLower === 'assistant' || explicitLower === 'model') return 'assistant';
+
+                  var innerRoleEl = el.querySelector && el.querySelector('[data-message-author-role], [data-turn], [data-author]');
+                  if (innerRoleEl) {
+                    var innerExplicit = (
+                      innerRoleEl.getAttribute('data-message-author-role') ||
+                      innerRoleEl.getAttribute('data-turn') ||
+                      innerRoleEl.getAttribute('data-author') ||
+                      ''
+                    ).trim().toLowerCase();
+                    if (innerExplicit === 'user' || innerExplicit === 'human') return 'user';
+                    if (innerExplicit === 'assistant' || innerExplicit === 'model') return 'assistant';
+                  }
+
+                  var hasUserBubble = !!(
+                    matchesAny(el, '.user-message-bubble-color, [class*="user-message"]') ||
+                    (el.querySelector && el.querySelector('.user-message-bubble-color, [class*="user-message"]'))
+                  );
+                  var hasAssistantContent = !!(
+                    matchesAny(el, ".markdown, .prose, [data-testid='copy-turn-action-button']") ||
+                    (el.querySelector && el.querySelector(".markdown, .prose, [data-testid='copy-turn-action-button']"))
+                  );
+                  if (hasUserBubble && !hasAssistantContent) return 'user';
+                  if (hasAssistantContent && !hasUserBubble) return 'assistant';
+
                   if (matchesAny(el, cfg.userMessageSelector)) return 'user';
                   if (matchesAny(el, cfg.assistantMessageSelector)) return 'assistant';
 
+                  var testId = (el.getAttribute && el.getAttribute('data-testid')) || '';
+                  var turnMatch = testId.match(/^conversation-turn-(\d+)$/);
+                  if (turnMatch) {
+                    var turnNum = parseInt(turnMatch[1], 10);
+                    return (turnNum % 2 === 1) ? 'user' : 'assistant';
+                  }
+
                   var attrText = [
                     explicit,
-                    el.getAttribute('data-testid') || '',
+                    testId,
                     typeof el.className === 'string' ? el.className : '',
-                    el.getAttribute('aria-label') || ''
+                    (el.getAttribute && el.getAttribute('aria-label')) || ''
                   ].join(' ').toLowerCase();
                   if (/\buser\b|human|prompt|question|fbb737a4/.test(attrText)) return 'user';
                   if (/assistant|model|claude|gpt|gemini|deepseek|ds-markdown|bot|response/.test(attrText)) return 'assistant';
                   return index % 2 === 0 ? 'user' : 'assistant';
                 }
 
+                function filterOutermostNodes(nodes) {
+                  return nodes.filter(function(el) {
+                    return !nodes.some(function(other) {
+                      return other !== el && other.contains(el);
+                    });
+                  });
+                }
+
+                function resolveContentRootsForTurn(el, role, isChatGptTurn) {
+                  if (!isChatGptTurn) return [el];
+                  if (role === 'user') {
+                    var userWrap = querySafe(el, '.whitespace-pre-wrap');
+                    if (userWrap.length > 0) return filterOutermostNodes(userWrap);
+                    var userBubble = querySafe(el, '.user-message-bubble-color, [class*="user-message"]');
+                    if (userBubble.length > 0) return filterOutermostNodes(userBubble);
+                    return [el];
+                  }
+                  var mdRoots = querySafe(el, '.markdown, .prose').filter(function(node) {
+                    return !isBoilerplateText(node, false);
+                  });
+                  if (mdRoots.length > 0) return filterOutermostNodes(mdRoots);
+                  return [el];
+                }
+
                 var seen = [];
                 var items = [];
                 var usedHeuristicFallback = false;
 
-                function pushUnique(el, role, hasExplicitRole) {
-                  if (!el || !isElementVisible(el) || isChromeNode(el)) return;
+                function pushUnique(el, role, hasExplicitRole, contentRoots) {
+                  if (!el || isRootContainer(el) || !isElementVisible(el) || isChromeNode(el)) return;
                   if (isBoilerplateText(el, !!hasExplicitRole)) return;
                   if (seen.indexOf(el) !== -1) return;
                   for (var i = 0; i < seen.length; i++) {
                     if (seen[i].contains(el) || el.contains(seen[i])) return;
                   }
                   seen.push(el);
-                  items.push({ els: [el], role: role });
+                  items.push({ els: (contentRoots && contentRoots.length > 0) ? contentRoots : [el], sortAnchor: el, role: role });
                 }
 
-                // Priority 1A: Explicit [data-message-author-role] turns across the document (e.g., ChatGPT)
-                querySafe(document, '[data-message-author-role]').forEach(function(el) {
-                  var attrRole = (el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
-                  if (attrRole === 'user' || attrRole === 'human') {
-                    pushUnique(el, 'user', true);
-                  } else if (attrRole === 'assistant' || attrRole === 'model') {
-                    pushUnique(el, 'assistant', true);
-                  }
+                // Priority 1A: Exact ChatGPT turn wrappers (logged-in & /uc/ guest chats)
+                var chatGptTurns = querySafe(document, 'article[data-testid^="conversation-turn-"], [data-message-author-role], [data-turn]');
+                var outerChatGptTurns = filterOutermostNodes(chatGptTurns);
+                outerChatGptTurns.forEach(function(el) {
+                  var resolvedRole = inferTurnRole(el, items.length);
+                  var hasExplicit = !!(
+                    el.getAttribute('data-message-author-role') ||
+                    el.getAttribute('data-turn') ||
+                    (el.querySelector && el.querySelector('[data-message-author-role], [data-turn]'))
+                  );
+                  var contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
+                  pushUnique(el, resolvedRole, hasExplicit, contentRoots);
                 });
 
                 // Priority 1B: Provider explicit user & assistant selectors (Claude, Gemini, DeepSeek, etc.)
-                querySafe(document, cfg.userMessageSelector).forEach(function(el) {
-                  pushUnique(el, 'user', true);
-                });
-                querySafe(document, cfg.assistantMessageSelector).forEach(function(el) {
-                  pushUnique(el, 'assistant', true);
-                });
+                if (items.length === 0) {
+                  querySafe(document, cfg.userMessageSelector).forEach(function(el) {
+                    pushUnique(el, 'user', true);
+                  });
+                  querySafe(document, cfg.assistantMessageSelector).forEach(function(el) {
+                    pushUnique(el, 'assistant', true);
+                  });
+                }
 
                 // Priority 2: Combined messageTurnSelector (leaf turn containers only)
                 if (items.length === 0 && cfg.messageTurnSelector) {
                   var turnNodes = querySafe(document, cfg.messageTurnSelector).filter(function(el) {
-                    return isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
+                    return !isRootContainer(el) && isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
                   });
-                  turnNodes.forEach(function(el) {
-                    var wrapsAnotherTurn = turnNodes.some(function(other) {
-                      return other !== el && el.contains(other);
-                    });
-                    if (wrapsAnotherTurn) return;
+                  filterOutermostNodes(turnNodes).forEach(function(el) {
                     pushUnique(el, inferTurnRole(el, items.length), false);
                   });
                 }
 
-                // Priority 3: Smart Grouped Semantic Fallback over <main> (never split <p>/<li> or multi-block turns)
+                // Priority 3: Smart Grouped Semantic Fallback over <main> (never treat <main> as one bubble)
                 if (items.length === 0) {
                   usedHeuristicFallback = true;
                   var mainRoot = document.querySelector('main') || document.body;
                   if (mainRoot) {
                     var topArticles = querySafe(mainRoot, 'article').filter(function(el) {
-                      return isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
+                      return !isRootContainer(el) && isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
                     });
-                    topArticles = topArticles.filter(function(el) {
-                      return !topArticles.some(function(other) { return other !== el && other.contains(el); });
-                    });
+                    topArticles = filterOutermostNodes(topArticles);
 
                     if (topArticles.length > 0) {
                       topArticles.forEach(function(el) {
-                        pushUnique(el, inferTurnRole(el, items.length), false);
+                        var role = inferTurnRole(el, items.length);
+                        var isGptLike = /^conversation-turn-/.test(el.getAttribute('data-testid') || '') || cfg.providerId === 'chatgpt';
+                        pushUnique(el, role, false, resolveContentRootsForTurn(el, role, isGptLike));
                       });
                     } else {
                       function getMeaningfulChildren(node) {
                         return Array.prototype.slice.call(node.children || []).filter(function(child) {
-                          if (!child || child.nodeType !== 1) return false;
+                          if (!child || child.nodeType !== 1 || isRootContainer(child)) return false;
                           if (!isElementVisible(child) || isChromeNode(child) || isBoilerplateText(child, false)) return false;
                           var textLen = (child.textContent || '').replace(/\s+/g, ' ').trim().length;
                           return textLen > 0 || !!child.querySelector('pre');
@@ -366,7 +496,6 @@ object TranscriptExtractor {
                         });
                       }
 
-                      // Descend through single-child layout wrappers until we reach the turn list or a turn card
                       var cursor = mainRoot;
                       for (var depth = 0; depth < 8; depth++) {
                         var children = getMeaningfulChildren(cursor);
@@ -396,7 +525,6 @@ object TranscriptExtractor {
                           }
                         }
                       } else if (branchChildren.length > 0) {
-                        // Bare prose tags directly under <main>: group lists/code/quotes with preceding text instead of alternating every tag
                         var currentGroup = [];
                         for (var db = 0; db < branchChildren.length; db++) {
                           var node = branchChildren[db];
@@ -405,13 +533,13 @@ object TranscriptExtractor {
                             currentGroup.push(node);
                           } else {
                             if (currentGroup.length > 0) {
-                              items.push({ els: currentGroup, role: inferTurnRole(currentGroup[0], items.length) });
+                              items.push({ els: currentGroup, sortAnchor: currentGroup[0], role: inferTurnRole(currentGroup[0], items.length) });
                             }
                             currentGroup = [node];
                           }
                         }
                         if (currentGroup.length > 0) {
-                          items.push({ els: currentGroup, role: inferTurnRole(currentGroup[0], items.length) });
+                          items.push({ els: currentGroup, sortAnchor: currentGroup[0], role: inferTurnRole(currentGroup[0], items.length) });
                         }
                       }
                     }
@@ -420,8 +548,8 @@ object TranscriptExtractor {
 
                 // Sort strictly in chronological DOM order
                 items.sort(function(a, b) {
-                  var elA = a.els[0];
-                  var elB = b.els[0];
+                  var elA = a.sortAnchor || a.els[0];
+                  var elB = b.sortAnchor || b.els[0];
                   if (elA === elB) return 0;
                   var pos = elA.compareDocumentPosition(elB);
                   if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;

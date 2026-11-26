@@ -1044,6 +1044,11 @@ export default function App() {
                 onInspectHandoffBrief={() => setActiveView('transcripts')}
                 onOpenSettings={() => setIsSettingsOpen(true)}
                 onCloseSettings={() => setIsSettingsOpen(false)}
+                onToggleDarkModeForWebsites={(enabled) =>
+                  setBrowserState((prev) =>
+                    updateWebViewConfig(prev, { darkModeForWebsites: enabled })
+                  )
+                }
                 onSaveCompressionSettings={handleSaveCompressionSettings}
                 onResetCompressionSettings={handleResetCompressionSettings}
                 onOpenAddAccountDialog={() => setShowAddAccountDialog(true)}

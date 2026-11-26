@@ -142,11 +142,35 @@ class TranscriptExtractorTest {
         )
         val script = TranscriptExtractor.buildExtractionScript(profile)
 
-        assertTrue(script.contains("querySafe(document, '[data-message-author-role]')"))
+        assertTrue(script.contains("article[data-testid^=\"conversation-turn-\"]") || script.contains("article[data-testid^="))
+        assertTrue(script.contains("whitespace-pre-wrap"))
+        assertTrue(script.contains("get better writing help"))
+        assertTrue(script.contains("log in for more personalized help"))
         assertTrue(script.contains("chatgpt is ai and can make mistakes"))
         assertTrue(script.contains("you'll get smarter responses"))
         assertTrue(script.contains("sign up for free"))
         assertTrue(script.contains("[role='contentinfo']"))
-        assertTrue(script.contains("el.contains(seen[i])"))
+        assertTrue(script.contains("el.contains(seen[i])") || script.contains("other.contains(el)"))
+    }
+
+    @Test
+    fun extractionScriptHandlesChatGptGuestUcTurnsAndSkipsEmptySrOnlyHeadings() {
+        val profile = ScraperProfile(
+            providerId = "chatgpt",
+            displayName = "ChatGPT",
+            hostPatterns = listOf("chatgpt.com"),
+            messageTurnSelector = "article[data-testid^='conversation-turn-'], [data-message-author-role], [data-turn]",
+            userMessageSelector = "[data-message-author-role='user'], [data-turn='user']",
+            assistantMessageSelector = "[data-message-author-role='assistant'], [data-turn='assistant']",
+            codeBlockSelector = "pre code, pre",
+            stripSelectors = listOf("button", ".sr-only", "[data-testid='copy-turn-action-button']", "footer", "[role='contentinfo']")
+        )
+        val script = TranscriptExtractor.buildExtractionScript(profile)
+
+        assertTrue(script.contains("user-message-bubble-color"))
+        assertTrue(script.contains("conversation-turn-"))
+        assertTrue(script.contains("isRootContainer"))
+        assertTrue(script.contains("if (!headingBody)"))
+        assertTrue(script.contains(".sr-only"))
     }
 }
