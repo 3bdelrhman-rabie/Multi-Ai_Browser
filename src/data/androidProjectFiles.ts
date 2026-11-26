@@ -65,7 +65,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Compose Scaffold with WindowInsets/imePadding keyboard handling, Download Markdown (.md) action in FAB & Transfer sheet, TopicSwitcherBar, and Target AI Picker.',
+    summary: 'Compose Scaffold with WindowInsets/imePadding keyboard handling, FAB raised cleanly above WebView input bar, Download Markdown (.md) action, TopicSwitcherBar, and Target AI Picker.',
     content: browserScreenKt,
   },
   {
@@ -145,7 +145,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Builds evaluateJavascript() DOM scraper with a universal <main> heuristic fallback walker when CSS selectors return zero messages.',
+    summary: 'Builds evaluateJavascript() DOM scraper prioritizing explicit role attributes, multi-paragraph turn preservation, footer/login boilerplate exclusion, and smart grouped <main> fallback.',
     content: transcriptExtractorKt,
   },
   {
@@ -289,7 +289,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'libs.versions.toml',
     group: 'Gradle & Assets',
     language: 'toml',
-    summary: 'Version catalog for AGP 8.7.2, Kotlin 2.0.21, KSP, Compose BOM, Room, DataStore, OkHttp, and Security Crypto.',
+    summary: 'Version catalog for AGP 8.7.2, Kotlin 2.0.21, org.jetbrains.kotlin.plugin.compose, KSP, Compose BOM, Room, DataStore, OkHttp, and Security Crypto.',
     content: libsVersionsToml,
   },
   {

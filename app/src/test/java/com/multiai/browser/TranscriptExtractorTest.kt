@@ -127,4 +127,26 @@ class TranscriptExtractorTest {
         assertTrue(md.contains("## Fix Checklist"))
         assertTrue(md.contains("- Apply `statusBarsPadding()`"))
     }
+
+    @Test
+    fun extractionScriptPrioritizesRoleAttributesExcludesBoilerplateAndGroupsSemanticTurns() {
+        val profile = ScraperProfile(
+            providerId = "chatgpt",
+            displayName = "ChatGPT",
+            hostPatterns = listOf("chatgpt.com"),
+            messageTurnSelector = "[data-message-author-role], article[data-testid^='conversation-turn-']",
+            userMessageSelector = "[data-message-author-role='user']",
+            assistantMessageSelector = "[data-message-author-role='assistant']",
+            codeBlockSelector = "pre code, pre",
+            stripSelectors = listOf("button", "footer", "[role='contentinfo']")
+        )
+        val script = TranscriptExtractor.buildExtractionScript(profile)
+
+        assertTrue(script.contains("querySafe(document, '[data-message-author-role]')"))
+        assertTrue(script.contains("chatgpt is ai and can make mistakes"))
+        assertTrue(script.contains("you'll get smarter responses"))
+        assertTrue(script.contains("sign up for free"))
+        assertTrue(script.contains("[role='contentinfo']"))
+        assertTrue(script.contains("el.contains(seen[i])"))
+    }
 }

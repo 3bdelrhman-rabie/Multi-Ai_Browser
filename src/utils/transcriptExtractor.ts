@@ -429,19 +429,10 @@ function detectLanguageFromElement(preEl: Element, codeEl: Element | null): stri
   return '';
 }
 
-function extractSegmentsFromElement(
-  rootEl: Element,
+function extractSegmentsFromElements(
+  rootEls: Element[],
   stripSelectors: string[]
 ): TranscriptSegment[] {
-  const clone = rootEl.cloneNode(true) as Element;
-  for (const selector of stripSelectors) {
-    try {
-      clone.querySelectorAll(selector).forEach((el) => el.remove());
-    } catch {
-      // Ignore invalid user-supplied selector
-    }
-  }
-
   const segments: TranscriptSegment[] = [];
   let textBuffer: string[] = [];
 
@@ -452,6 +443,17 @@ function extractSegmentsFromElement(
     }
     textBuffer = [];
   };
+
+  const allStripSelectors = [
+    'footer',
+    'nav',
+    'header',
+    'aside',
+    'form',
+    "[role='contentinfo']",
+    "[role='alert']",
+    ...stripSelectors,
+  ];
 
   const walk = (
     node: Node,
@@ -546,7 +548,21 @@ function extractSegmentsFromElement(
     }
   };
 
-  walk(clone, null);
+  rootEls.forEach((rootEl, idx) => {
+    const clone = rootEl.cloneNode(true) as Element;
+    for (const selector of allStripSelectors) {
+      try {
+        clone.querySelectorAll(selector).forEach((el) => el.remove());
+      } catch {
+        // Ignore invalid user-supplied selector
+      }
+    }
+    if (idx > 0 && textBuffer.length > 0) {
+      textBuffer.push('\n\n');
+    }
+    walk(clone, null);
+  });
+
   flushText();
   return segments;
 }
@@ -560,13 +576,59 @@ function isChromeOrHiddenElement(el: Element): boolean {
   ) {
     return true;
   }
-  if (
-    el.hasAttribute('hidden') ||
-    el.getAttribute('aria-hidden') === 'true' ||
+  const hasHiddenAttr =
+    (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) ||
+    (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true');
+  const insideChrome =
+    typeof el.closest === 'function' &&
     Boolean(
       el.closest(
-        "nav, header, footer, aside, form, [role='alert'], [contenteditable='true']"
+        "nav, header, footer, aside, form, [role='contentinfo'], [role='alert'], [contenteditable='true']"
       )
+    );
+  return hasHiddenAttr || insideChrome;
+}
+
+function isBoilerplateText(el: Element, hasExplicitRole: boolean): boolean {
+  const raw = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return true;
+
+  let isContainerWithTurnsOrCode = false;
+  if (typeof el.querySelector === 'function' && el.querySelector('pre, article, section, ul, ol')) {
+    isContainerWithTurnsOrCode = true;
+  } else if (
+    typeof el.querySelectorAll === 'function' &&
+    el.querySelectorAll('p, div').length >= 2
+  ) {
+    isContainerWithTurnsOrCode = true;
+  }
+  if (isContainerWithTurnsOrCode && !hasExplicitRole) {
+    return false;
+  }
+
+  const lower = raw.toLowerCase();
+  const hasKnownBoilerplate =
+    raw.length <= 260 &&
+    (lower.includes('chatgpt is ai and can make mistakes') ||
+      lower.includes('chatgpt can make mistakes') ||
+      lower.includes("you'll get smarter responses") ||
+      lower.includes('you\u2019ll get smarter responses') ||
+      lower.includes('sign up for free') ||
+      lower.includes('log in or sign up') ||
+      lower.includes('by messaging chatgpt, you agree') ||
+      lower.includes('check important info') ||
+      lower.includes('claude can make mistakes') ||
+      lower.includes('gemini may display inaccurate info') ||
+      lower.includes('ai-generated, for reference only'));
+
+  if (hasKnownBoilerplate && (!hasExplicitRole || raw.length <= 160)) {
+    return true;
+  }
+  if (
+    !hasExplicitRole &&
+    raw.length <= 80 &&
+    /^(log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
+      raw
     )
   ) {
     return true;
@@ -574,19 +636,48 @@ function isChromeOrHiddenElement(el: Element): boolean {
   return false;
 }
 
-function inferHeuristicRole(el: Element, index: number): 'user' | 'assistant' {
+function inferTurnRole(
+  el: Element,
+  index: number,
+  profile?: ScraperProfile
+): 'user' | 'assistant' {
+  const explicit = (
+    el.getAttribute('data-message-author-role') ??
+    el.getAttribute('data-author') ??
+    el.getAttribute('data-role') ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (explicit === 'user' || explicit === 'human') return 'user';
+  if (explicit === 'assistant' || explicit === 'model') return 'assistant';
+
+  if (profile) {
+    try {
+      if (profile.userMessageSelector.trim() && el.matches(profile.userMessageSelector)) {
+        return 'user';
+      }
+      if (
+        profile.assistantMessageSelector.trim() &&
+        el.matches(profile.assistantMessageSelector)
+      ) {
+        return 'assistant';
+      }
+    } catch {
+      // Ignore invalid selector
+    }
+  }
+
   const attrText = [
-    el.getAttribute('data-author') ?? '',
-    el.getAttribute('data-role') ?? '',
-    el.getAttribute('data-message-author-role') ?? '',
+    explicit,
     el.getAttribute('data-testid') ?? '',
     typeof el.className === 'string' ? el.className : '',
     el.getAttribute('aria-label') ?? '',
   ]
     .join(' ')
     .toLowerCase();
-  if (/\buser\b|human|prompt|question/.test(attrText)) return 'user';
-  if (/assistant|model|claude|gpt|gemini|deepseek|bot|response/.test(attrText)) {
+  if (/\buser\b|human|prompt|question|fbb737a4/.test(attrText)) return 'user';
+  if (/assistant|model|claude|gpt|gemini|deepseek|ds-markdown|bot|response/.test(attrText)) {
     return 'assistant';
   }
   return index % 2 === 0 ? 'user' : 'assistant';
@@ -594,49 +685,98 @@ function inferHeuristicRole(el: Element, index: number): 'user' | 'assistant' {
 
 function runHeuristicFallbackDomScraper(
   container: Element
-): { el: Element; role: 'user' | 'assistant' }[] {
+): { els: Element[]; role: 'user' | 'assistant' }[] {
   const mainRoot = container.querySelector('main') ?? container;
-  const candidates = Array.from(
-    mainRoot.querySelectorAll('article, section, div, p, pre')
+
+  const articles = Array.from(mainRoot.querySelectorAll('article')).filter(
+    (el) => !isChromeOrHiddenElement(el) && !isBoilerplateText(el, false)
   );
-  const leafTurnBlocks: Element[] = [];
+  const topArticles = articles.filter(
+    (el) => !articles.some((other) => other !== el && other.contains(el))
+  );
+  if (topArticles.length > 0) {
+    return topArticles.map((el, idx) => ({
+      els: [el],
+      role: inferTurnRole(el, idx),
+    }));
+  }
 
-  for (const cand of candidates) {
-    if (isChromeOrHiddenElement(cand)) continue;
-    const hasPre = Boolean(cand.querySelector('pre code, pre'));
-    const rawText = (cand.textContent ?? '').trim();
-    if (!hasPre && rawText.length < 18) continue;
-
-    const nestedRichChildren = Array.from(
-      cand.querySelectorAll('article, section, div, pre')
-    ).filter((child) => {
-      if (child === cand || isChromeOrHiddenElement(child)) return false;
-      return (
-        (child.textContent ?? '').trim().length >= 18 ||
-        child.tagName.toLowerCase() === 'pre'
-      );
+  const getMeaningfulChildren = (node: Element): Element[] =>
+    Array.from(node.children).filter((child) => {
+      if (isChromeOrHiddenElement(child) || isBoilerplateText(child, false)) {
+        return false;
+      }
+      const textLen = (child.textContent ?? '').replace(/\s+/g, ' ').trim().length;
+      return textLen > 0 || Boolean(child.querySelector('pre'));
     });
-    if (nestedRichChildren.length > 3 && cand.tagName.toLowerCase() !== 'article') {
-      continue;
-    }
-    leafTurnBlocks.push(cand);
+
+  const hasDirectProse = (node: Element): boolean =>
+    Array.from(node.children).some((child) =>
+      /^(p|ul|ol|pre|blockquote|h[1-6])$/.test(child.tagName.toLowerCase())
+    );
+
+  let cursor: Element = mainRoot;
+  for (let depth = 0; depth < 8; depth += 1) {
+    const children = getMeaningfulChildren(cursor);
+    if (children.length !== 1) break;
+    const only = children[0];
+    const onlyTag = only.tagName.toLowerCase();
+    if (!/^(div|section)$/.test(onlyTag) || hasDirectProse(only)) break;
+    cursor = only;
   }
 
-  const picked: Element[] = [];
-  const results: { el: Element; role: 'user' | 'assistant' }[] = [];
-  for (const block of leafTurnBlocks) {
-    if (picked.some((prev) => prev.contains(block) || block.contains(prev))) {
-      continue;
+  const branchChildren = getMeaningfulChildren(cursor);
+  const results: { els: Element[]; role: 'user' | 'assistant' }[] = [];
+
+  const hasContainerTurns = branchChildren.some((child) =>
+    /^(article|section|div)$/.test(child.tagName.toLowerCase())
+  );
+
+  if (hasContainerTurns) {
+    for (const block of branchChildren) {
+      const bTag = block.tagName.toLowerCase();
+      if (/^(article|section|div)$/.test(bTag)) {
+        results.push({ els: [block], role: inferTurnRole(block, results.length) });
+      } else if (results.length > 0 && /^(ul|ol|pre|blockquote)$/.test(bTag)) {
+        results[results.length - 1].els.push(block);
+      } else {
+        results.push({ els: [block], role: inferTurnRole(block, results.length) });
+      }
     }
-    picked.push(block);
-    results.push({ el: block, role: inferHeuristicRole(block, results.length) });
+    return results;
   }
+
+  if (branchChildren.length > 0) {
+    let currentGroup: Element[] = [];
+    for (const node of branchChildren) {
+      const nTag = node.tagName.toLowerCase();
+      if (/^(ul|ol|pre|blockquote)$/.test(nTag) && currentGroup.length > 0) {
+        currentGroup.push(node);
+      } else {
+        if (currentGroup.length > 0) {
+          results.push({
+            els: currentGroup,
+            role: inferTurnRole(currentGroup[0], results.length),
+          });
+        }
+        currentGroup = [node];
+      }
+    }
+    if (currentGroup.length > 0) {
+      results.push({
+        els: currentGroup,
+        role: inferTurnRole(currentGroup[0], results.length),
+      });
+    }
+  }
+
   return results;
 }
 
 /**
  * Mirrors Android WebView.evaluateJavascript() DOM extraction directly against a mounted container.
- * Automatically triggers the universal `<main>` heuristic fallback DOM walker when configured selectors match 0 messages.
+ * Automatically prioritizes explicit role attributes, excludes footers/disclaimers/login banners,
+ * and triggers a smart grouped semantic fallback when configured selectors match 0 messages.
  */
 export function extractTranscriptFromDomContainer(params: {
   container: Element;
@@ -669,46 +809,71 @@ export function extractTranscriptFromDomContainer(params: {
   };
 
   const seen: Element[] = [];
-  const items: { el: Element; role: 'user' | 'assistant' }[] = [];
+  const items: { els: Element[]; role: 'user' | 'assistant' }[] = [];
   let usedHeuristicFallback = false;
 
-  const pushUnique = (el: Element, role: 'user' | 'assistant') => {
+  const pushUnique = (
+    el: Element,
+    role: 'user' | 'assistant',
+    hasExplicitRole: boolean
+  ) => {
+    if (isChromeOrHiddenElement(el) || isBoilerplateText(el, hasExplicitRole)) {
+      return;
+    }
     if (seen.includes(el)) return;
-    if (seen.some((ancestor) => ancestor.contains(el))) return;
+    if (seen.some((other) => other.contains(el) || el.contains(other))) return;
     seen.push(el);
-    items.push({ el, role });
+    items.push({ els: [el], role });
   };
 
-  querySafe(profile.userMessageSelector).forEach((el) => pushUnique(el, 'user'));
+  // Priority 1A: Explicit [data-message-author-role] turns across container
+  querySafe('[data-message-author-role]').forEach((el) => {
+    const attrRole = (el.getAttribute('data-message-author-role') ?? '')
+      .trim()
+      .toLowerCase();
+    if (attrRole === 'user' || attrRole === 'human') {
+      pushUnique(el, 'user', true);
+    } else if (attrRole === 'assistant' || attrRole === 'model') {
+      pushUnique(el, 'assistant', true);
+    }
+  });
+
+  // Priority 1B: Provider explicit user & assistant selectors
+  querySafe(profile.userMessageSelector).forEach((el) =>
+    pushUnique(el, 'user', true)
+  );
   querySafe(profile.assistantMessageSelector).forEach((el) =>
-    pushUnique(el, 'assistant')
+    pushUnique(el, 'assistant', true)
   );
 
+  // Priority 2: Combined messageTurnSelector (leaf turns only)
   if (items.length === 0 && profile.messageTurnSelector.trim()) {
-    querySafe(profile.messageTurnSelector).forEach((el) => {
-      let isUser = false;
-      try {
-        isUser = Boolean(
-          profile.userMessageSelector.trim() && el.matches(profile.userMessageSelector)
-        );
-      } catch {
-        isUser = false;
-      }
-      pushUnique(el, isUser ? 'user' : 'assistant');
+    const turnNodes = querySafe(profile.messageTurnSelector).filter(
+      (el) => !isChromeOrHiddenElement(el) && !isBoilerplateText(el, false)
+    );
+    turnNodes.forEach((el) => {
+      const wrapsAnotherTurn = turnNodes.some(
+        (other) => other !== el && el.contains(other)
+      );
+      if (wrapsAnotherTurn) return;
+      pushUnique(el, inferTurnRole(el, items.length, profile), false);
     });
   }
 
+  // Priority 3: Smart grouped semantic fallback
   if (items.length === 0) {
     const fallbackItems = runHeuristicFallbackDomScraper(container);
     if (fallbackItems.length > 0) {
       usedHeuristicFallback = true;
-      fallbackItems.forEach((item) => pushUnique(item.el, item.role));
+      fallbackItems.forEach((item) => items.push(item));
     }
   }
 
   items.sort((a, b) => {
-    if (a.el === b.el) return 0;
-    const pos = a.el.compareDocumentPosition(b.el);
+    const elA = a.els[0];
+    const elB = b.els[0];
+    if (elA === elB) return 0;
+    const pos = elA.compareDocumentPosition(elB);
     if (pos & 4) return -1;
     if (pos & 2) return 1;
     return 0;
@@ -718,7 +883,7 @@ export function extractTranscriptFromDomContainer(params: {
   const messages: ExtractedMessage[] = [];
 
   for (const item of items) {
-    const segments = extractSegmentsFromElement(item.el, profile.stripSelectors);
+    const segments = extractSegmentsFromElements(item.els, profile.stripSelectors);
     if (segments.length > 0) {
       codeBlockCount += segments.filter((s) => s.type === 'code').length;
       messages.push({ role: item.role, segments });

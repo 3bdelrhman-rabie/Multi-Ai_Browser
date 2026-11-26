@@ -77,15 +77,8 @@ object TranscriptExtractor {
                   return '';
                 }
 
-                function extractSegments(rootEl) {
-                  var clone = rootEl.cloneNode(true);
-                  if (cfg.stripSelectors && cfg.stripSelectors.length) {
-                    for (var s = 0; s < cfg.stripSelectors.length; s++) {
-                      var noise = querySafe(clone, cfg.stripSelectors[s]);
-                      noise.forEach(function(n) { n.remove(); });
-                    }
-                  }
-
+                function extractSegments(rootEls) {
+                  var nodesList = Array.isArray(rootEls) ? rootEls : [rootEls];
                   var segments = [];
                   var textBuffer = [];
 
@@ -96,6 +89,17 @@ object TranscriptExtractor {
                     }
                     textBuffer = [];
                   }
+
+                  var baseNoiseSelectors = [
+                    'footer',
+                    'nav',
+                    'header',
+                    'aside',
+                    'form',
+                    "[role='contentinfo']",
+                    "[role='alert']"
+                  ];
+                  var allStripSelectors = baseNoiseSelectors.concat(cfg.stripSelectors || []);
 
                   function walk(node, listContext) {
                     if (!node) return;
@@ -194,7 +198,17 @@ object TranscriptExtractor {
                     }
                   }
 
-                  walk(clone, null);
+                  for (var r = 0; r < nodesList.length; r++) {
+                    var clone = nodesList[r].cloneNode(true);
+                    for (var s = 0; s < allStripSelectors.length; s++) {
+                      var noise = querySafe(clone, allStripSelectors[s]);
+                      noise.forEach(function(n) { n.remove(); });
+                    }
+                    if (r > 0 && textBuffer.length > 0) {
+                      textBuffer.push('\n\n');
+                    }
+                    walk(clone, null);
+                  }
                   flushText();
                   return segments;
                 }
@@ -215,90 +229,201 @@ object TranscriptExtractor {
                   if (/^(nav|header|footer|aside|form|script|style|noscript|textarea|input|select)$/.test(tag)) {
                     return true;
                   }
-                  if (el.closest && el.closest("nav, header, footer, aside, form, [role='alert'], [contenteditable='true']")) {
+                  if (el.closest && el.closest("nav, header, footer, aside, form, [role='contentinfo'], [role='alert'], [contenteditable='true']")) {
                     return true;
                   }
                   return false;
                 }
 
-                function inferHeuristicRole(el, index) {
+                function isBoilerplateText(el, hasExplicitRole) {
+                  var raw = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+                  if (!raw) return true;
+                  if (!hasExplicitRole) {
+                    if (el.querySelector && el.querySelector('pre, article, section, ul, ol')) {
+                      return false;
+                    }
+                    if (querySafe(el, 'p, div').length >= 2) {
+                      return false;
+                    }
+                  }
+                  var lower = raw.toLowerCase();
+                  if (raw.length <= 260 && (
+                    lower.indexOf('chatgpt is ai and can make mistakes') !== -1 ||
+                    lower.indexOf('chatgpt can make mistakes') !== -1 ||
+                    lower.indexOf("you'll get smarter responses") !== -1 ||
+                    lower.indexOf('you\u2019ll get smarter responses') !== -1 ||
+                    lower.indexOf('sign up for free') !== -1 ||
+                    lower.indexOf('log in or sign up') !== -1 ||
+                    lower.indexOf('by messaging chatgpt, you agree') !== -1 ||
+                    lower.indexOf('check important info') !== -1 ||
+                    lower.indexOf('claude can make mistakes') !== -1 ||
+                    lower.indexOf('gemini may display inaccurate info') !== -1 ||
+                    lower.indexOf('ai-generated, for reference only') !== -1
+                  )) {
+                    if (!hasExplicitRole || raw.length <= 160) return true;
+                  }
+                  if (!hasExplicitRole && raw.length <= 80 && /^(log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(raw)) {
+                    return true;
+                  }
+                  return false;
+                }
+
+                function inferTurnRole(el, index) {
+                  var explicit = (el.getAttribute && (el.getAttribute('data-message-author-role') || el.getAttribute('data-author') || el.getAttribute('data-role'))) || '';
+                  var explicitLower = explicit.trim().toLowerCase();
+                  if (explicitLower === 'user' || explicitLower === 'human') return 'user';
+                  if (explicitLower === 'assistant' || explicitLower === 'model') return 'assistant';
+                  if (matchesAny(el, cfg.userMessageSelector)) return 'user';
+                  if (matchesAny(el, cfg.assistantMessageSelector)) return 'assistant';
+
                   var attrText = [
-                    el.getAttribute('data-author') || '',
-                    el.getAttribute('data-role') || '',
-                    el.getAttribute('data-message-author-role') || '',
+                    explicit,
                     el.getAttribute('data-testid') || '',
                     typeof el.className === 'string' ? el.className : '',
                     el.getAttribute('aria-label') || ''
                   ].join(' ').toLowerCase();
-                  if (/\buser\b|human|prompt|question/.test(attrText)) return 'user';
-                  if (/assistant|model|claude|gpt|gemini|deepseek|bot|response/.test(attrText)) return 'assistant';
+                  if (/\buser\b|human|prompt|question|fbb737a4/.test(attrText)) return 'user';
+                  if (/assistant|model|claude|gpt|gemini|deepseek|ds-markdown|bot|response/.test(attrText)) return 'assistant';
                   return index % 2 === 0 ? 'user' : 'assistant';
                 }
 
-                var userNodes = querySafe(document, cfg.userMessageSelector);
-                var assistantNodes = querySafe(document, cfg.assistantMessageSelector);
                 var seen = [];
                 var items = [];
                 var usedHeuristicFallback = false;
 
-                function pushUnique(el, role) {
+                function pushUnique(el, role, hasExplicitRole) {
+                  if (!el || !isElementVisible(el) || isChromeNode(el)) return;
+                  if (isBoilerplateText(el, !!hasExplicitRole)) return;
                   if (seen.indexOf(el) !== -1) return;
                   for (var i = 0; i < seen.length; i++) {
-                    if (seen[i].contains(el)) return;
+                    if (seen[i].contains(el) || el.contains(seen[i])) return;
                   }
                   seen.push(el);
-                  items.push({ el: el, role: role });
+                  items.push({ els: [el], role: role });
                 }
 
-                userNodes.forEach(function(el) { pushUnique(el, 'user'); });
-                assistantNodes.forEach(function(el) { pushUnique(el, 'assistant'); });
+                // Priority 1A: Explicit [data-message-author-role] turns across the document (e.g., ChatGPT)
+                querySafe(document, '[data-message-author-role]').forEach(function(el) {
+                  var attrRole = (el.getAttribute('data-message-author-role') || '').trim().toLowerCase();
+                  if (attrRole === 'user' || attrRole === 'human') {
+                    pushUnique(el, 'user', true);
+                  } else if (attrRole === 'assistant' || attrRole === 'model') {
+                    pushUnique(el, 'assistant', true);
+                  }
+                });
 
-                // Secondary fallback: combined messageTurnSelector
+                // Priority 1B: Provider explicit user & assistant selectors (Claude, Gemini, DeepSeek, etc.)
+                querySafe(document, cfg.userMessageSelector).forEach(function(el) {
+                  pushUnique(el, 'user', true);
+                });
+                querySafe(document, cfg.assistantMessageSelector).forEach(function(el) {
+                  pushUnique(el, 'assistant', true);
+                });
+
+                // Priority 2: Combined messageTurnSelector (leaf turn containers only)
                 if (items.length === 0 && cfg.messageTurnSelector) {
-                  querySafe(document, cfg.messageTurnSelector).forEach(function(el) {
-                    var role = matchesAny(el, cfg.userMessageSelector) ? 'user' : 'assistant';
-                    pushUnique(el, role);
+                  var turnNodes = querySafe(document, cfg.messageTurnSelector).filter(function(el) {
+                    return isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
+                  });
+                  turnNodes.forEach(function(el) {
+                    var wrapsAnotherTurn = turnNodes.some(function(other) {
+                      return other !== el && el.contains(other);
+                    });
+                    if (wrapsAnotherTurn) return;
+                    pushUnique(el, inferTurnRole(el, items.length), false);
                   });
                 }
 
-                // Universal Heuristic Fallback DOM walker over <main> when all selectors return 0 messages
+                // Priority 3: Smart Grouped Semantic Fallback over <main> (never split <p>/<li> or multi-block turns)
                 if (items.length === 0) {
                   usedHeuristicFallback = true;
                   var mainRoot = document.querySelector('main') || document.body;
                   if (mainRoot) {
-                    var candidates = querySafe(mainRoot, 'article, section, div, p, pre');
-                    var leafTurnBlocks = [];
-                    for (var k = 0; k < candidates.length; k++) {
-                      var cand = candidates[k];
-                      if (!isElementVisible(cand) || isChromeNode(cand)) continue;
-                      var hasPre = !!cand.querySelector('pre code, pre');
-                      var rawText = (cand.textContent || '').trim();
-                      if (!hasPre && rawText.length < 18) continue;
+                    var topArticles = querySafe(mainRoot, 'article').filter(function(el) {
+                      return isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
+                    });
+                    topArticles = topArticles.filter(function(el) {
+                      return !topArticles.some(function(other) { return other !== el && other.contains(el); });
+                    });
 
-                      // Prefer conversation turn containers over outer thread wrappers
-                      var nestedRichChildren = querySafe(cand, 'article, section, div, pre').filter(function(child) {
-                        if (child === cand || !isElementVisible(child) || isChromeNode(child)) return false;
-                        return ((child.textContent || '').trim().length >= 18) || child.tagName.toLowerCase() === 'pre';
+                    if (topArticles.length > 0) {
+                      topArticles.forEach(function(el) {
+                        pushUnique(el, inferTurnRole(el, items.length), false);
                       });
-                      if (nestedRichChildren.length > 3 && cand.tagName.toLowerCase() !== 'article') {
-                        continue;
+                    } else {
+                      function getMeaningfulChildren(node) {
+                        return Array.prototype.slice.call(node.children || []).filter(function(child) {
+                          if (!child || child.nodeType !== 1) return false;
+                          if (!isElementVisible(child) || isChromeNode(child) || isBoilerplateText(child, false)) return false;
+                          var textLen = (child.textContent || '').replace(/\s+/g, ' ').trim().length;
+                          return textLen > 0 || !!child.querySelector('pre');
+                        });
                       }
-                      leafTurnBlocks.push(cand);
-                    }
-                    for (var m = 0; m < leafTurnBlocks.length; m++) {
-                      var block = leafTurnBlocks[m];
-                      if (seen.some(function(prev) { return prev.contains(block) || block.contains(prev); })) {
-                        continue;
+
+                      function hasDirectProse(node) {
+                        return Array.prototype.slice.call(node.children || []).some(function(child) {
+                          return child.nodeType === 1 && /^(p|ul|ol|pre|blockquote|h[1-6])$/.test((child.tagName || '').toLowerCase());
+                        });
                       }
-                      pushUnique(block, inferHeuristicRole(block, items.length));
+
+                      // Descend through single-child layout wrappers until we reach the turn list or a turn card
+                      var cursor = mainRoot;
+                      for (var depth = 0; depth < 8; depth++) {
+                        var children = getMeaningfulChildren(cursor);
+                        if (children.length !== 1) break;
+                        var only = children[0];
+                        var onlyTag = (only.tagName || '').toLowerCase();
+                        if (!/^(div|section)$/.test(onlyTag) || hasDirectProse(only)) break;
+                        cursor = only;
+                      }
+
+                      var branchChildren = getMeaningfulChildren(cursor);
+                      var hasContainerTurns = branchChildren.some(function(child) {
+                        var cTag = (child.tagName || '').toLowerCase();
+                        return /^(article|section|div)$/.test(cTag);
+                      });
+
+                      if (hasContainerTurns) {
+                        for (var m = 0; m < branchChildren.length; m++) {
+                          var block = branchChildren[m];
+                          var bTag = (block.tagName || '').toLowerCase();
+                          if (/^(article|section|div)$/.test(bTag)) {
+                            pushUnique(block, inferTurnRole(block, items.length), false);
+                          } else if (items.length > 0 && /^(ul|ol|pre|blockquote)$/.test(bTag)) {
+                            items[items.length - 1].els.push(block);
+                          } else {
+                            pushUnique(block, inferTurnRole(block, items.length), false);
+                          }
+                        }
+                      } else if (branchChildren.length > 0) {
+                        // Bare prose tags directly under <main>: group lists/code/quotes with preceding text instead of alternating every tag
+                        var currentGroup = [];
+                        for (var db = 0; db < branchChildren.length; db++) {
+                          var node = branchChildren[db];
+                          var nTag = (node.tagName || '').toLowerCase();
+                          if (/^(ul|ol|pre|blockquote)$/.test(nTag) && currentGroup.length > 0) {
+                            currentGroup.push(node);
+                          } else {
+                            if (currentGroup.length > 0) {
+                              items.push({ els: currentGroup, role: inferTurnRole(currentGroup[0], items.length) });
+                            }
+                            currentGroup = [node];
+                          }
+                        }
+                        if (currentGroup.length > 0) {
+                          items.push({ els: currentGroup, role: inferTurnRole(currentGroup[0], items.length) });
+                        }
+                      }
                     }
                   }
                 }
 
                 // Sort strictly in chronological DOM order
                 items.sort(function(a, b) {
-                  if (a.el === b.el) return 0;
-                  var pos = a.el.compareDocumentPosition(b.el);
+                  var elA = a.els[0];
+                  var elB = b.els[0];
+                  if (elA === elB) return 0;
+                  var pos = elA.compareDocumentPosition(elB);
                   if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
                   if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
                   return 0;
@@ -306,7 +431,7 @@ object TranscriptExtractor {
 
                 var messages = [];
                 for (var idx = 0; idx < items.length; idx++) {
-                  var segs = extractSegments(items[idx].el);
+                  var segs = extractSegments(items[idx].els);
                   if (segs.length > 0) {
                     messages.push({ role: items[idx].role, segments: segs });
                   }

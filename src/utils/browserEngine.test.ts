@@ -1193,6 +1193,322 @@ test('Android build config, Gradle wrapper, insets, and SAF Markdown files are s
     'utf-8'
   );
   assert.ok(manifest.includes('android:windowSoftInputMode="adjustResize"'));
+  assert.ok(browserScreen.includes('84.dp'));
+
+  const libsToml = fs.readFileSync(
+    path.resolve(process.cwd(), 'gradle/libs.versions.toml'),
+    'utf-8'
+  );
+  assert.ok(libsToml.includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.equal(libsToml.includes('androidx.compose.ui.plugin.compose'), false);
 });
+
+test('transcriptExtractor prioritizes role attributes, preserves multi-block turns, excludes boilerplate, and groups semantic fallback', () => {
+  interface MockNode {
+    nodeType: 1 | 3;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: MockNode[];
+    parent?: MockNode;
+    el?: Element;
+  }
+
+  const allPreorder: MockNode[] = [];
+  const mkText = (text: string): MockNode => ({ nodeType: 3, text, childNodes: [] });
+  const mkEl = (
+    tagName: string,
+    attrs: Record<string, string> = {},
+    children: MockNode[] = []
+  ): MockNode => {
+    const node: MockNode = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs,
+      childNodes: children,
+    };
+    children.forEach((c) => {
+      c.parent = node;
+    });
+    return node;
+  };
+
+  const assignLinks = (n: MockNode) => {
+    if (n.nodeType === 1) allPreorder.push(n);
+    n.childNodes.forEach((c) => {
+      c.parent = n;
+      assignLinks(c);
+    });
+  };
+
+  const splitClasses = (node: MockNode) =>
+    (node.attrs?.class ?? '').split(/\s+/).filter(Boolean);
+
+  const matchesSingle = (node: MockNode, sel: string): boolean => {
+    const s = sel.trim();
+    if (!s || node.nodeType !== 1) return false;
+    const tag = (node.tagName ?? '').toLowerCase();
+    const attrs = node.attrs ?? {};
+    if (s === '[data-message-author-role]') return 'data-message-author-role' in attrs;
+    const eqAttr = s.match(/^\[([a-zA-Z0-9_-]+)=['"]([^'"]+)['"]\]$/);
+    if (eqAttr) return attrs[eqAttr[1]] === eqAttr[2];
+    if (s.startsWith('.')) return splitClasses(node).includes(s.slice(1));
+    if (s.startsWith("[class*='message']")) {
+      return (attrs.class ?? '').includes('message');
+    }
+    return /^[a-z0-9-]+$/i.test(s) && tag === s.toLowerCase();
+  };
+
+  const matchesSelectorList = (node: MockNode, selList: string): boolean =>
+    selList
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .some((part) => matchesSingle(node, part));
+
+  const getText = (n: MockNode): string =>
+    n.nodeType === 3 ? (n.text ?? '') : n.childNodes.map(getText).join('');
+
+  const containsNode = (a: MockNode, b: MockNode): boolean => {
+    if (a === b) return true;
+    let cur: MockNode | undefined = b.parent;
+    while (cur) {
+      if (cur === a) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const wrapNode = (raw: MockNode): Element => {
+    if (raw.el) return raw.el;
+    const element = {
+      get nodeType() {
+        return raw.nodeType;
+      },
+      get tagName() {
+        return raw.tagName ?? '';
+      },
+      get className() {
+        return raw.attrs?.class ?? '';
+      },
+      get nodeValue() {
+        return raw.text ?? '';
+      },
+      get textContent() {
+        return getText(raw);
+      },
+      get childNodes() {
+        return raw.childNodes.map(wrapNode);
+      },
+      get children() {
+        return raw.childNodes.filter((c) => c.nodeType === 1).map(wrapNode);
+      },
+      hasAttribute(name: string) {
+        return Boolean(raw.attrs && name in raw.attrs);
+      },
+      getAttribute(name: string) {
+        return raw.attrs?.[name] ?? null;
+      },
+      matches(selector: string) {
+        return matchesSelectorList(raw, selector);
+      },
+      closest(selector: string) {
+        let cur: MockNode | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelectorList(cur, selector)) {
+            return wrapNode(cur);
+          }
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains(other: Element) {
+        const otherRaw = (other as unknown as { __raw: MockNode }).__raw;
+        return containsNode(raw, otherRaw);
+      },
+      compareDocumentPosition(other: Element) {
+        const otherRaw = (other as unknown as { __raw: MockNode }).__raw;
+        const i1 = allPreorder.indexOf(raw);
+        const i2 = allPreorder.indexOf(otherRaw);
+        if (i1 < i2) return 4;
+        if (i1 > i2) return 2;
+        return 0;
+      },
+      querySelector(selector: string) {
+        const found = element.querySelectorAll(selector);
+        return found[0] ?? null;
+      },
+      querySelectorAll(selector: string) {
+        const out: Element[] = [];
+        const walk = (cur: MockNode) => {
+          for (const child of cur.childNodes) {
+            if (child.nodeType === 1) {
+              if (matchesSelectorList(child, selector)) out.push(wrapNode(child));
+              walk(child);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode(deep?: boolean): Element {
+        const cloneRaw = (n: MockNode): MockNode => {
+          const copy: MockNode = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cloneRaw) : [],
+          };
+          copy.childNodes.forEach((c) => {
+            c.parent = copy;
+          });
+          return copy;
+        };
+        return wrapNode(cloneRaw(raw));
+      },
+      remove() {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = element as unknown as Element;
+    return raw.el;
+  };
+
+  const config = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+
+  // 1. ChatGPT DOM: multi-paragraph/bullet assistant response + footer + login banner
+  allPreorder.length = 0;
+  const chatGptRoot = mkEl('DIV', {}, [
+    mkEl('HEADER', {}, [mkEl('A', {}, [mkText('Log in')]), mkEl('A', {}, [mkText('Sign up for free')])]),
+    mkEl('MAIN', {}, [
+      mkEl('DIV', {}, [mkText("You'll get smarter responses and can upload files. Log in or sign up")]),
+      mkEl('DIV', { 'data-message-author-role': 'user' }, [
+        mkEl('P', {}, [mkText('List 2 fixes for Log in bug and multi-paragraph output.')]),
+      ]),
+      mkEl('DIV', { 'data-message-author-role': 'assistant' }, [
+        mkEl('P', {}, [mkText('Here are both fixes in one reply:')]),
+        mkEl('UL', {}, [
+          mkEl('LI', {}, [mkText('Keep [data-message-author-role] as a single turn.')]),
+          mkEl('LI', {}, [mkText('Strip footer and contentinfo elements.')]),
+        ]),
+        mkEl('PRE', {}, [
+          mkEl('CODE', { class: 'language-ts' }, [mkText('const role = el.getAttribute("data-message-author-role");')]),
+        ]),
+      ]),
+      mkEl('DIV', { role: 'contentinfo' }, [mkText('ChatGPT is AI and can make mistakes. Check important info.')]),
+    ]),
+    mkEl('FOOTER', {}, [mkText('ChatGPT can make mistakes.')]),
+  ]);
+  assignLinks(chatGptRoot);
+
+  const chatGptRes = extractTranscriptFromDomContainer({
+    container: wrapNode(chatGptRoot),
+    profile: resolveScraperProfile(config, 'chatgpt'),
+    sourceUrl: 'https://chatgpt.com/c/123',
+    pageTitle: 'ChatGPT Multi-Paragraph Test',
+    timestampMs: 1764004484000,
+  });
+
+  assert.equal(chatGptRes.messageCount, 2);
+  assert.equal(chatGptRes.usedHeuristicFallback, false);
+  assert.ok(chatGptRes.markdownContent.includes('List 2 fixes for Log in bug'));
+  assert.ok(chatGptRes.markdownContent.includes('Here are both fixes in one reply:'));
+  assert.ok(chatGptRes.markdownContent.includes('- Keep [data-message-author-role] as a single turn.'));
+  assert.ok(chatGptRes.markdownContent.includes('- Strip footer and contentinfo elements.'));
+  assert.equal(chatGptRes.markdownContent.includes('ChatGPT is AI and can make mistakes'), false);
+  assert.equal(chatGptRes.markdownContent.includes("You'll get smarter responses"), false);
+  assert.equal(chatGptRes.markdownContent.includes('Sign up for free'), false);
+
+  // 2. Claude, Gemini, DeepSeek selectors
+  for (const [providerId, dom] of [
+    [
+      'claude',
+      mkEl('MAIN', {}, [
+        mkEl('DIV', { 'data-testid': 'user-message' }, [mkEl('P', {}, [mkText('Claude user turn')])]),
+        mkEl('DIV', { class: 'font-claude-message' }, [
+          mkEl('P', {}, [mkText('Claude paragraph 1')]),
+          mkEl('P', {}, [mkText('Claude paragraph 2')]),
+        ]),
+      ]),
+    ],
+    [
+      'gemini',
+      mkEl('MAIN', {}, [
+        mkEl('USER-QUERY', {}, [mkEl('P', {}, [mkText('Gemini user query')])]),
+        mkEl('DIV', { class: 'model-response-container' }, [
+          mkEl('P', {}, [mkText('Gemini response bullet intro')]),
+          mkEl('UL', {}, [mkEl('LI', {}, [mkText('Bullet A')]), mkEl('LI', {}, [mkText('Bullet B')])]),
+        ]),
+      ]),
+    ],
+    [
+      'deepseek',
+      mkEl('MAIN', {}, [
+        mkEl('DIV', { class: 'fbb737a4' }, [mkText('DeepSeek user turn')]),
+        mkEl('DIV', { class: 'ds-markdown' }, [
+          mkEl('P', {}, [mkText('DeepSeek multi-line answer')]),
+          mkEl('P', {}, [mkText('Second paragraph stays in same turn')]),
+        ]),
+      ]),
+    ],
+  ] as const) {
+    allPreorder.length = 0;
+    assignLinks(dom);
+    const out = extractTranscriptFromDomContainer({
+      container: wrapNode(dom),
+      profile: resolveScraperProfile(config, providerId),
+      sourceUrl: `https://${providerId}.example/chat`,
+      pageTitle: `${providerId} test`,
+      timestampMs: 1764004484000,
+    });
+    assert.equal(out.messageCount, 2, `${providerId} should extract exactly 2 turns without splitting paragraphs`);
+  }
+
+  // 3. Semantic fallback when 0 role elements exist: must group multi-block turns & exclude disclaimer
+  allPreorder.length = 0;
+  const fallbackDom = mkEl('MAIN', {}, [
+    mkEl('DIV', { class: 'thread-wrapper' }, [
+      mkEl('DIV', { class: 'turn-block' }, [
+        mkEl('P', {}, [mkText('How do I fix insets?')]),
+      ]),
+      mkEl('DIV', { class: 'turn-block' }, [
+        mkEl('DIV', { class: 'prose' }, [
+          mkEl('P', {}, [mkText('Apply two modifiers:')]),
+          mkEl('UL', {}, [
+            mkEl('LI', {}, [mkText('statusBarsPadding()')]),
+            mkEl('LI', {}, [mkText('imePadding()')]),
+          ]),
+        ]),
+        mkEl('DIV', { class: 'code-wrap' }, [
+          mkEl('PRE', {}, [mkEl('CODE', { class: 'language-kotlin' }, [mkText('Modifier.statusBarsPadding().imePadding()')])]),
+        ]),
+      ]),
+      mkEl('DIV', { class: 'disclaimer' }, [mkText('ChatGPT is AI and can make mistakes.')]),
+    ]),
+  ]);
+  assignLinks(fallbackDom);
+
+  const fallbackRes = extractTranscriptFromDomContainer({
+    container: wrapNode(fallbackDom),
+    profile: resolveScraperProfile(config, 'chatgpt'),
+    sourceUrl: 'https://chatgpt.com/fallback',
+    pageTitle: 'Fallback Grouped Test',
+    timestampMs: 1764004484000,
+  });
+
+  assert.equal(fallbackRes.usedHeuristicFallback, true);
+  assert.equal(fallbackRes.messageCount, 2);
+  assert.ok(fallbackRes.markdownContent.includes('Apply two modifiers:'));
+  assert.ok(fallbackRes.markdownContent.includes('- imePadding()'));
+  assert.ok(fallbackRes.markdownContent.includes('Modifier.statusBarsPadding().imePadding()'));
+  assert.equal(fallbackRes.markdownContent.includes('ChatGPT is AI and can make mistakes'), false);
+});
+
 
 

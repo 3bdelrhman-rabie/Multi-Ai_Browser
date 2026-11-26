@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "profiles": [
     {
       "providerId": "chatgpt",
@@ -9,7 +9,7 @@
       "userMessageSelector": "[data-message-author-role='user'], [data-role='chat-message'][data-author='user']",
       "assistantMessageSelector": "[data-message-author-role='assistant'], [data-role='chat-message'][data-author='assistant']",
       "codeBlockSelector": "pre code, pre",
-      "stripSelectors": ["button", "[data-testid='copy-code-button']", ".code-header-actions"],
+      "stripSelectors": ["button", "[data-testid='copy-code-button']", ".code-header-actions", "footer", "[role='contentinfo']"],
       "inputSelectors": [
         "#prompt-textarea",
         "div.ProseMirror[contenteditable='true']",
@@ -42,11 +42,11 @@
       "providerId": "claude",
       "displayName": "Claude",
       "hostPatterns": ["claude.ai"],
-      "messageTurnSelector": "[data-testid='user-message'], .font-claude-response, [data-role='chat-message']",
+      "messageTurnSelector": "[data-testid='user-message'], .font-claude-message, .font-claude-response, [data-is-streaming], [data-role='chat-message']",
       "userMessageSelector": "[data-testid='user-message'], [data-role='chat-message'][data-author='user']",
-      "assistantMessageSelector": ".font-claude-response, [data-is-streaming], [data-role='chat-message'][data-author='assistant']",
+      "assistantMessageSelector": ".font-claude-message, .font-claude-response, [data-is-streaming], [data-role='chat-message'][data-author='assistant']",
       "codeBlockSelector": "pre code, pre",
-      "stripSelectors": ["button", "[aria-label='Copy']", ".code-block-header"],
+      "stripSelectors": ["button", "[aria-label='Copy']", ".code-block-header", "footer", "[role='contentinfo']"],
       "inputSelectors": [
         "div.ProseMirror[contenteditable='true']",
         "[data-testid='chat-input'] div[contenteditable='true']",
@@ -78,11 +78,11 @@
       "providerId": "gemini",
       "displayName": "Gemini",
       "hostPatterns": ["gemini.google.com", "google.com"],
-      "messageTurnSelector": "user-query, model-response, .conversation-container > div, [data-role='chat-message']",
+      "messageTurnSelector": "user-query, .user-query-container, model-response, .model-response-container, .response-container, [data-role='chat-message']",
       "userMessageSelector": "user-query, .user-query-container, [data-role='chat-message'][data-author='user']",
-      "assistantMessageSelector": "model-response, .response-container, [data-role='chat-message'][data-author='assistant']",
+      "assistantMessageSelector": "model-response, .model-response-container, .response-container, [data-role='chat-message'][data-author='assistant']",
       "codeBlockSelector": "code-block pre code, pre code, pre",
-      "stripSelectors": ["button", ".code-block-decoration", "mat-icon"],
+      "stripSelectors": ["button", ".code-block-decoration", "mat-icon", "footer", "[role='contentinfo']"],
       "inputSelectors": [
         "rich-textarea div[contenteditable='true']",
         "div.ql-editor[contenteditable='true']",
@@ -114,11 +114,11 @@
       "providerId": "deepseek",
       "displayName": "DeepSeek",
       "hostPatterns": ["chat.deepseek.com", "deepseek.com"],
-      "messageTurnSelector": ".ds-message, [data-role='chat-message']",
-      "userMessageSelector": ".ds-message--user, [data-role='chat-message'][data-author='user']",
+      "messageTurnSelector": ".fbb737a4, .ds-markdown, .ds-message, [class*='message'], [data-role='chat-message']",
+      "userMessageSelector": ".fbb737a4, .ds-message--user, [data-role='chat-message'][data-author='user']",
       "assistantMessageSelector": ".ds-markdown, .ds-message--assistant, [data-role='chat-message'][data-author='assistant']",
       "codeBlockSelector": ".md-code-block pre, pre code, pre",
-      "stripSelectors": ["button", ".md-code-block-banner-wrap"],
+      "stripSelectors": ["button", ".md-code-block-banner-wrap", "footer", "[role='contentinfo']"],
       "inputSelectors": [
         "textarea#chat-input",
         "textarea[placeholder]",

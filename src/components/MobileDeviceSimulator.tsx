@@ -780,7 +780,7 @@ export function MobileDeviceSimulator({
                     ? 'bottom-[168px]'
                     : activeTab.draftPrompt.length > 0
                       ? 'bottom-[124px]'
-                      : 'bottom-[80px]'
+                      : 'bottom-[84px]'
               }`}
             >
               {isFabMenuOpen && (
