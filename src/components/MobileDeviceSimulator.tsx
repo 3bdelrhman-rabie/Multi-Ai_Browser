@@ -56,6 +56,8 @@ import {
   DEFAULT_COMPRESSION_SETTINGS,
   type HandoffReadyEvent,
   type LlmProviderFormat,
+  QUICK_PROVIDER_PRESETS,
+  type QuickProviderPreset,
   type SummarizationMode,
 } from '../utils/compressionEngine';
 import {
@@ -1730,6 +1732,33 @@ function SettingsScreenMirror({
     }
   };
 
+  const applyQuickPreset = (preset: QuickProviderPreset) => {
+    setSummarizationMode(preset.summarizationMode);
+    if (preset.providerFormat) {
+      setProviderFormat(preset.providerFormat);
+    }
+    if (preset.baseUrl) {
+      setBaseUrl(preset.baseUrl);
+    }
+    if (preset.modelName) {
+      setModelName(preset.modelName);
+    }
+    if (preset.clearApiKey) {
+      setApiKey('');
+    }
+  };
+
+  const isQuickPresetSelected = (preset: QuickProviderPreset): boolean => {
+    if (preset.summarizationMode !== summarizationMode) return false;
+    if (preset.summarizationMode !== 'external_api') return true;
+    const normalizedBase = baseUrl.trim().toLowerCase();
+    if (preset.id === 'pollinations') return normalizedBase.includes('pollinations.ai');
+    if (preset.id === 'nvidia') return normalizedBase.includes('nvidia.com');
+    if (preset.id === 'openrouter') return normalizedBase.includes('openrouter.ai');
+    if (preset.id === 'local-proxy') return normalizedBase.includes('127.0.0.1');
+    return false;
+  };
+
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
     const parsedChunk = Number.parseInt(chunkSizeText, 10);
@@ -1810,6 +1839,33 @@ function SettingsScreenMirror({
           <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
             Run 100% self-contained with Web-Tab Summarizer or Instant Local Compression, or optionally connect an External API.
           </p>
+        </div>
+
+        <div>
+          <span className="block text-[11px] font-semibold text-slate-700">
+            Quick Provider Preset
+          </span>
+          <div className="mt-1.5 flex gap-1.5 overflow-x-auto pb-1">
+            {QUICK_PROVIDER_PRESETS.map((preset) => {
+              const selected = isQuickPresetSelected(preset);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`quick-preset-${preset.id}`}
+                  aria-pressed={selected}
+                  onClick={() => applyQuickPreset(preset)}
+                  className={`min-h-[32px] shrink-0 rounded-lg border px-2.5 py-1 text-[10.5px] font-semibold whitespace-nowrap transition-colors ${
+                    selected
+                      ? 'border-blue-600 bg-blue-50 text-blue-800'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div>
@@ -2206,12 +2262,19 @@ function PersistentWebViewViewport({
   const contentEditableRef = useRef<HTMLDivElement | null>(null);
   const lastTriggeredRef = useRef<number>(0);
   const lastLongChatTriggeredRef = useRef<number>(0);
+  const lastAlertedCharCountRef = useRef<number>(0);
   const onQuotaDetectedRef = useRef(onQuotaDetected);
   const onLongChatThresholdRef = useRef(onLongChatThresholdExceeded);
   onQuotaDetectedRef.current = onQuotaDetected;
   onLongChatThresholdRef.current = onLongChatThresholdExceeded;
 
   const usesContentEditable = preset.id === 'claude' || preset.id === 'gemini';
+
+  useEffect(() => {
+    if (tab.messages.length === 0) {
+      lastAlertedCharCountRef.current = 0;
+    }
+  }, [tab.messages.length]);
 
   useEffect(() => {
     const el = contentEditableRef.current;
@@ -2252,9 +2315,11 @@ function PersistentWebViewViewport({
         nowMs: now,
         lastTriggeredAtMs: lastLongChatTriggeredRef.current,
         cooldownMs: profile.quotaTriggers.cooldownMs,
+        lastAlertedCharCount: lastAlertedCharCountRef.current,
       });
       if (evalRes.triggered) {
         lastLongChatTriggeredRef.current = now;
+        lastAlertedCharCountRef.current = evalRes.nextLastAlertedCharCount;
         onLongChatThresholdRef.current(evalRes.charCount);
       }
     };
@@ -2585,6 +2650,7 @@ function PersistentWebViewViewport({
                 key={msg.id}
                 data-role="chat-message"
                 data-author={msg.role}
+                data-message-author-role={msg.role}
                 className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
                   msg.role === 'user'
                     ? darkModeForWebsites

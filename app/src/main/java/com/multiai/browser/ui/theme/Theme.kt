@@ -35,7 +35,7 @@ private val DarkColors = darkColorScheme(
 
 @Composable
 fun MultiAiBrowserTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {

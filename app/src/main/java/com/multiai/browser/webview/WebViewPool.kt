@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.util.Base64
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -283,6 +284,13 @@ class WebViewPool(
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, enabled)
         }
+        @Suppress("DEPRECATION")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+            WebSettingsCompat.setForceDark(
+                webView.settings,
+                if (enabled) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+            )
+        }
     }
 
     fun getIfInitialized(tabId: String): WebView? = instances[tabId]
@@ -318,12 +326,16 @@ class WebViewPool(
     fun loadHome(tabId: String, preset: AiPreset) {
         val isDesktop = tabDesktopModes[tabId] ?: false
         tabLastKnownUrls[tabId] = preset.homeUrl
-        getOrCreate(tabId, preset, preset.homeUrl, isDesktop).loadUrl(preset.homeUrl)
+        val wv = getOrCreate(tabId, preset, preset.homeUrl, isDesktop)
+        configureCookies(wv)
+        wv.loadUrl(preset.homeUrl)
     }
 
     fun loadUrl(tabId: String, url: String) {
         tabLastKnownUrls[tabId] = url
-        instances[tabId]?.loadUrl(url)
+        val wv = instances[tabId] ?: return
+        configureCookies(wv)
+        wv.loadUrl(url)
     }
 
     fun destroyTab(tabId: String) {
@@ -458,6 +470,11 @@ class WebViewPool(
     ) {
         val rawUa = WebSettings.getDefaultUserAgent(context)
         val resolvedUa = UserAgentSanitizer.resolveUserAgent(rawUa, isDesktopMode)
+
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        webView.isVerticalScrollBarEnabled = true
+        webView.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        webView.isNestedScrollingEnabled = true
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -776,6 +793,21 @@ class WebViewPool(
                           root.setAttribute('data-mode', 'dark');
                           root.style.colorScheme = 'dark';
                         }
+                        if (document.head) {
+                          var meta = document.querySelector('meta[name="color-scheme"]');
+                          if (!meta) {
+                            meta = document.createElement('meta');
+                            meta.name = 'color-scheme';
+                            document.head.appendChild(meta);
+                          }
+                          meta.content = 'dark';
+                          if (!document.getElementById('__multiai_dark_style')) {
+                            var style = document.createElement('style');
+                            style.id = '__multiai_dark_style';
+                            style.textContent = 'html, :root { color-scheme: dark !important; }';
+                            document.head.appendChild(style);
+                          }
+                        }
                         if (window.localStorage) {
                           var keys = ['theme', 'color-theme', 'appearance', '__app_theme'];
                           for (var i = 0; i < keys.length; i++) {
@@ -804,6 +836,10 @@ class WebViewPool(
                           if (root.getAttribute('data-mode') === 'dark') {
                             root.removeAttribute('data-mode');
                           }
+                        }
+                        var injectedStyle = document.getElementById('__multiai_dark_style');
+                        if (injectedStyle && injectedStyle.remove) {
+                          injectedStyle.remove();
                         }
                       } catch (_) {}
                     })();

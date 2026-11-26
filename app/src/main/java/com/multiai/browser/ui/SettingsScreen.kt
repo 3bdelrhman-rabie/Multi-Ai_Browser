@@ -169,6 +169,73 @@ fun SettingsScreen(
             )
 
             Text(
+                text = "Quick Provider Preset",
+                style = MaterialTheme.typography.labelLarge
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
+                        baseUrl.contains("pollinations.ai", ignoreCase = true),
+                    onClick = {
+                        summarizationMode = SummarizationMode.EXTERNAL_API
+                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
+                        baseUrl = "https://text.pollinations.ai/openai"
+                        modelName = "openai"
+                        apiKey = ""
+                    },
+                    label = { Text("Pollinations AI (Free · No Key)", maxLines = 1) }
+                )
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
+                        baseUrl.contains("nvidia.com", ignoreCase = true),
+                    onClick = {
+                        summarizationMode = SummarizationMode.EXTERNAL_API
+                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
+                        baseUrl = "https://integrate.api.nvidia.com/v1"
+                        modelName = "meta/llama-3.1-70b-instruct"
+                    },
+                    label = { Text("NVIDIA NIM (Free Tier)", maxLines = 1) }
+                )
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
+                        baseUrl.contains("openrouter.ai", ignoreCase = true),
+                    onClick = {
+                        summarizationMode = SummarizationMode.EXTERNAL_API
+                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
+                        baseUrl = "https://openrouter.ai/api/v1"
+                        modelName = "google/gemini-2.0-flash-exp:free"
+                    },
+                    label = { Text("OpenRouter (Free Models)", maxLines = 1) }
+                )
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
+                        baseUrl.contains("127.0.0.1"),
+                    onClick = {
+                        summarizationMode = SummarizationMode.EXTERNAL_API
+                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
+                        baseUrl = "http://127.0.0.1:8080/v1"
+                        modelName = "local-model"
+                    },
+                    label = { Text("Local Proxy (127.0.0.1)", maxLines = 1) }
+                )
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER,
+                    onClick = { summarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER },
+                    label = { Text("Web-Tab Summarizer", maxLines = 1) }
+                )
+                FilterChip(
+                    selected = summarizationMode == SummarizationMode.LOCAL_DETERMINISTIC,
+                    onClick = { summarizationMode = SummarizationMode.LOCAL_DETERMINISTIC },
+                    label = { Text("Offline Local Extractor", maxLines = 1) }
+                )
+            }
+
+            Text(
                 text = "Summarization Mode",
                 style = MaterialTheme.typography.labelLarge
             )

@@ -37,6 +37,105 @@ data class ExtractedTranscript(
  */
 object TranscriptExtractor {
 
+    fun buildScrollUpHydrationScript(maxDurationMs: Long = 4_000L): String {
+        val safeMaxMs = maxDurationMs.coerceIn(1_000L, 6_000L)
+        return """
+            (function() {
+              try {
+                if (window.__multiAiHydrationState && window.__multiAiHydrationState.timer) {
+                  clearTimeout(window.__multiAiHydrationState.timer);
+                }
+                function findScrollContainer() {
+                  var candidates = [];
+                  var main = document.querySelector('main');
+                  if (main) candidates.push(main);
+                  var explicit = document.querySelectorAll('[data-testid*="scroll"], [class*="overflow-y-auto"], [class*="overflow-auto"], infinite-scroller');
+                  for (var i = 0; i < explicit.length; i++) candidates.push(explicit[i]);
+                  var turn = document.querySelector('article[data-testid^="conversation-turn-"], [data-message-author-role], .font-claude-message, user-query, model-response, .ds-markdown');
+                  var cur = turn ? turn.parentElement : null;
+                  while (cur && cur !== document.body) {
+                    candidates.push(cur);
+                    cur = cur.parentElement;
+                  }
+                  var best = document.scrollingElement || document.documentElement || document.body;
+                  var bestRange = best ? (best.scrollHeight - best.clientHeight) : 0;
+                  for (var j = 0; j < candidates.length; j++) {
+                    var el = candidates[j];
+                    if (!el) continue;
+                    var range = (el.scrollHeight || 0) - (el.clientHeight || 0);
+                    if (range > bestRange) {
+                      best = el;
+                      bestRange = range;
+                    }
+                  }
+                  return best;
+                }
+
+                var scroller = findScrollContainer();
+                if (!scroller || (scroller.scrollHeight - scroller.clientHeight) <= 40) {
+                  window.__multiAiHydrationState = { done: true };
+                  return JSON.stringify({ started: true, immediate: true });
+                }
+
+                var state = {
+                  done: false,
+                  startedAt: Date.now(),
+                  lastHeight: scroller.scrollHeight,
+                  stableTopCycles: 0,
+                  timer: null
+                };
+                window.__multiAiHydrationState = state;
+
+                function step() {
+                  try {
+                    var elapsed = Date.now() - state.startedAt;
+                    if (elapsed >= $safeMaxMs) {
+                      state.done = true;
+                      return;
+                    }
+                    var currentTop = scroller.scrollTop || 0;
+                    if (currentTop > 0) {
+                      var nextTop = Math.max(0, currentTop - Math.max(600, scroller.clientHeight * 1.5));
+                      scroller.scrollTop = nextTop;
+                      state.stableTopCycles = 0;
+                    } else {
+                      var newHeight = scroller.scrollHeight;
+                      if (newHeight > state.lastHeight) {
+                        state.lastHeight = newHeight;
+                        state.stableTopCycles = 0;
+                        scroller.scrollTop = 0;
+                      } else {
+                        state.stableTopCycles += 1;
+                        if (state.stableTopCycles >= 2) {
+                          state.done = true;
+                          return;
+                        }
+                      }
+                    }
+                    state.timer = setTimeout(step, 200);
+                  } catch (_) {
+                    state.done = true;
+                  }
+                }
+                step();
+                return JSON.stringify({ started: true, immediate: false });
+              } catch (e) {
+                window.__multiAiHydrationState = { done: true };
+                return JSON.stringify({ started: false, immediate: true });
+              }
+            })();
+        """.trimIndent()
+    }
+
+    fun buildHydrationStatusScript(): String {
+        return """
+            (function() {
+              var s = window.__multiAiHydrationState;
+              return JSON.stringify({ done: Boolean(!s || s.done) });
+            })();
+        """.trimIndent()
+    }
+
     fun buildExtractionScript(profile: ScraperProfile): String {
         val configJson = JSONObject().apply {
             put("providerId", profile.providerId)

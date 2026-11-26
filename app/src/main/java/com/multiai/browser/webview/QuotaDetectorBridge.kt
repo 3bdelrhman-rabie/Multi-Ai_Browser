@@ -75,6 +75,7 @@ class QuotaDetectorBridge(
 
                     var lastTriggeredAt = (prevState && prevState.lastTriggeredAt) || 0;
                     var lastCharThresholdAt = (prevState && prevState.lastCharThresholdAt) || 0;
+                    var lastAlertedCharCount = (prevState && prevState.lastAlertedCharCount) || 0;
                     var timer = null;
                     var charTimer = null;
 
@@ -184,15 +185,19 @@ class QuotaDetectorBridge(
                     }
 
                     function checkLongChatThreshold() {
+                      if (window.__multiAiThresholdSuppressed) return;
                       var threshold = cfg.longChatThresholdChars || 25000;
                       var cooldown = Math.max(cfg.cooldownMs || 30000, 60000);
                       var now = Date.now();
                       if (now - lastCharThresholdAt < cooldown) return;
                       var charCount = measureScrapedChatCharacters();
-                      if (charCount >= threshold) {
+                      var requiredChars = lastAlertedCharCount > 0 ? (lastAlertedCharCount + 25000) : threshold;
+                      if (charCount >= requiredChars) {
                         lastCharThresholdAt = now;
+                        lastAlertedCharCount = charCount;
                         if (window[stateKey]) {
                           window[stateKey].lastCharThresholdAt = now;
+                          window[stateKey].lastAlertedCharCount = charCount;
                         }
                         if (window.${BRIDGE_NAME} && typeof window.${BRIDGE_NAME}.onLongChatThresholdExceeded === 'function') {
                           window.${BRIDGE_NAME}.onLongChatThresholdExceeded(cfg.providerId, charCount);
@@ -265,7 +270,8 @@ class QuotaDetectorBridge(
                       timer: timer,
                       charTimer: charTimer,
                       lastTriggeredAt: lastTriggeredAt,
-                      lastCharThresholdAt: lastCharThresholdAt
+                      lastCharThresholdAt: lastCharThresholdAt,
+                      lastAlertedCharCount: lastAlertedCharCount
                     };
 
                     // Initial debounced pass on page load

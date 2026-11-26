@@ -78,20 +78,23 @@ class SessionIsolationManager(context: Context) {
             isSameProviderDomain(previousDomains, targetDomains)
 
         if (isSameProviderSwap) {
-            // Snapshot all active non-conflicting provider tabs so same-provider swap never wipes other providers.
-            activeSlotDomainsByTab.forEach { (tabId, domains) ->
-                if (tabId != targetTabId && !isSameProviderDomain(domains, targetDomains)) {
-                    snapshotSlotCookies(tabId, domains)
-                }
+            val isGoogleAccountSwap = isGoogleProviderDomains(previousDomains) &&
+                isGoogleProviderDomains(targetDomains)
+
+            // Only clear the swapped provider's domains; never wipe google.com / accounts.google.com
+            // unless explicitly switching between two different Google/Gemini account slots.
+            val domainsToClear = if (isGoogleAccountSwap) {
+                targetDomains
+            } else {
+                targetDomains.filterNot { isGoogleAuthDomain(it) }
             }
-            removeAllCookiesSuspending()
-            // Restore other providers' non-shared cookies first, then restore the target slot's jar.
-            activeSlotDomainsByTab.forEach { (tabId, domains) ->
-                if (tabId != targetTabId && !isSameProviderDomain(domains, targetDomains)) {
-                    restoreSlotCookiesSuspending(tabId, domains.filterNot { it.equals("accounts.google.com", ignoreCase = true) })
-                }
+            val domainsToRestore = if (isGoogleAccountSwap) {
+                targetDomains
+            } else {
+                targetDomains.filterNot { isGoogleAuthDomain(it) }
             }
-            restoreSlotCookiesSuspending(targetTabId, targetDomains)
+            clearDomainCookiesSuspending(domainsToClear)
+            restoreSlotCookiesSuspending(targetTabId, domainsToRestore)
         } else if (lastAppliedSlotId == null) {
             restoreSlotCookiesSuspending(targetTabId, targetDomains)
         }
@@ -102,7 +105,8 @@ class SessionIsolationManager(context: Context) {
 
     /**
      * Synchronous helper for non-coroutine callers. Only swaps cookies when switching between two
-     * different slots of the SAME provider domain; never clears cookies across distinct providers.
+     * different slots of the SAME provider domain; excludes google.com and accounts.google.com
+     * unless swapping between two Google/Gemini account slots.
      */
     fun switchActiveAccountSlot(
         previousTabId: String?,
@@ -119,8 +123,15 @@ class SessionIsolationManager(context: Context) {
             isSameProviderDomain(previousDomains, targetDomains)
 
         if (isSameProviderSwap) {
-            clearDomainCookies(targetDomains)
-            restoreSlotCookies(targetTabId, targetDomains)
+            val isGoogleAccountSwap = isGoogleProviderDomains(previousDomains) &&
+                isGoogleProviderDomains(targetDomains)
+            val scopedDomains = if (isGoogleAccountSwap) {
+                targetDomains
+            } else {
+                targetDomains.filterNot { isGoogleAuthDomain(it) }
+            }
+            clearDomainCookies(scopedDomains)
+            restoreSlotCookies(targetTabId, scopedDomains)
         } else if (lastAppliedSlotId == null) {
             restoreSlotCookies(targetTabId, targetDomains)
         }
@@ -166,11 +177,27 @@ class SessionIsolationManager(context: Context) {
         cookieManager.flush()
     }
 
-    private suspend fun removeAllCookiesSuspending() {
-        suspendCancellableCoroutine { continuation ->
-            cookieManager.removeAllCookies {
-                if (continuation.isActive) {
-                    continuation.resume(Unit)
+    private suspend fun clearDomainCookiesSuspending(domains: List<String>) {
+        val expirations = buildList {
+            domains.forEach { domain ->
+                val url = normalizeDomainUrl(domain)
+                val existing = cookieManager.getCookie(url).orEmpty()
+                if (existing.isNotBlank()) {
+                    parseCookiePairs(existing).forEach { pair ->
+                        val name = pair.substringBefore('=').trim()
+                        if (name.isNotEmpty()) {
+                            add(url to "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/")
+                        }
+                    }
+                }
+            }
+        }
+        expirations.forEach { (url, expiredCookie) ->
+            suspendCancellableCoroutine { continuation ->
+                cookieManager.setCookie(url, expiredCookie) {
+                    if (continuation.isActive) {
+                        continuation.resume(Unit)
+                    }
                 }
             }
         }
@@ -238,9 +265,23 @@ class SessionIsolationManager(context: Context) {
     companion object {
         private const val PREFS_NAME = "multi_ai_slot_cookie_jars"
 
+        fun isGoogleAuthDomain(domain: String): Boolean {
+            val clean = domain.trim().lowercase().removePrefix("https://").removePrefix("http://").substringBefore('/')
+            return clean == "google.com" ||
+                clean == ".google.com" ||
+                clean == "accounts.google.com"
+        }
+
+        fun isGoogleProviderDomains(domains: List<String>): Boolean {
+            return domains.any { domain ->
+                val clean = domain.trim().lowercase()
+                clean.contains("gemini.google.com") || clean.contains("aistudio.google.com")
+            }
+        }
+
         fun isSameProviderDomain(previousDomains: List<String>, targetDomains: List<String>): Boolean {
-            val prevPrimary = previousDomains.filterNot { it.equals("accounts.google.com", ignoreCase = true) }
-            val nextPrimary = targetDomains.filterNot { it.equals("accounts.google.com", ignoreCase = true) }
+            val prevPrimary = previousDomains.filterNot { isGoogleAuthDomain(it) }
+            val nextPrimary = targetDomains.filterNot { isGoogleAuthDomain(it) }
             if (prevPrimary.isEmpty() || nextPrimary.isEmpty()) return false
             return nextPrimary.any { d -> prevPrimary.any { it.equals(d, ignoreCase = true) } }
         }
@@ -266,7 +307,11 @@ class SessionIsolationManager(context: Context) {
             } catch (_: Exception) {
                 homeUrl
             }
-            return listOf(host, "accounts.google.com").distinct()
+            return if (host.contains("google.com", ignoreCase = true)) {
+                listOf(host, "google.com", "accounts.google.com").distinct()
+            } else {
+                listOf(host, "accounts.google.com").distinct()
+            }
         }
 
         fun parseCookiePairs(cookieHeader: String): List<String> {

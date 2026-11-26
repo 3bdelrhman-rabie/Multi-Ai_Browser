@@ -292,22 +292,59 @@ export function detectQuotaTriggerInDom(params: {
   return result.triggered ? result.reason : null;
 }
 
+export const LONG_CHAT_STEP_INCREMENT_CHARS = 25_000;
+
 export function evaluateLongChatThreshold(params: {
   charCount: number;
   thresholdChars: number;
   nowMs: number;
   lastTriggeredAtMs: number;
   cooldownMs: number;
-}): { triggered: boolean; charCount: number } {
-  const { charCount, thresholdChars, nowMs, lastTriggeredAtMs, cooldownMs } = params;
+  lastAlertedCharCount?: number;
+  stepChars?: number;
+  suppressed?: boolean;
+}): { triggered: boolean; charCount: number; nextLastAlertedCharCount: number } {
+  const {
+    charCount,
+    thresholdChars,
+    nowMs,
+    lastTriggeredAtMs,
+    cooldownMs,
+    lastAlertedCharCount = 0,
+    stepChars = LONG_CHAT_STEP_INCREMENT_CHARS,
+    suppressed = false,
+  } = params;
+  if (suppressed) {
+    return {
+      triggered: false,
+      charCount,
+      nextLastAlertedCharCount: lastAlertedCharCount,
+    };
+  }
+  const requiredChars =
+    lastAlertedCharCount > 0
+      ? Math.max(thresholdChars, lastAlertedCharCount + stepChars)
+      : thresholdChars;
+  if (charCount < requiredChars) {
+    return {
+      triggered: false,
+      charCount,
+      nextLastAlertedCharCount: lastAlertedCharCount,
+    };
+  }
   const effectiveCooldown = Math.max(cooldownMs, 60_000);
-  if (nowMs - lastTriggeredAtMs < effectiveCooldown) {
-    return { triggered: false, charCount };
+  if (lastTriggeredAtMs > 0 && nowMs - lastTriggeredAtMs < effectiveCooldown) {
+    return {
+      triggered: false,
+      charCount,
+      nextLastAlertedCharCount: lastAlertedCharCount,
+    };
   }
-  if (charCount >= thresholdChars) {
-    return { triggered: true, charCount };
-  }
-  return { triggered: false, charCount };
+  return {
+    triggered: true,
+    charCount,
+    nextLastAlertedCharCount: charCount,
+  };
 }
 
 export function measureChatCharacterCountInDom(
@@ -332,6 +369,9 @@ export function measureChatCharacterCountInDom(
   addUnique(profile.assistantMessageSelector);
   if (seen.length === 0) {
     addUnique(profile.messageTurnSelector);
+  }
+  if (seen.length === 0) {
+    addUnique("[data-role='chat-message']");
   }
 
   let total = 0;

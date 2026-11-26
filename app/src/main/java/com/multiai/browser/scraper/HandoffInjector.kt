@@ -52,6 +52,91 @@ object HandoffInjector {
         }.trimEnd()
     }
 
+    fun buildAttachMarkdownFileScript(
+        profile: ScraperProfile,
+        fileName: String,
+        fileContent: String
+    ): String {
+        val selectorsJson = JSONArray(
+            profile.inputSelectors.ifEmpty { ScraperProfile.DEFAULT_INPUT_SELECTORS }
+        ).toString()
+        val fileSelector = JSONObject.quote(profile.fileInputSelector ?: "input[type='file']")
+        val quotedName = JSONObject.quote(fileName)
+        val quotedContent = JSONObject.quote(fileContent)
+
+        return """
+            (function() {
+              try {
+                var content = $quotedContent;
+                var fileName = $quotedName;
+                var file = new File([content], fileName, { type: 'text/markdown' });
+                var dt = new DataTransfer();
+                dt.items.add(file);
+
+                var selectors = $selectorsJson;
+                var target = null;
+                for (var i = 0; i < selectors.length; i++) {
+                  var el = document.querySelector(selectors[i]);
+                  if (el && !el.disabled) {
+                    target = el;
+                    break;
+                  }
+                }
+
+                var pasted = false;
+                if (target) {
+                  target.focus();
+                  var pasteEvt;
+                  try {
+                    pasteEvt = new ClipboardEvent('paste', {
+                      bubbles: true,
+                      cancelable: true,
+                      clipboardData: dt
+                    });
+                  } catch (_) {
+                    pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+                  }
+                  try {
+                    if (!pasteEvt.clipboardData || !pasteEvt.clipboardData.files || pasteEvt.clipboardData.files.length === 0) {
+                      Object.defineProperty(pasteEvt, 'clipboardData', { value: dt });
+                    }
+                  } catch (_) {}
+                  target.dispatchEvent(pasteEvt);
+                  pasted = true;
+                }
+
+                var inputMatched = false;
+                var seenInputs = [];
+                var matchedInputs = document.querySelectorAll($fileSelector + ", input[type='file']");
+                for (var j = 0; j < matchedInputs.length; j++) {
+                  var fileInput = matchedInputs[j];
+                  if (!fileInput || seenInputs.indexOf(fileInput) !== -1) continue;
+                  seenInputs.push(fileInput);
+                  try {
+                    fileInput.files = dt.files;
+                    fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+                    inputMatched = true;
+                  } catch (_) {}
+                }
+
+                return JSON.stringify({
+                  attached: Boolean(pasted || inputMatched),
+                  pasted: pasted,
+                  inputMatched: inputMatched
+                });
+              } catch (e) {
+                return JSON.stringify({
+                  attached: false,
+                  pasted: false,
+                  inputMatched: false,
+                  reason: String(e && e.message ? e.message : e)
+                });
+              }
+            })();
+        """.trimIndent()
+    }
+
     fun buildClickFileInputScript(profile: ScraperProfile): String {
         val fileSelector = JSONObject.quote(profile.fileInputSelector ?: "input[type='file']")
         return """

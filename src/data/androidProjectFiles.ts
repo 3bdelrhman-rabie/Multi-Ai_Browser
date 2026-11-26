@@ -73,7 +73,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings with Dark Mode for Websites toggle, Summarization Modes, and live in-app Edit Scraper Selectors JSON editor backed by filesDir.',
+    summary: 'Material 3 settings with Dark Mode for Websites, Quick Provider Presets (Pollinations AI keyless, NVIDIA NIM, OpenRouter, Local Proxy), Summarization Modes, and live scraper_profiles.json editor.',
     content: settingsScreenKt,
   },
   {
@@ -97,7 +97,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'Theme.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 light, dark, and dynamic color theme configuration.',
+    summary: 'Material 3 theme defaulting to darkTheme = true across Android versions with dark status/navigation bars.',
     content: themeKt,
   },
   {
@@ -105,7 +105,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool with AppCompatDelegate + data-mode/data-theme dark injection, third-party CookieManager flush on main/popup WebViews, async cookie swaps, and Downloads.',
+    summary: '2-slot LRU WebView pool with hardware layer acceleration, FORCE_DARK + ALGORITHMIC_DARKENING, CookieManager flush on loadUrl/loadHome, async cookie swaps, and Downloads.',
     content: webViewPoolKt,
   },
   {
@@ -113,7 +113,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SessionIsolationManager.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Preserves Google Sign-In & cross-provider cookies when switching providers, and awaits suspendCancellableCoroutine cookie jar swaps only on same-provider multi-account switches.',
+    summary: 'Preserves Google Sign-In & accounts.google.com cookies across non-Google switches and swaps domain cookies selectively via suspendCancellableCoroutine on same-provider slot changes.',
     content: sessionIsolationManagerKt,
   },
   {
@@ -121,7 +121,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'QuotaDetectorBridge.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '@JavascriptInterface bridge & debounced MutationObserver watching quotaTriggers and >25k scraped chat character-count threshold.',
+    summary: '@JavascriptInterface bridge & debounced MutationObserver with +25,000 char increment gating and __multiAiThresholdSuppressed suppression during compression.',
     content: quotaDetectorBridgeKt,
   },
   {
@@ -145,7 +145,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'DOM scraper extracting individual chat turn bubbles (never merging multi-turn wrappers) into clean chronological ### Turn 1..N Markdown with explanatory header note.',
+    summary: 'DOM scraper with scroll-up lazy-load hydration (4s max), individual turn bubble extraction, and clean chronological ### Turn 1..N Markdown output.',
     content: transcriptExtractorKt,
   },
   {
@@ -153,7 +153,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Self-Sufficient State Snapshot compressor parsing ### Turn N transcripts and reading the final numbered turn via TranscriptExtractor in Web-Tab Summarizer mode.',
+    summary: 'High-Density Lossless State Transfer (>90% retention) compressor with visible Send-button clicking + Enter fallback in Web-Tab Summarizer mode.',
     content: compressionServiceKt,
   },
   {
@@ -161,7 +161,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'HandoffInjector.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Quota-aware transfer prompt builder (Brief-Only default for Claude / >=12k chars), input readiness poller, DOM injector, and file-input backup click helper.',
+    summary: 'Quota-aware transfer prompt builder, input readiness poller, DOM injector, and File/DataTransfer ClipboardEvent paste + input[type=file] .md attachment injector.',
     content: handoffInjectorKt,
   },
   {
@@ -169,7 +169,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Topic Workspaces, async cookie isolation before URL loads, Web-Tab final numbered turn summarization, 5h cooldown timers, and SAF Markdown exports.',
+    summary: 'Orchestrates Topic Workspaces, hydrated full-chat scraping, threshold suppression & +25k step tracking, DataTransfer .md injection, and SAF Markdown exports.',
     content: browserViewModelKt,
   },
   {

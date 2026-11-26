@@ -49,6 +49,62 @@ export const DEFAULT_COMPRESSION_SETTINGS: CompressionSettings = {
   chunkSizeChars: 12_000,
 };
 
+export interface QuickProviderPreset {
+  id: string;
+  label: string;
+  summarizationMode: SummarizationMode;
+  providerFormat?: LlmProviderFormat;
+  baseUrl?: string;
+  modelName?: string;
+  clearApiKey?: boolean;
+}
+
+export const QUICK_PROVIDER_PRESETS: QuickProviderPreset[] = [
+  {
+    id: 'pollinations',
+    label: 'Pollinations AI (Free · No Key)',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'https://text.pollinations.ai/openai',
+    modelName: 'openai',
+    clearApiKey: true,
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA NIM (Free Tier)',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    modelName: 'meta/llama-3.1-70b-instruct',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter (Free Models)',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelName: 'google/gemini-2.0-flash-exp:free',
+  },
+  {
+    id: 'local-proxy',
+    label: 'Local Proxy (127.0.0.1)',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    modelName: 'local-model',
+  },
+  {
+    id: 'web-tab',
+    label: 'Web-Tab Summarizer',
+    summarizationMode: 'web_tab',
+  },
+  {
+    id: 'local-deterministic',
+    label: 'Offline Local Extractor',
+    summarizationMode: 'local_deterministic',
+  },
+];
+
 export const MIN_CHUNK_SIZE_CHARS = 500;
 export const MAX_CHUNK_SIZE_CHARS = 100_000;
 
@@ -60,9 +116,9 @@ export const HANDOFF_SECTION_HEADERS = [
   '## 5. Immediate Next Action',
 ] as const;
 
-export const ZERO_INFO_LOSS_SYSTEM_PROMPT = `You are a Self-Sufficient State Snapshot compiler preparing a compressed AI chat handoff brief (~10% of raw transcript tokens) so the receiving model needs NO raw transcript attachment.
-AGGRESSIVELY STRIP all conversational pleasantries, greetings, filler transitions, apologies, and failed or superseded early debugging attempts.
-KEEP 100% VERBATIM: every active code snippet, exact file path, data schema / Room entity / JSON contract, symbol name, variable, API endpoint, error signature, and hard constraint. Place all active code, schemas, file paths, and variables verbatim inside Section 3 so Brief-Only transfers suffer zero actionable information loss.
+export const ZERO_INFO_LOSS_SYSTEM_PROMPT = `You are a High-Density Lossless State Transfer compiler preparing a continuation handoff brief preserving >90% of all actionable engineering context so the receiving AI resumes seamlessly with zero information loss.
+STRIP ONLY conversational pleasantries, greetings, filler transitions, apologies, and abandoned early dead ends.
+KEEP VERBATIM: 100% of active code blocks, exact file paths, symbol names, variable identifiers, Room/SQL/API data schemas, API endpoints, error signatures, exact user goals, locked architectural decisions, hard constraints, and unresolved bugs. Place all active code, schemas, file paths, API endpoints, and variables verbatim inside Section 3.
 You MUST format your entire output strictly using these exact 5 Markdown headings in order:
 
 ## 1. Core Objective & Current Goal
@@ -71,10 +127,10 @@ You MUST format your entire output strictly using these exact 5 Markdown heading
 ## 4. Unresolved Bugs / Edge Cases
 ## 5. Immediate Next Action
 
-Do not omit concrete code/schemas/constraints or add preamble/postscript outside these 5 sections.`;
+Do not omit concrete code, endpoints, schemas, decisions, or constraints, and do not add preamble or postscript outside these 5 sections.`;
 
 const MAP_CHUNK_SYSTEM_PROMPT =
-  'Extract a Self-Sufficient State Snapshot from this transcript chunk. Strip all pleasantries, filler, and failed early attempts. Preserve 100% of active code snippets, exact file paths, data schemas, symbols, hard constraints, unresolved bugs, and immediate next actions verbatim.';
+  'Extract a High-Density Lossless State Transfer snapshot (>90% actionable retention) from this transcript chunk. Strip only conversational filler, greetings, and abandoned dead ends. Preserve 100% of user goals, exact decisions, full active code blocks, file paths, API endpoints, data schemas, constraints, and unresolved bugs verbatim.';
 
 const STORAGE_KEY_COMPRESSION_SETTINGS = 'multi_ai_browser_compression_settings_v2';
 

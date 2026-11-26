@@ -216,3 +216,151 @@ export function injectPromptIntoDomContainer(params: {
     matchedSelector,
   };
 }
+
+export interface MarkdownFileAttachResult {
+  attached: boolean;
+  pasted: boolean;
+  inputMatched: boolean;
+  reason?: string;
+}
+
+/**
+ * Mirrors HandoffInjector.buildAttachMarkdownFileScript in Kotlin:
+ * constructs a text/markdown File + DataTransfer, dispatches synthetic paste onto the prompt
+ * editor, and falls back to assigning .files + dispatching input/change on <input type="file">.
+ */
+export function attachMarkdownFileToDomContainer(params: {
+  container: Element | null;
+  profile: ScraperProfile;
+  fileName: string;
+  fileContent: string;
+}): MarkdownFileAttachResult {
+  const { container, profile, fileName, fileContent } = params;
+  if (!container) {
+    return {
+      attached: false,
+      pasted: false,
+      inputMatched: false,
+      reason: 'Target WebView container not mounted',
+    };
+  }
+
+  const doc = container.ownerDocument;
+  const win = doc?.defaultView;
+  const EventCtor = win?.Event ?? Event;
+  const FileCtor =
+    (win as unknown as { File?: typeof File })?.File ??
+    (typeof File !== 'undefined' ? File : null);
+  const DataTransferCtor =
+    (win as unknown as { DataTransfer?: typeof DataTransfer })?.DataTransfer ??
+    (typeof DataTransfer !== 'undefined' ? DataTransfer : null);
+
+  let dt: DataTransfer | { items: { add: (f: unknown) => void }; files: unknown[] };
+  const fileObj = FileCtor
+    ? new FileCtor([fileContent], fileName, { type: 'text/markdown' })
+    : { name: fileName, type: 'text/markdown', size: fileContent.length };
+
+  if (DataTransferCtor) {
+    const realDt = new DataTransferCtor();
+    realDt.items.add(fileObj as File);
+    dt = realDt;
+  } else {
+    const filesList: unknown[] = [];
+    dt = {
+      items: {
+        add(f: unknown) {
+          filesList.push(f);
+        },
+      },
+      files: filesList,
+    };
+    dt.items.add(fileObj);
+  }
+
+  const selectors = profile.inputSelectors.length
+    ? profile.inputSelectors
+    : DEFAULT_INPUT_SELECTORS;
+  let target: Element | null = null;
+  for (const selector of selectors) {
+    try {
+      const candidate = container.querySelector(selector);
+      if (candidate && !(candidate as HTMLTextAreaElement).disabled) {
+        target = candidate;
+        break;
+      }
+    } catch {
+      // Ignore invalid selector
+    }
+  }
+
+  let pasted = false;
+  if (target) {
+    if (typeof (target as HTMLElement).focus === 'function') {
+      (target as HTMLElement).focus();
+    }
+    const ClipboardEventCtor =
+      (win as unknown as { ClipboardEvent?: typeof ClipboardEvent })?.ClipboardEvent ??
+      (typeof ClipboardEvent !== 'undefined' ? ClipboardEvent : null);
+    let pasteEvt: Event;
+    if (ClipboardEventCtor) {
+      try {
+        pasteEvt = new ClipboardEventCtor('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt as DataTransfer,
+        });
+      } catch {
+        pasteEvt = new EventCtor('paste', { bubbles: true, cancelable: true });
+      }
+    } else {
+      pasteEvt = new EventCtor('paste', { bubbles: true, cancelable: true });
+    }
+    try {
+      const evtWithClip = pasteEvt as Event & { clipboardData?: unknown };
+      if (!evtWithClip.clipboardData) {
+        Object.defineProperty(pasteEvt, 'clipboardData', { value: dt });
+      }
+    } catch {
+      // Ignore non-configurable clipboardData
+    }
+    target.dispatchEvent(pasteEvt);
+    pasted = true;
+  }
+
+  let inputMatched = false;
+  const seenInputs: Element[] = [];
+  const fileSelectors = [profile.fileInputSelector ?? "input[type='file']", "input[type='file']"];
+  for (const sel of fileSelectors) {
+    if (!sel.trim()) continue;
+    try {
+      container.querySelectorAll(sel).forEach((fileInput) => {
+        if (seenInputs.includes(fileInput)) return;
+        seenInputs.push(fileInput);
+        try {
+          Object.defineProperty(fileInput, 'files', {
+            value: dt.files,
+            configurable: true,
+            writable: true,
+          });
+        } catch {
+          try {
+            (fileInput as HTMLInputElement).files = dt.files as FileList;
+          } catch {
+            // Ignore read-only files in strict JSDOM
+          }
+        }
+        fileInput.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        fileInput.dispatchEvent(new EventCtor('change', { bubbles: true }));
+        inputMatched = true;
+      });
+    } catch {
+      // Ignore invalid file selector
+    }
+  }
+
+  return {
+    attached: pasted || inputMatched,
+    pasted,
+    inputMatched,
+  };
+}

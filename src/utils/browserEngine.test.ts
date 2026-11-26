@@ -46,6 +46,7 @@ import {
 } from './browserEngine';
 import {
   DEFAULT_QUOTA_TRIGGERS,
+  LONG_CHAT_STEP_INCREMENT_CHARS,
   buildChatMarkdownDownloadFilename,
   buildTimestampFilename,
   evaluateLongChatThreshold,
@@ -59,6 +60,7 @@ import {
 import {
   DEFAULT_COMPRESSION_SETTINGS,
   HANDOFF_SECTION_HEADERS,
+  QUICK_PROVIDER_PRESETS,
   ZERO_INFO_LOSS_SYSTEM_PROMPT,
   buildCombinedChainInput,
   buildDeterministicHandoffBrief,
@@ -68,6 +70,7 @@ import {
 } from './compressionEngine';
 import {
   RAW_MD_AUTO_SUGGEST_CHAR_LIMIT,
+  attachMarkdownFileToDomContainer,
   buildRawFileProviderUri,
   buildTransferPrompt,
   injectPromptIntoDomContainer,
@@ -703,12 +706,13 @@ test('Quota-aware transfer toggle defaults OFF for strict-quota Claude and only 
   assert.equal(shouldDefaultAttachRawMd(0, false), false);
 });
 
-test('Self-Sufficient State Snapshot prompt & local compiler strip pleasantries while keeping code, schemas, and constraints verbatim', () => {
-  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('Self-Sufficient State Snapshot'));
-  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('STRIP all conversational pleasantries'));
-  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('active code snippet'));
-  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('exact file path'));
-  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('data schema'));
+test('High-Density Lossless State Transfer prompt & local compiler strip pleasantries while keeping code, schemas, and constraints verbatim', () => {
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('High-Density Lossless State Transfer'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('>90%'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('STRIP ONLY conversational pleasantries'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('100% of active code blocks'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('exact file paths'));
+  assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('data schemas'));
 
   const transcript = [
     '## User\n\nImplement TopicEntity schema in app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt. Must never drop activeChainId.',
@@ -2087,6 +2091,198 @@ test('Android Google Sign-In cookie preservation, AppCompat dark mode, and async
   assert.ok(browserVm.includes('activateSlotIsolationAsync'));
   assert.ok(browserVm.includes('extractFinalTurnFromTranscript'));
 });
+
+test('Long-chat threshold enforces +25,000 char increment gating and mutes while suppressed', () => {
+  assert.equal(LONG_CHAT_STEP_INCREMENT_CHARS, 25_000);
+
+  // Initial trigger at 26,000 chars succeeds
+  const first = evaluateLongChatThreshold({
+    charCount: 26_000,
+    thresholdChars: 25_000,
+    nowMs: 100_000,
+    lastTriggeredAtMs: 0,
+    cooldownMs: 30_000,
+    lastAlertedCharCount: 0,
+  });
+  assert.equal(first.triggered, true);
+  assert.equal(first.nextLastAlertedCharCount, 26_000);
+
+  // Suppressed during compression/modal state -> muted even if cooldown elapsed
+  const suppressed = evaluateLongChatThreshold({
+    charCount: 55_000,
+    thresholdChars: 25_000,
+    nowMs: 500_000,
+    lastTriggeredAtMs: 100_000,
+    cooldownMs: 30_000,
+    lastAlertedCharCount: 26_000,
+    suppressed: true,
+  });
+  assert.equal(suppressed.triggered, false);
+  assert.equal(suppressed.nextLastAlertedCharCount, 26_000);
+
+  // Duplicate check at 28,000 chars AFTER cooldown is blocked because < 26,000 + 25,000 (51,000)
+  const blockedDuplicate = evaluateLongChatThreshold({
+    charCount: 28_000,
+    thresholdChars: 25_000,
+    nowMs: 300_000,
+    lastTriggeredAtMs: 100_000,
+    cooldownMs: 30_000,
+    lastAlertedCharCount: 26_000,
+  });
+  assert.equal(blockedDuplicate.triggered, false);
+  assert.equal(blockedDuplicate.nextLastAlertedCharCount, 26_000);
+
+  // Fires again once chat grows by +25,000 chars (>= 51,000) and cooldown elapsed
+  const nextStep = evaluateLongChatThreshold({
+    charCount: 51_200,
+    thresholdChars: 25_000,
+    nowMs: 300_000,
+    lastTriggeredAtMs: 100_000,
+    cooldownMs: 30_000,
+    lastAlertedCharCount: 26_000,
+  });
+  assert.equal(nextStep.triggered, true);
+  assert.equal(nextStep.nextLastAlertedCharCount, 51_200);
+});
+
+test('attachMarkdownFileToDomContainer dispatches synthetic paste and updates input[type=file] with text/markdown File', () => {
+  const config = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+  const claudeProfile = resolveScraperProfile(config, 'claude');
+
+  const editorEvents: Array<{ type: string; hasFiles: boolean; firstName: string | null }> = [];
+  const fileInputEvents: string[] = [];
+
+  const fakeEditor = {
+    disabled: false,
+    focus() {},
+    dispatchEvent(evt: Event & { clipboardData?: { files?: Array<{ name: string; type: string }> } }) {
+      const files = evt.clipboardData?.files ?? [];
+      editorEvents.push({
+        type: evt.type,
+        hasFiles: files.length > 0,
+        firstName: files[0]?.name ?? null,
+      });
+      return true;
+    },
+  };
+
+  const fakeFileInput: {
+    files: Array<{ name: string; type: string }> | null;
+    dispatchEvent: (evt: Event) => boolean;
+  } = {
+    files: null,
+    dispatchEvent(evt: Event) {
+      fileInputEvents.push(evt.type);
+      return true;
+    },
+  };
+
+  const fakeContainer = {
+    ownerDocument: null,
+    querySelector(selector: string) {
+      return selector === "div.ProseMirror[contenteditable='true']" ? fakeEditor : null;
+    },
+    querySelectorAll(selector: string) {
+      return selector.includes("input[type='file']") ? [fakeFileInput] : [];
+    },
+  } as unknown as Element;
+
+  const result = attachMarkdownFileToDomContainer({
+    container: fakeContainer,
+    profile: claudeProfile,
+    fileName: 'chat_transcript_20261126.md',
+    fileContent: '# Claude Export\n\n### Turn 1\n\nHello',
+  });
+
+  assert.equal(result.attached, true);
+  assert.equal(result.pasted, true);
+  assert.equal(result.inputMatched, true);
+  assert.equal(editorEvents[0]?.type, 'paste');
+  assert.equal(editorEvents[0]?.hasFiles, true);
+  assert.equal(editorEvents[0]?.firstName, 'chat_transcript_20261126.md');
+  assert.equal(fakeFileInput.files?.[0]?.name, 'chat_transcript_20261126.md');
+  assert.deepEqual(fileInputEvents, ['input', 'change']);
+});
+
+test('Quick Provider Presets expose Pollinations AI keyless, NVIDIA NIM, OpenRouter, Local Proxy, Web-Tab, and Local modes', () => {
+  const pollinations = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'pollinations');
+  assert.ok(pollinations);
+  assert.equal(pollinations.baseUrl, 'https://text.pollinations.ai/openai');
+  assert.equal(pollinations.modelName, 'openai');
+  assert.equal(pollinations.clearApiKey, true);
+
+  const nvidia = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'nvidia');
+  assert.ok(nvidia);
+  assert.equal(nvidia.baseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.equal(nvidia.modelName, 'meta/llama-3.1-70b-instruct');
+
+  const openrouter = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'openrouter');
+  assert.ok(openrouter);
+  assert.equal(openrouter.baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(openrouter.modelName, 'google/gemini-2.0-flash-exp:free');
+
+  const localProxy = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'local-proxy');
+  assert.ok(localProxy);
+  assert.equal(localProxy.baseUrl, 'http://127.0.0.1:8080/v1');
+});
+
+test('All 6 daily-driver Android Kotlin fixes and GitHub Actions CI configs are in place and synchronized', () => {
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+
+  const quotaBridge = readApp('app/src/main/java/com/multiai/browser/webview/QuotaDetectorBridge.kt');
+  assert.ok(quotaBridge.includes('lastAlertedCharCount'));
+  assert.ok(quotaBridge.includes('__multiAiThresholdSuppressed'));
+
+  const browserVm = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  assert.ok(browserVm.includes('lastThresholdAlertCharCountByTab'));
+  assert.ok(browserVm.includes('extractTranscriptWithHydration'));
+  assert.ok(browserVm.includes('buildAttachMarkdownFileScript'));
+
+  const transcriptExtractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  assert.ok(transcriptExtractorKt.includes('buildScrollUpHydrationScript'));
+  assert.ok(transcriptExtractorKt.includes('buildHydrationStatusScript'));
+
+  const compressionServiceKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  assert.ok(compressionServiceKt.includes('High-Density Lossless State Transfer'));
+  assert.ok(compressionServiceKt.includes("button[data-testid='send-button']"));
+  assert.ok(compressionServiceKt.includes('.send-button'));
+
+  const settingsScreenKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
+  assert.ok(settingsScreenKt.includes('text.pollinations.ai/openai'));
+  assert.ok(settingsScreenKt.includes('integrate.api.nvidia.com'));
+  assert.ok(settingsScreenKt.includes('openrouter.ai'));
+
+  const handoffInjectorKt = readApp('app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt');
+  assert.ok(handoffInjectorKt.includes('buildAttachMarkdownFileScript'));
+  assert.ok(handoffInjectorKt.includes('ClipboardEvent'));
+
+  const sessionMgrKt = readApp('app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt');
+  assert.ok(sessionMgrKt.includes('isGoogleAuthDomain'));
+  assert.ok(sessionMgrKt.includes('isGoogleProviderDomains'));
+  assert.ok(sessionMgrKt.includes('clearDomainCookiesSuspending'));
+
+  const themeKt = readApp('app/src/main/java/com/multiai/browser/ui/theme/Theme.kt');
+  assert.ok(themeKt.includes('darkTheme: Boolean = true'));
+
+  const webViewPoolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  assert.ok(webViewPoolKt.includes('FORCE_DARK'));
+  assert.ok(webViewPoolKt.includes('LAYER_TYPE_HARDWARE'));
+
+  // Preserve GitHub Actions CI fixes
+  const libsToml = readApp('gradle/libs.versions.toml');
+  assert.ok(libsToml.includes('org.jetbrains.kotlin.plugin.compose'));
+  const wrapperProps = readApp('gradle/wrapper/gradle-wrapper.properties');
+  assert.ok(wrapperProps.includes('gradle-8.9-bin.zip'));
+  const appGradle = readApp('app/build.gradle.kts');
+  assert.ok(appGradle.includes('isReturnDefaultValues = true'));
+  assert.ok(appGradle.includes('org.json:json:20240303'));
+  const browserBarsKt = readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt');
+  assert.ok(browserBarsKt.includes('statusBarsPadding'));
+});
+
 
 
 

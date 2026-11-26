@@ -72,12 +72,14 @@ import {
 } from './utils/compressionEngine';
 import {
   type ActiveHandoffBanner,
+  attachMarkdownFileToDomContainer,
   buildRawFileProviderUri,
   buildTransferPrompt,
   injectPromptIntoDomContainer,
   isPromptInputReadyInDom,
 } from './utils/handoffInjector';
 import {
+  LONG_CHAT_STEP_INCREMENT_CHARS,
   type SavedTranscriptRecord,
   type ScraperProfile,
   buildChatMarkdownDownloadFilename,
@@ -95,6 +97,7 @@ export default function App() {
   const simulatorRef = useRef<MobileDeviceSimulatorHandle>(null);
   const fileBrowseInputRef = useRef<HTMLInputElement | null>(null);
   const browseTargetTabRef = useRef<string | null>(null);
+  const lastThresholdAlertCharCountByTabRef = useRef<Record<string, number>>({});
 
   const [activeView, setActiveView] = useState<StudioView>('preview');
   const [browserState, setBrowserState] = useState(loadPersistedBrowserSession);
@@ -281,6 +284,7 @@ export default function App() {
   };
 
   const handleResetHome = () => {
+    delete lastThresholdAlertCharCountByTabRef.current[browserState.activeTabId];
     setBrowserState((prev) => resetTabHome(prev, prev.activeTabId));
   };
 
@@ -527,6 +531,10 @@ export default function App() {
       return attachFileToTab(synced, targetTabId, attachRawMd ? rawFileName : null);
     });
 
+    if (startFreshChat) {
+      delete lastThresholdAlertCharCountByTabRef.current[targetTabId];
+    }
+
     setIsInjectingHandoff(true);
     setInjectionStatusMessage(
       `Waiting for ${targetTab.customLabel} prompt input...`
@@ -546,6 +554,20 @@ export default function App() {
         profile: targetProfile,
         promptText,
       });
+
+      if (attachRawMd) {
+        const matchedTranscript = savedTranscripts.find(
+          (item) => item.id === latestHandoffReady.transcriptId
+        );
+        if (matchedTranscript?.markdownContent) {
+          attachMarkdownFileToDomContainer({
+            container,
+            profile: targetProfile,
+            fileName: rawFileName,
+            fileContent: matchedTranscript.markdownContent,
+          });
+        }
+      }
 
       setBrowserState((prev) => updateTabDraft(prev, targetTabId, promptText));
 
@@ -582,6 +604,19 @@ export default function App() {
   const handleAttachRawMdBackup = () => {
     if (!activeHandoffBanner) return;
     setAutoAttachRawMd(true);
+    const matchedTranscript = savedTranscripts.find(
+      (item) => item.id === activeHandoffBanner.transcriptId
+    );
+    const targetContainer =
+      simulatorRef.current?.getTabContainer(activeHandoffBanner.targetTabId) ?? null;
+    if (matchedTranscript?.markdownContent && targetContainer) {
+      attachMarkdownFileToDomContainer({
+        container: targetContainer,
+        profile: scraperProfilesByPreset[activeHandoffBanner.targetProviderId],
+        fileName: activeHandoffBanner.rawFileName,
+        fileContent: matchedTranscript.markdownContent,
+      });
+    }
     setBrowserState((prev) =>
       attachFileToTab(prev, activeHandoffBanner.targetTabId, activeHandoffBanner.rawFileName)
     );
@@ -589,7 +624,7 @@ export default function App() {
       prev ? { ...prev, attachRawMdMode: true } : prev
     );
     setSnackbarMessage(
-      `Attached raw .md backup (${activeHandoffBanner.rawFileName}) from Room DB`
+      `Attached raw .md backup (${activeHandoffBanner.rawFileName}) via DataTransfer/Room DB`
     );
   };
 
@@ -789,10 +824,29 @@ export default function App() {
   };
 
   const handleLongChatThresholdExceeded = (tabId: string, charCount: number) => {
+    if (
+      isCompressing ||
+      isInjectingHandoff ||
+      Boolean(quickSummaryDialog) ||
+      showTargetPicker ||
+      Boolean(longChatAlert) ||
+      Boolean(quotaAlert)
+    ) {
+      return;
+    }
     const tab = browserState.tabs[tabId];
     if (!tab) return;
     const thresholdChars =
       scraperProfilesByPreset[tab.presetId].quotaTriggers.longChatThresholdChars;
+    const lastAlerted = lastThresholdAlertCharCountByTabRef.current[tabId] ?? 0;
+    const requiredChars =
+      lastAlerted > 0
+        ? Math.max(thresholdChars, lastAlerted + LONG_CHAT_STEP_INCREMENT_CHARS)
+        : thresholdChars;
+    if (charCount < requiredChars) {
+      return;
+    }
+    lastThresholdAlertCharCountByTabRef.current[tabId] = charCount;
     setLongChatAlert({
       tabId,
       providerId: tab.presetId,
