@@ -382,6 +382,8 @@ export function formatTranscriptMarkdown(params: {
     `- **Extracted**: ${isoTime}`,
     `- **Messages**: ${messages.length}`,
     '',
+    "> **Note:** Messages are listed in chronological order starting with the user's opening prompt (Turn 1 = User, Turn 2 = AI, etc., unless consecutive messages were sent).",
+    '',
     '---',
     '',
   ];
@@ -390,7 +392,7 @@ export function formatTranscriptMarkdown(params: {
     lines.push('_No chat messages matched the configured CSS selectors on this page._');
   } else {
     messages.forEach((msg, index) => {
-      lines.push(msg.role === 'user' ? '## User' : `## ${providerLabel}`);
+      lines.push(`### Turn ${index + 1}`);
       lines.push('');
 
       for (const segment of msg.segments) {
@@ -697,16 +699,19 @@ function isBoilerplateText(el: Element, hasExplicitRole: boolean): boolean {
   if (!raw) return true;
   if (/^[#\s]+$/.test(raw)) return true;
 
-  let isContainerWithTurnsOrCode = false;
-  if (typeof el.querySelector === 'function' && el.querySelector('pre, article, section, ul, ol')) {
-    isContainerWithTurnsOrCode = true;
-  } else if (
+  if (
+    typeof el.querySelector === 'function' &&
+    el.querySelector(
+      'pre, article, section, ul, ol, .markdown, .prose, .user-message-bubble-color, .whitespace-pre-wrap'
+    )
+  ) {
+    return false;
+  }
+  if (
+    !hasExplicitRole &&
     typeof el.querySelectorAll === 'function' &&
     el.querySelectorAll('p, div').length >= 2
   ) {
-    isContainerWithTurnsOrCode = true;
-  }
-  if (isContainerWithTurnsOrCode && !hasExplicitRole) {
     return false;
   }
 
@@ -764,6 +769,33 @@ function filterOutermostNodes(nodes: Element[]): Element[] {
   return nodes.filter(
     (el) => !nodes.some((other) => other !== el && other.contains(el))
   );
+}
+
+const INDIVIDUAL_TURN_SELECTOR = [
+  'article[data-testid^="conversation-turn-"]',
+  '[data-message-author-role]',
+  '[data-testid="user-message"]',
+  '.font-claude-message',
+  '.font-claude-response',
+  'user-query',
+  'model-response',
+  '.fbb737a4',
+  '.ds-markdown',
+  '.ds-message--user',
+  '.ds-message--assistant',
+].join(', ');
+
+function hasMultipleDescendantTurns(el: Element): boolean {
+  const nested = queryElementSafe(el, INDIVIDUAL_TURN_SELECTOR).filter(
+    (node) => node !== el
+  );
+  if (nested.length < 2) return false;
+  return filterOutermostNodes(nested).length >= 2;
+}
+
+function filterIndividualTurnNodes(nodes: Element[]): Element[] {
+  const cleaned = nodes.filter((el) => !hasMultipleDescendantTurns(el));
+  return filterOutermostNodes(cleaned);
 }
 
 function inferTurnRole(
@@ -1020,7 +1052,12 @@ export function extractTranscriptFromDomContainer(params: {
     hasExplicitRole: boolean,
     contentRoots?: Element[]
   ) => {
-    if (isRootContainer(el) || isChromeOrHiddenElement(el) || isBoilerplateText(el, hasExplicitRole)) {
+    if (
+      isRootContainer(el) ||
+      hasMultipleDescendantTurns(el) ||
+      isChromeOrHiddenElement(el) ||
+      isBoilerplateText(el, hasExplicitRole)
+    ) {
       return;
     }
     if (seen.includes(el)) return;
@@ -1033,37 +1070,46 @@ export function extractTranscriptFromDomContainer(params: {
     });
   };
 
-  // Priority 1A: Exact ChatGPT turn wrappers (logged-in & /uc/ guest chats)
-  const chatGptTurns = filterOutermostNodes(
-    querySafe('article[data-testid^="conversation-turn-"], [data-message-author-role], [data-turn]')
+  // Priority 1A: Exact individual ChatGPT turn bubbles (never match multi-turn wrappers)
+  const chatGptArticles = filterIndividualTurnNodes(
+    querySafe('article[data-testid^="conversation-turn-"]')
   );
-  chatGptTurns.forEach((el) => {
-    const resolvedRole = inferTurnRole(el, items.length, profile);
-    const hasExplicit = Boolean(
-      el.getAttribute('data-message-author-role') ||
-        el.getAttribute('data-turn') ||
-        queryElementSafe(el, '[data-message-author-role], [data-turn]').length > 0
+  if (chatGptArticles.length > 0) {
+    chatGptArticles.forEach((el) => {
+      const resolvedRole = inferTurnRole(el, items.length, profile);
+      const contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
+      pushUnique(el, resolvedRole, true, contentRoots);
+    });
+  } else {
+    filterIndividualTurnNodes(querySafe('[data-message-author-role]')).forEach(
+      (el) => {
+        const resolvedRole = inferTurnRole(el, items.length, profile);
+        const contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
+        pushUnique(el, resolvedRole, true, contentRoots);
+      }
     );
-    const contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
-    pushUnique(el, resolvedRole, hasExplicit, contentRoots);
-  });
+  }
 
-  // Priority 1B: Provider explicit user & assistant selectors
+  // Priority 1B: Provider explicit individual turn selectors
   if (items.length === 0) {
-    querySafe(profile.userMessageSelector).forEach((el) =>
+    filterIndividualTurnNodes(querySafe(profile.userMessageSelector)).forEach((el) =>
       pushUnique(el, 'user', true)
     );
-    querySafe(profile.assistantMessageSelector).forEach((el) =>
+    filterIndividualTurnNodes(querySafe(profile.assistantMessageSelector)).forEach((el) =>
       pushUnique(el, 'assistant', true)
     );
   }
 
-  // Priority 2: Combined messageTurnSelector (leaf turns only)
+  // Priority 2: Combined messageTurnSelector (individual turn bubbles only)
   if (items.length === 0 && profile.messageTurnSelector.trim()) {
     const turnNodes = querySafe(profile.messageTurnSelector).filter(
-      (el) => !isRootContainer(el) && !isChromeOrHiddenElement(el) && !isBoilerplateText(el, false)
+      (el) =>
+        !isRootContainer(el) &&
+        !hasMultipleDescendantTurns(el) &&
+        !isChromeOrHiddenElement(el) &&
+        !isBoilerplateText(el, false)
     );
-    filterOutermostNodes(turnNodes).forEach((el) => {
+    filterIndividualTurnNodes(turnNodes).forEach((el) => {
       pushUnique(el, inferTurnRole(el, items.length, profile), false);
     });
   }

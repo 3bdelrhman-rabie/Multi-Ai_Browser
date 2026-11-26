@@ -48,8 +48,8 @@ const CONFIG_ROWS: ConfigToggleRow[] = [
   {
     key: 'darkModeForWebsites',
     title: 'Dark Mode for Websites',
-    apiSymbol: 'WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true)',
-    description: 'Enforces WebView algorithmic darkening, #121212 surface, and native site dark themes.',
+    apiSymbol: 'AppCompatDelegate.setDefaultNightMode + setAlgorithmicDarkeningAllowed',
+    description: 'Sets app night mode (Android 13+), WebView algorithmic darkening, #121212 surface, and data-theme/data-mode dark scripts.',
   },
 ];
 

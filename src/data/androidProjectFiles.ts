@@ -57,7 +57,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'MainActivity.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'ComponentActivity entry point with edge-to-edge layout, SAF CreateDocument("text/markdown") exporter, RECORD_AUDIO permission, system file chooser, and WebView lifecycle hooks.',
+    summary: 'ComponentActivity with edge-to-edge insets, AppCompatDelegate/UiModeManager dark mode sync, SAF CreateDocument("text/markdown"), RECORD_AUDIO, and file chooser.',
     content: mainActivityKt,
   },
   {
@@ -65,7 +65,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Compose Scaffold with WindowInsets/imePadding keyboard handling, FAB raised cleanly above WebView input bar, Download Markdown (.md) action, TopicSwitcherBar, and Target AI Picker.',
+    summary: 'Unobstructed WebView Scaffold with WindowInsets/imePadding keyboard handling, top-bar 3-dot menu wiring, TopicSwitcherBar, and Target AI Picker.',
     content: browserScreenKt,
   },
   {
@@ -89,7 +89,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserBars.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Status-bar-padded Top Address Bar (statusBarsPadding + ExperimentalMaterial3Api OptIn), TopicSwitcherBar, Desktop/Mobile UA toggle, and multi-account cooldown badges.',
+    summary: 'Status-bar-padded Top Address Bar with 3-dot MoreVert overflow menu (Extract & Transfer, Quick Summary, Download .md, Mark Cooldown), TopicSwitcherBar, and cooldown badges.',
     content: browserBarsKt,
   },
   {
@@ -105,7 +105,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool with default #121212 WebView Dark Mode (WebSettingsCompat algorithmic darkening + theme JS), IME focus scrollIntoView, error recovery, OAuth popups, UA switching, and Downloads.',
+    summary: '2-slot LRU WebView pool with AppCompatDelegate + data-mode/data-theme dark injection, third-party CookieManager flush on main/popup WebViews, async cookie swaps, and Downloads.',
     content: webViewPoolKt,
   },
   {
@@ -113,7 +113,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SessionIsolationManager.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Manages API 28+ WebView.setDataDirectorySuffix pre-init hook and per-slot CookieManager jar snapshots so multiple accounts on the same provider stay signed in.',
+    summary: 'Preserves Google Sign-In & cross-provider cookies when switching providers, and awaits suspendCancellableCoroutine cookie jar swaps only on same-provider multi-account switches.',
     content: sessionIsolationManagerKt,
   },
   {
@@ -145,7 +145,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Builds evaluateJavascript() DOM scraper with exact ChatGPT /uc/ guest & logged-in turn handling, role-attribute priority, sr-only/upsell/boilerplate exclusion, and smart grouped <main> fallback.',
+    summary: 'DOM scraper extracting individual chat turn bubbles (never merging multi-turn wrappers) into clean chronological ### Turn 1..N Markdown with explanatory header note.',
     content: transcriptExtractorKt,
   },
   {
@@ -153,7 +153,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Self-Sufficient State Snapshot compressor (~10% token cost, strips pleasantries while keeping code/schemas verbatim): Web-Tab DOM mode, <50ms Offline mode, and OkHttp mode.',
+    summary: 'Self-Sufficient State Snapshot compressor parsing ### Turn N transcripts and reading the final numbered turn via TranscriptExtractor in Web-Tab Summarizer mode.',
     content: compressionServiceKt,
   },
   {
@@ -169,7 +169,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Topic Workspaces, 2-slot LRU WebView pool, 5h account cooldown timers, live scraper_profiles.json editing, and WebView error recovery.',
+    summary: 'Orchestrates Topic Workspaces, async cookie isolation before URL loads, Web-Tab final numbered turn summarization, 5h cooldown timers, and SAF Markdown exports.',
     content: browserViewModelKt,
   },
   {

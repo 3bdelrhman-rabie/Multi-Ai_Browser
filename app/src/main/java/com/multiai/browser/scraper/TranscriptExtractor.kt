@@ -304,13 +304,11 @@ object TranscriptExtractor {
                   var raw = ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
                   if (!raw) return true;
                   if (/^[#\s]+$/.test(raw)) return true;
-                  if (!hasExplicitRole) {
-                    if (el.querySelector && el.querySelector('pre, article, section, ul, ol')) {
-                      return false;
-                    }
-                    if (querySafe(el, 'p, div').length >= 2) {
-                      return false;
-                    }
+                  if (el.querySelector && el.querySelector('pre, article, section, ul, ol, .markdown, .prose, .user-message-bubble-color, .whitespace-pre-wrap')) {
+                    return false;
+                  }
+                  if (!hasExplicitRole && querySafe(el, 'p, div').length >= 2) {
+                    return false;
                   }
                   var lower = raw.toLowerCase();
                   if (raw.length <= 320 && (
@@ -399,6 +397,36 @@ object TranscriptExtractor {
                   });
                 }
 
+                var INDIVIDUAL_TURN_SELECTOR = [
+                  'article[data-testid^="conversation-turn-"]',
+                  '[data-message-author-role]',
+                  '[data-testid="user-message"]',
+                  '.font-claude-message',
+                  '.font-claude-response',
+                  'user-query',
+                  'model-response',
+                  '.fbb737a4',
+                  '.ds-markdown',
+                  '.ds-message--user',
+                  '.ds-message--assistant'
+                ].join(', ');
+
+                function hasMultipleDescendantTurns(el) {
+                  if (!el || !el.querySelectorAll) return false;
+                  var nested = querySafe(el, INDIVIDUAL_TURN_SELECTOR).filter(function(node) {
+                    return node !== el;
+                  });
+                  if (nested.length < 2) return false;
+                  return filterOutermostNodes(nested).length >= 2;
+                }
+
+                function filterIndividualTurnNodes(nodes) {
+                  var cleaned = nodes.filter(function(el) {
+                    return !hasMultipleDescendantTurns(el);
+                  });
+                  return filterOutermostNodes(cleaned);
+                }
+
                 function resolveContentRootsForTurn(el, role, isChatGptTurn) {
                   if (!isChatGptTurn) return [el];
                   if (role === 'user') {
@@ -421,6 +449,7 @@ object TranscriptExtractor {
 
                 function pushUnique(el, role, hasExplicitRole, contentRoots) {
                   if (!el || isRootContainer(el) || !isElementVisible(el) || isChromeNode(el)) return;
+                  if (hasMultipleDescendantTurns(el)) return;
                   if (isBoilerplateText(el, !!hasExplicitRole)) return;
                   if (seen.indexOf(el) !== -1) return;
                   for (var i = 0; i < seen.length; i++) {
@@ -430,36 +459,43 @@ object TranscriptExtractor {
                   items.push({ els: (contentRoots && contentRoots.length > 0) ? contentRoots : [el], sortAnchor: el, role: role });
                 }
 
-                // Priority 1A: Exact ChatGPT turn wrappers (logged-in & /uc/ guest chats)
-                var chatGptTurns = querySafe(document, 'article[data-testid^="conversation-turn-"], [data-message-author-role], [data-turn]');
-                var outerChatGptTurns = filterOutermostNodes(chatGptTurns);
-                outerChatGptTurns.forEach(function(el) {
-                  var resolvedRole = inferTurnRole(el, items.length);
-                  var hasExplicit = !!(
-                    el.getAttribute('data-message-author-role') ||
-                    el.getAttribute('data-turn') ||
-                    (el.querySelector && el.querySelector('[data-message-author-role], [data-turn]'))
+                // Priority 1A: Exact individual ChatGPT turn bubbles (never match multi-turn wrappers)
+                var chatGptArticles = filterIndividualTurnNodes(
+                  querySafe(document, 'article[data-testid^="conversation-turn-"]')
+                );
+                if (chatGptArticles.length > 0) {
+                  chatGptArticles.forEach(function(el) {
+                    var resolvedRole = inferTurnRole(el, items.length);
+                    var contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
+                    pushUnique(el, resolvedRole, true, contentRoots);
+                  });
+                } else {
+                  var roleNodes = filterIndividualTurnNodes(
+                    querySafe(document, '[data-message-author-role]')
                   );
-                  var contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
-                  pushUnique(el, resolvedRole, hasExplicit, contentRoots);
-                });
+                  roleNodes.forEach(function(el) {
+                    var resolvedRole = inferTurnRole(el, items.length);
+                    var contentRoots = resolveContentRootsForTurn(el, resolvedRole, true);
+                    pushUnique(el, resolvedRole, true, contentRoots);
+                  });
+                }
 
-                // Priority 1B: Provider explicit user & assistant selectors (Claude, Gemini, DeepSeek, etc.)
+                // Priority 1B: Provider explicit individual turn selectors (Claude, Gemini, DeepSeek, etc.)
                 if (items.length === 0) {
-                  querySafe(document, cfg.userMessageSelector).forEach(function(el) {
+                  filterIndividualTurnNodes(querySafe(document, cfg.userMessageSelector)).forEach(function(el) {
                     pushUnique(el, 'user', true);
                   });
-                  querySafe(document, cfg.assistantMessageSelector).forEach(function(el) {
+                  filterIndividualTurnNodes(querySafe(document, cfg.assistantMessageSelector)).forEach(function(el) {
                     pushUnique(el, 'assistant', true);
                   });
                 }
 
-                // Priority 2: Combined messageTurnSelector (leaf turn containers only)
+                // Priority 2: Combined messageTurnSelector (individual turn bubbles only)
                 if (items.length === 0 && cfg.messageTurnSelector) {
                   var turnNodes = querySafe(document, cfg.messageTurnSelector).filter(function(el) {
-                    return !isRootContainer(el) && isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
+                    return !isRootContainer(el) && !hasMultipleDescendantTurns(el) && isElementVisible(el) && !isChromeNode(el) && !isBoilerplateText(el, false);
                   });
-                  filterOutermostNodes(turnNodes).forEach(function(el) {
+                  filterIndividualTurnNodes(turnNodes).forEach(function(el) {
                     pushUnique(el, inferTurnRole(el, items.length), false);
                   });
                 }
@@ -662,6 +698,8 @@ object TranscriptExtractor {
             appendLine("- **Extracted**: $formattedTime")
             appendLine("- **Messages**: ${messages.size}")
             appendLine()
+            appendLine("> **Note:** Messages are listed in chronological order starting with the user's opening prompt (Turn 1 = User, Turn 2 = AI, etc., unless consecutive messages were sent).")
+            appendLine()
             appendLine("---")
             appendLine()
 
@@ -669,8 +707,7 @@ object TranscriptExtractor {
                 appendLine("_No chat messages matched the configured CSS selectors on this page._")
             } else {
                 messages.forEachIndexed { index, msg ->
-                    val heading = if (msg.role == "user") "## User" else "## $providerLabel"
-                    appendLine(heading)
+                    appendLine("### Turn ${index + 1}")
                     appendLine()
                     msg.segments.forEach { segment ->
                         if (segment.type == "code") {

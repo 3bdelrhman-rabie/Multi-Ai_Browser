@@ -439,12 +439,20 @@ Do not omit concrete code/schemas/constraints or add preamble/postscript outside
             val assistantResponses = mutableListOf<String>()
 
             blocks.forEach { block ->
-                val match = Regex("^##\\s+([^\\n]+)\\n+([\\s\\S]*)$", RegexOption.MULTILINE).find(block.trim())
+                val match = Regex("^#{2,3}\\s+([^\\n]+)\\n+([\\s\\S]*)$", RegexOption.MULTILINE).find(block.trim())
                 if (match != null) {
                     val speaker = match.groupValues[1].trim()
                     val body = match.groupValues[2].trim()
                     if (body.isNotEmpty()) {
-                        if (speaker.equals("User", ignoreCase = true)) {
+                        val turnMatch = Regex("^Turn\\s+(\\d+)$", RegexOption.IGNORE_CASE).find(speaker)
+                        if (turnMatch != null) {
+                            val turnNum = turnMatch.groupValues[1].toIntOrNull() ?: 1
+                            if (turnNum % 2 == 1) {
+                                userPrompts += body
+                            } else {
+                                assistantResponses += body
+                            }
+                        } else if (speaker.equals("User", ignoreCase = true)) {
                             userPrompts += body
                         } else if (!speaker.startsWith("1.") && !speaker.startsWith("2.") && !speaker.startsWith("3.") && !speaker.startsWith("4.") && !speaker.startsWith("5.")) {
                             assistantResponses += body
@@ -586,6 +594,29 @@ Do not omit concrete code/schemas/constraints or add preamble/postscript outside
                     }
                   }
                   return JSON.stringify({ submitted: false });
+                })();
+            """.trimIndent()
+        }
+
+        fun extractFinalTurnFromTranscript(transcript: ExtractedTranscript): String {
+            val lastMessage = transcript.messages.lastOrNull() ?: return ""
+            return lastMessage.segments.joinToString("\n\n") { segment ->
+                if (segment.type == "code") {
+                    val lang = segment.language.trim()
+                    "```$lang\n${segment.content.trimEnd()}\n```"
+                } else {
+                    segment.content.trim()
+                }
+            }.trim()
+        }
+
+        fun buildCheckStreamingScript(): String {
+            return """
+                (function() {
+                  var streaming = Boolean(
+                    document.querySelector("[data-is-streaming='true'], button[aria-label*='Stop' i], [data-testid='stop-button']")
+                  );
+                  return JSON.stringify({ streaming: streaming });
                 })();
             """.trimIndent()
         }

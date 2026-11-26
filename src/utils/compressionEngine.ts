@@ -222,7 +222,7 @@ function parseTranscriptTurnsAndCode(markdown: string): {
   const sections = markdown.split(/\n---\n/);
   const turns: ParsedTurn[] = [];
   for (const section of sections) {
-    const headingMatch = section.match(/^##\s+([^\n]+)\n+([\s\S]*)$/m);
+    const headingMatch = section.match(/^#{2,3}\s+([^\n]+)\n+([\s\S]*)$/m);
     if (headingMatch) {
       turns.push({
         speaker: headingMatch[1].trim(),
@@ -322,10 +322,18 @@ export function buildDeterministicHandoffBrief(params: {
     );
   const hardConstraints = Array.from(new Set(schemaOrConstraintMatches)).slice(0, 8);
 
-  const userTurns = turns.filter((t) => t.speaker.toLowerCase() === 'user');
+  const isUserTurnSpeaker = (speaker: string): boolean => {
+    const turnMatch = speaker.match(/^Turn\s+(\d+)$/i);
+    if (turnMatch) {
+      return Number(turnMatch[1]) % 2 === 1;
+    }
+    return speaker.toLowerCase() === 'user';
+  };
+
+  const userTurns = turns.filter((t) => isUserTurnSpeaker(t.speaker));
   const assistantTurns = turns.filter(
     (t) =>
-      t.speaker.toLowerCase() !== 'user' &&
+      !isUserTurnSpeaker(t.speaker) &&
       !/^[1-5]\.\s/.test(t.speaker)
   );
   const finalAssistantFour = assistantTurns.slice(-4);

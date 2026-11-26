@@ -5,13 +5,12 @@ import {
   ArrowRightLeft,
   Bot,
   CheckCircle2,
-  ChevronUp,
+  Clock,
   Compass,
   Copy,
   Download,
   Eye,
   EyeOff,
-  FileDown,
   FileText,
   Home,
   Loader2,
@@ -19,6 +18,7 @@ import {
   Mic,
   MicOff,
   Monitor,
+  MoreVertical,
   PanelBottom,
   Paperclip,
   Plus,
@@ -297,14 +297,14 @@ export function MobileDeviceSimulator({
     activeTab.isDesktopMode
   );
   const webViewRefs = useRef<Partial<Record<string, HTMLDivElement | null>>>({});
-  const [isFabMenuOpen, setIsFabMenuOpen] = useState(false);
+  const [isOverflowMenuOpen, setIsOverflowMenuOpen] = useState(false);
 
   useImperativeHandle(simulatorRef, () => ({
     getTabContainer: (tabId: string) => webViewRefs.current[tabId] ?? null,
   }));
 
   useEffect(() => {
-    setIsFabMenuOpen(false);
+    setIsOverflowMenuOpen(false);
   }, [state.activeTabId, isCompressing, isInjectingHandoff]);
 
   const orderedTabs = state.tabOrder
@@ -448,6 +448,115 @@ export function MobileDeviceSimulator({
               >
                 <Settings className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  data-testid="top-bar-more-menu-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={isOverflowMenuOpen}
+                  aria-label="More chat actions"
+                  title="Chat actions menu"
+                  onClick={() => setIsOverflowMenuOpen((open) => !open)}
+                  className="flex h-9 w-7 shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-600"
+                >
+                  {isCompressing || isInjectingHandoff ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" aria-hidden="true" />
+                  ) : (
+                    <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </button>
+
+                {isOverflowMenuOpen && (
+                  <>
+                    <div
+                      aria-hidden="true"
+                      onClick={() => setIsOverflowMenuOpen(false)}
+                      className="fixed inset-0 z-30 bg-transparent"
+                    />
+                    <div
+                      role="menu"
+                      aria-label="Chat actions"
+                      data-testid="top-bar-overflow-menu"
+                      className="absolute top-10 right-0 z-40 w-64 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-action-transfer"
+                        disabled={isCompressing || isInjectingHandoff}
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          onExtractActiveTab(webViewRefs.current[state.activeTabId] ?? null);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <ArrowRightLeft className="h-4 w-4 shrink-0 text-blue-600" aria-hidden="true" />
+                        <span>Extract &amp; Transfer to Another AI</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-action-summarize"
+                        disabled={isCompressing || isInjectingHandoff}
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          onSummarizeActiveTab(webViewRefs.current[state.activeTabId] ?? null);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <ScrollText className="h-4 w-4 shrink-0 text-slate-700" aria-hidden="true" />
+                        <span>Quick Summary (Current Chat)</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-action-download-md"
+                        disabled={isCompressing || isInjectingHandoff}
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          onDownloadMarkdownActiveTab(
+                            webViewRefs.current[state.activeTabId] ?? null
+                          );
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <FileText className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                        <span>Download Chat as Markdown (.md)</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-action-cooldown"
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          if (activeCooldownLabel) {
+                            onClearCooldown(activeTab.tabId);
+                          } else {
+                            onMarkActiveCooldown();
+                          }
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100"
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <Clock
+                            className={`h-4 w-4 shrink-0 ${
+                              activeCooldownLabel ? 'text-amber-600' : 'text-slate-600'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span>Mark Account Cooldown (5h)</span>
+                        </span>
+                        {activeCooldownLabel && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-900">
+                            {activeCooldownLabel}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
@@ -762,137 +871,6 @@ export function MobileDeviceSimulator({
                   </div>
                 </div>
               )}
-
-            {/* Backdrop to close FAB action menu */}
-            {isFabMenuOpen && (
-              <div
-                aria-hidden="true"
-                onClick={() => setIsFabMenuOpen(false)}
-                className="absolute inset-0 z-10 bg-transparent"
-              />
-            )}
-
-            {/* Floating Action Button + Two-Action Menu overlaid over PersistentWebViewHost */}
-            <div
-              className={`absolute right-3 z-20 flex flex-col items-end gap-2 transition-all ${
-                snackbarMessage || (!isCompressing && !isInjectingHandoff && !activeHandoffBanner && latestHandoffReady)
-                  ? activeTab.attachedFileName
-                    ? 'bottom-[242px]'
-                    : activeTab.draftPrompt.length > 0
-                      ? 'bottom-[184px]'
-                      : 'bottom-[144px]'
-                  : activeTab.attachedFileName
-                    ? 'bottom-[168px]'
-                    : activeTab.draftPrompt.length > 0
-                      ? 'bottom-[124px]'
-                      : 'bottom-[84px]'
-              }`}
-            >
-              {isFabMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Chat extraction actions"
-                  data-testid="fab-action-menu"
-                  className="w-60 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl"
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="fab-action-summarize"
-                    onClick={() => {
-                      setIsFabMenuOpen(false);
-                      onSummarizeActiveTab(webViewRefs.current[state.activeTabId] ?? null);
-                    }}
-                    className="flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    <ScrollText className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900">
-                        Summarize Chat Only
-                      </p>
-                      <p className="text-[10px] leading-snug text-slate-500">
-                        Save 5-section summary &amp; stay on this tab
-                      </p>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="fab-action-transfer"
-                    onClick={() => {
-                      setIsFabMenuOpen(false);
-                      onExtractActiveTab(webViewRefs.current[state.activeTabId] ?? null);
-                    }}
-                    className="flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    <ArrowRightLeft className="mt-0.5 h-4 w-4 shrink-0 text-slate-700" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900">
-                        Extract &amp; Transfer
-                      </p>
-                      <p className="text-[10px] leading-snug text-slate-500">
-                        Export .md + brief &amp; inject into target slot
-                      </p>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="fab-action-download-md"
-                    onClick={() => {
-                      setIsFabMenuOpen(false);
-                      onDownloadMarkdownActiveTab(
-                        webViewRefs.current[state.activeTabId] ?? null
-                      );
-                    }}
-                    className="flex w-full items-start gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    <FileText className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900">
-                        Download Markdown (.md)
-                      </p>
-                      <p className="text-[10px] leading-snug text-slate-500">
-                        Save formatted conversation via device picker
-                      </p>
-                    </div>
-                  </button>
-                </div>
-              )}
-
-              <button
-                type="button"
-                data-testid="extract-transfer-fab"
-                aria-haspopup="menu"
-                aria-expanded={isFabMenuOpen}
-                disabled={isCompressing || isInjectingHandoff}
-                onClick={() => {
-                  if (!isCompressing && !isInjectingHandoff) {
-                    setIsFabMenuOpen((open) => !open);
-                  }
-                }}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-blue-600 px-3.5 py-2.5 text-xs font-semibold text-white shadow-md shadow-slate-900/15 hover:bg-blue-700 active:scale-[0.98] disabled:bg-blue-400 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-              >
-                {isCompressing || isInjectingHandoff ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <FileDown className="h-4 w-4" aria-hidden="true" />
-                )}
-                <span>
-                  {isCompressing
-                    ? 'Compressing...'
-                    : isInjectingHandoff
-                      ? 'Injecting...'
-                      : 'Extract & Transfer'}
-                </span>
-                {!(isCompressing || isInjectingHandoff) && (
-                  <ChevronUp
-                    className={`h-3.5 w-3.5 transition-transform ${isFabMenuOpen ? 'rotate-180' : ''}`}
-                    aria-hidden="true"
-                  />
-                )}
-              </button>
-            </div>
 
             {/* Confirmation Snackbar */}
             {snackbarMessage && (
@@ -2502,7 +2480,7 @@ function PersistentWebViewViewport({
         )}
 
         <div
-          className="flex-1 overflow-y-auto px-4 pt-4 pb-16"
+          className="flex-1 overflow-y-auto px-4 pt-4 pb-4"
           onScroll={(e) => onUpdateScroll(e.currentTarget.scrollTop)}
         >
           {!jsEnabled ? (

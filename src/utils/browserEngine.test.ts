@@ -359,10 +359,15 @@ test('transcriptExtractor formats chronological messages and triple-backtick cod
     ],
   });
 
-  assert.ok(md.includes('## User'));
-  assert.ok(md.includes('## DeepSeek'));
+  assert.ok(
+    md.includes(
+      '> **Note:** Messages are listed in chronological order starting with the user\'s opening prompt (Turn 1 = User, Turn 2 = AI, etc., unless consecutive messages were sent).'
+    )
+  );
+  assert.ok(md.includes('### Turn 1'));
+  assert.ok(md.includes('### Turn 2'));
   assert.ok(md.includes('```kotlin\n@Entity(tableName = "chat_transcripts")'));
-  assert.ok(md.indexOf('## User') < md.indexOf('## DeepSeek'));
+  assert.ok(md.indexOf('### Turn 1') < md.indexOf('### Turn 2'));
 });
 
 test('compressionEngine enforces strict 5-section Zero-Information-Loss prompt and map-reduce chunking', async () => {
@@ -1173,6 +1178,11 @@ test('Android build config, Gradle wrapper, insets, and SAF Markdown files are s
   );
   assert.ok(browserBars.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
   assert.ok(browserBars.includes('statusBarsPadding()'));
+  assert.ok(browserBars.includes('Icons.Rounded.MoreVert'));
+  assert.ok(browserBars.includes('Extract & Transfer to Another AI'));
+  assert.ok(browserBars.includes('Quick Summary (Current Chat)'));
+  assert.ok(browserBars.includes('Download Chat as Markdown (.md)'));
+  assert.ok(browserBars.includes('Mark Account Cooldown (5h)'));
 
   const browserScreen = fs.readFileSync(
     path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt'),
@@ -1180,7 +1190,7 @@ test('Android build config, Gradle wrapper, insets, and SAF Markdown files are s
   );
   assert.ok(browserScreen.includes('imePadding()'));
   assert.ok(browserScreen.includes('WindowInsets.ime'));
-  assert.ok(browserScreen.includes('Download Markdown (.md)'));
+  assert.equal(browserScreen.includes('ExtendedFloatingActionButton'), false);
 
   const mainActivity = fs.readFileSync(
     path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/MainActivity.kt'),
@@ -1193,7 +1203,6 @@ test('Android build config, Gradle wrapper, insets, and SAF Markdown files are s
     'utf-8'
   );
   assert.ok(manifest.includes('android:windowSoftInputMode="adjustResize"'));
-  assert.ok(browserScreen.includes('84.dp'));
 
   const libsToml = fs.readFileSync(
     path.resolve(process.cwd(), 'gradle/libs.versions.toml'),
@@ -1763,13 +1772,20 @@ test('ChatGPT /uc/ guest 4-turn extraction captures user prompts without 1. ####
 
   assert.equal(ucResult.messageCount, 4);
   assert.equal(ucResult.usedHeuristicFallback, false);
-  assert.ok(ucResult.markdownContent.includes('## User\n\nhi'));
+  assert.ok(
+    ucResult.markdownContent.includes(
+      '> **Note:** Messages are listed in chronological order starting with the user\'s opening prompt (Turn 1 = User, Turn 2 = AI, etc., unless consecutive messages were sent).'
+    )
+  );
+  assert.ok(ucResult.markdownContent.includes('### Turn 1\n\nhi'));
+  assert.ok(ucResult.markdownContent.includes('### Turn 2'));
   assert.ok(ucResult.markdownContent.includes('Hello! How can I help you today?'));
   assert.ok(
     ucResult.markdownContent.includes(
-      '## User\n\ncan you give me a introduce your self in 50 words'
+      '### Turn 3\n\ncan you give me a introduce your self in 50 words'
     )
   );
+  assert.ok(ucResult.markdownContent.includes('### Turn 4'));
   assert.ok(
     ucResult.markdownContent.includes("I'm ChatGPT, an AI language model created by OpenAI")
   );
@@ -1821,6 +1837,255 @@ test('WebView Dark Mode defaults to true, persists across sessions, and syncs ac
     'utf-8'
   );
   assert.ok(sessionRepo.includes('darkModeForWebsites'));
+});
+
+test('Multi-turn wrapper prevention splits outer wrappers and deterministic compressor parses ### Turn N cleanly', async () => {
+  interface MockNode {
+    nodeType: 1 | 3;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: MockNode[];
+    parent?: MockNode;
+    el?: Element;
+  }
+
+  const allPreorder: MockNode[] = [];
+  const mkText = (text: string): MockNode => ({ nodeType: 3, text, childNodes: [] });
+  const mkEl = (
+    tagName: string,
+    attrs: Record<string, string> = {},
+    children: MockNode[] = []
+  ): MockNode => {
+    const node: MockNode = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs,
+      childNodes: children,
+    };
+    children.forEach((c) => {
+      c.parent = node;
+    });
+    return node;
+  };
+  const assignLinks = (n: MockNode) => {
+    if (n.nodeType === 1) allPreorder.push(n);
+    n.childNodes.forEach((c) => {
+      c.parent = n;
+      assignLinks(c);
+    });
+  };
+  const matchesCompound = (node: MockNode, compound: string): boolean => {
+    const tokens = compound.trim().match(/([a-zA-Z0-9-]+)|(\.[a-zA-Z0-9_-]+)|(\[[^\]]+\])/g);
+    if (!tokens || tokens.length === 0) return false;
+    const tag = (node.tagName ?? '').toLowerCase();
+    const attrs = node.attrs ?? {};
+    return tokens.every((tok) => {
+      if (tok.startsWith('.')) return (attrs.class ?? '').split(/\s+/).includes(tok.slice(1));
+      if (tok.startsWith('[')) {
+        const prefixMatch = tok.match(/^\[([a-zA-Z0-9_-]+)\^=['"]([^'"]+)['"]\]$/);
+        if (prefixMatch) return (attrs[prefixMatch[1]] ?? '').startsWith(prefixMatch[2]);
+        const eqMatch = tok.match(/^\[([a-zA-Z0-9_-]+)=['"]([^'"]+)['"]\]$/);
+        if (eqMatch) return attrs[eqMatch[1]] === eqMatch[2];
+        const bareMatch = tok.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+        if (bareMatch) return bareMatch[1] in attrs;
+        return false;
+      }
+      return tag === tok.toLowerCase();
+    });
+  };
+  const matchesSelectorList = (node: MockNode, selList: string): boolean =>
+    selList.split(',').map((p) => p.trim()).filter(Boolean).some((p) => matchesCompound(node, p));
+  const getText = (n: MockNode): string =>
+    n.nodeType === 3 ? (n.text ?? '') : n.childNodes.map(getText).join('');
+  const containsNode = (a: MockNode, b: MockNode): boolean => {
+    if (a === b) return true;
+    let cur: MockNode | undefined = b.parent;
+    while (cur) {
+      if (cur === a) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+  const wrapNode = (raw: MockNode): Element => {
+    if (raw.el) return raw.el;
+    const element = {
+      get nodeType() { return raw.nodeType; },
+      get tagName() { return raw.tagName ?? ''; },
+      get className() { return raw.attrs?.class ?? ''; },
+      get nodeValue() { return raw.text ?? ''; },
+      get textContent() { return getText(raw); },
+      get childNodes() { return raw.childNodes.map(wrapNode); },
+      get children() { return raw.childNodes.filter((c) => c.nodeType === 1).map(wrapNode); },
+      hasAttribute(name: string) { return Boolean(raw.attrs && name in raw.attrs); },
+      getAttribute(name: string) { return raw.attrs?.[name] ?? null; },
+      matches(selector: string) { return matchesSelectorList(raw, selector); },
+      closest(selector: string) {
+        let cur: MockNode | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelectorList(cur, selector)) return wrapNode(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains(other: Element) { return containsNode(raw, (other as unknown as { __raw: MockNode }).__raw); },
+      compareDocumentPosition(other: Element) {
+        const i1 = allPreorder.indexOf(raw);
+        const i2 = allPreorder.indexOf((other as unknown as { __raw: MockNode }).__raw);
+        return i1 < i2 ? 4 : i1 > i2 ? 2 : 0;
+      },
+      querySelector(selector: string) { return element.querySelectorAll(selector)[0] ?? null; },
+      querySelectorAll(selector: string) {
+        const out: Element[] = [];
+        const walk = (cur: MockNode) => {
+          for (const child of cur.childNodes) {
+            if (child.nodeType === 1) {
+              if (matchesSelectorList(child, selector)) out.push(wrapNode(child));
+              walk(child);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode(deep?: boolean): Element {
+        const cloneRaw = (n: MockNode): MockNode => {
+          const copy: MockNode = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cloneRaw) : [],
+          };
+          copy.childNodes.forEach((c) => { c.parent = copy; });
+          return copy;
+        };
+        return wrapNode(cloneRaw(raw));
+      },
+      remove() {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = element as unknown as Element;
+    return raw.el;
+  };
+
+  // Outer wrapper tagged with data-turn must NEVER merge 4 inner conversation-turn articles into 1 turn
+  const wrappedThread = mkEl('DIV', {}, [
+    mkEl('MAIN', {}, [
+      mkEl('DIV', { 'data-turn': 'thread-wrapper' }, [
+        mkEl('ARTICLE', { 'data-testid': 'conversation-turn-1' }, [
+          mkEl('DIV', { 'data-message-author-role': 'user' }, [mkEl('P', {}, [mkText('Prompt A')])]),
+        ]),
+        mkEl('ARTICLE', { 'data-testid': 'conversation-turn-2' }, [
+          mkEl('DIV', { 'data-message-author-role': 'assistant' }, [mkEl('P', {}, [mkText('Answer A')])]),
+        ]),
+        mkEl('ARTICLE', { 'data-testid': 'conversation-turn-3' }, [
+          mkEl('DIV', { 'data-message-author-role': 'user' }, [mkEl('P', {}, [mkText('Prompt B')])]),
+        ]),
+        mkEl('ARTICLE', { 'data-testid': 'conversation-turn-4' }, [
+          mkEl('DIV', { 'data-message-author-role': 'assistant' }, [mkEl('P', {}, [mkText('Answer B')])]),
+        ]),
+      ]),
+    ]),
+  ]);
+  assignLinks(wrappedThread);
+
+  const config = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+  const extracted = extractTranscriptFromDomContainer({
+    container: wrapNode(wrappedThread),
+    profile: resolveScraperProfile(config, 'chatgpt'),
+    sourceUrl: 'https://chatgpt.com/c/wrapped',
+    pageTitle: 'Wrapped Thread Test',
+    timestampMs: 1764004484000,
+  });
+
+  assert.equal(extracted.messageCount, 4);
+  assert.ok(extracted.markdownContent.includes('### Turn 1\n\nPrompt A'));
+  assert.ok(extracted.markdownContent.includes('### Turn 2\n\nAnswer A'));
+  assert.ok(extracted.markdownContent.includes('### Turn 3\n\nPrompt B'));
+  assert.ok(extracted.markdownContent.includes('### Turn 4\n\nAnswer B'));
+
+  // Local deterministic compression handles ### Turn N headings (odd=user, even=assistant)
+  const numberedTranscript = [
+    '### Turn 1\n\nPrompt 1: inspect TopicEntity.kt',
+    '### Turn 2\n\nAssistant 1 early reply',
+    '### Turn 3\n\nPrompt 2: update SessionIsolationManager.kt',
+    '### Turn 4\n\nAssistant 2 reply',
+    '### Turn 5\n\nPrompt 3: preserve accounts.google.com',
+    '### Turn 6\n\nAssistant 3 reply',
+    '### Turn 7\n\nPrompt 4: verify WebViewPool.kt',
+    '### Turn 8\n\nAssistant 4 reply',
+    '### Turn 9\n\nPrompt 5: final constraint must keep data-mode',
+    '### Turn 10\n\nAssistant 5 latest reply\n\n```kotlin\nAppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)\n```',
+  ].join('\n\n---\n\n');
+
+  const compressed = await compressTranscriptWithSettings({
+    markdown: numberedTranscript,
+    providerLabel: 'ChatGPT',
+    sourceUrl: 'https://chatgpt.com/c/wrapped',
+    settings: { ...DEFAULT_COMPRESSION_SETTINGS, summarizationMode: 'local_deterministic' },
+  });
+  assert.ok(compressed.handoffBriefText.includes('Prompt 1:'));
+  assert.ok(compressed.handoffBriefText.includes('Prompt 5:'));
+  assert.equal(compressed.handoffBriefText.includes('Assistant 1 early reply'), false);
+  assert.ok(compressed.handoffBriefText.includes('Assistant 5 latest reply'));
+  assert.ok(compressed.handoffBriefText.includes('AppCompatDelegate.setDefaultNightMode'));
+});
+
+test('Android Google Sign-In cookie preservation, AppCompat dark mode, and async WebView isolation are synchronized', () => {
+  const libsToml = fs.readFileSync(path.resolve(process.cwd(), 'gradle/libs.versions.toml'), 'utf-8');
+  assert.ok(libsToml.includes('appcompat = "1.7.0"'));
+  assert.ok(libsToml.includes('androidx-appcompat'));
+
+  const appGradle = fs.readFileSync(path.resolve(process.cwd(), 'app/build.gradle.kts'), 'utf-8');
+  assert.ok(appGradle.includes('implementation(libs.androidx.appcompat)'));
+
+  const mainActivity = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/MainActivity.kt'),
+    'utf-8'
+  );
+  assert.ok(mainActivity.includes('AppCompatDelegate.setDefaultNightMode'));
+  assert.ok(mainActivity.includes('applyNightMode'));
+
+  const sessionMgr = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt'),
+    'utf-8'
+  );
+  assert.ok(sessionMgr.includes('isSameProviderDomain'));
+  assert.ok(sessionMgr.includes('accounts.google.com'));
+  assert.ok(sessionMgr.includes('switchActiveAccountSlotAsync'));
+  assert.ok(sessionMgr.includes('suspendCancellableCoroutine'));
+
+  const webViewPool = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/webview/WebViewPool.kt'),
+    'utf-8'
+  );
+  assert.ok(webViewPool.includes('getOrCreateAsync'));
+  assert.ok(webViewPool.includes('activateSlotIsolationAsync'));
+  assert.ok(webViewPool.includes('configureCookies'));
+  assert.ok(webViewPool.includes('data-mode'));
+  assert.ok(webViewPool.includes('AppCompatDelegate.setDefaultNightMode'));
+
+  const compressionService = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/scraper/CompressionService.kt'),
+    'utf-8'
+  );
+  assert.ok(compressionService.includes('extractFinalTurnFromTranscript'));
+  assert.ok(compressionService.includes('buildCheckStreamingScript'));
+
+  const browserVm = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt'),
+    'utf-8'
+  );
+  assert.ok(browserVm.includes('getOrCreateAsync'));
+  assert.ok(browserVm.includes('activateSlotIsolationAsync'));
+  assert.ok(browserVm.includes('extractFinalTurnFromTranscript'));
 });
 
 

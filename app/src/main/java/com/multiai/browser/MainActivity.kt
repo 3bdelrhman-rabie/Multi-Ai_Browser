@@ -1,7 +1,10 @@
 package com.multiai.browser
 
 import android.Manifest
+import android.app.UiModeManager
+import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -10,6 +13,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import com.multiai.browser.ui.BrowserScreen
 import com.multiai.browser.ui.BrowserViewModel
 import com.multiai.browser.ui.theme.MultiAiBrowserTheme
@@ -68,6 +75,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        applyNightMode(browserViewModel.uiState.value.darkModeForWebsites)
 
         browserViewModel.launchAudioPermissionPrompt = {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -98,9 +106,27 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MultiAiBrowserTheme {
+            val uiState by browserViewModel.uiState.collectAsState()
+            LaunchedEffect(uiState.darkModeForWebsites) {
+                applyNightMode(uiState.darkModeForWebsites)
+            }
+            MultiAiBrowserTheme(darkTheme = uiState.darkModeForWebsites) {
                 BrowserScreen(viewModel = browserViewModel)
             }
+        }
+    }
+
+    private fun applyNightMode(darkModeEnabled: Boolean) {
+        AppCompatDelegate.setDefaultNightMode(
+            if (darkModeEnabled) AppCompatDelegate.MODE_NIGHT_YES
+            else AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            uiModeManager?.setApplicationNightMode(
+                if (darkModeEnabled) UiModeManager.MODE_NIGHT_YES
+                else UiModeManager.MODE_NIGHT_AUTO
+            )
         }
     }
 

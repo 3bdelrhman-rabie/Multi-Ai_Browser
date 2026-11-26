@@ -5,22 +5,22 @@ import android.os.Build
 import android.webkit.CookieManager
 import android.webkit.WebView
 import androidx.core.content.edit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.coroutines.resume
 
 /**
  * Isolates cookies and session storage across multi-account profile slots (e.g. Claude #1 vs Claude #2).
  *
- * Android WebView architecture note:
- * - On Android 9+ (API 28+), [WebView.setDataDirectorySuffix] isolates WebView storage directories
- *   per suffix, but Android permits calling it at most once per OS process before the first WebView
- *   is instantiated. We invoke [tryConfigureProcessDataDirectorySuffix] safely prior to creating the
- *   first WebView in the process.
- * - Because multiple account slots inside the same app process share Chromium's singleton [CookieManager],
- *   [SessionIsolationManager] snapshots and restores per-slot domain cookies into partitioned jars
- *   (`slot_<tabId>`) whenever switching between slots sharing the same provider domain, keeping
- *   multiple Claude / ChatGPT / Gemini / DeepSeek accounts signed in simultaneously without overwriting
- *   each other's session cookies.
+ * - Cross-provider switches (e.g. ChatGPT -> Gemini -> Claude -> DeepSeek) do NOT clear or call
+ *   [CookieManager.removeAllCookies], preserving Google Sign-In (`accounts.google.com`) and all
+ *   other provider cookies untouched.
+ * - Switching between two different account slots of the SAME provider domain snapshots the
+ *   outgoing slot's cookies, performs the cookie swap while awaiting completion via
+ *   [suspendCancellableCoroutine], and flushes before loading the target slot URL.
  */
 class SessionIsolationManager(context: Context) {
 
@@ -31,6 +31,7 @@ class SessionIsolationManager(context: Context) {
     private val cookieManager: CookieManager by lazy { CookieManager.getInstance() }
     private var lastAppliedSlotId: String? = null
     private var dataDirectoryConfigured = false
+    private val activeSlotDomainsByTab = linkedMapOf<String, List<String>>()
 
     fun tryConfigureProcessDataDirectorySuffix(suffix: String): Boolean {
         if (dataDirectoryConfigured) return false
@@ -41,7 +42,6 @@ class SessionIsolationManager(context: Context) {
             dataDirectoryConfigured = true
             true
         } catch (_: IllegalStateException) {
-            // WebView already initialized in this process; cookie jar partitioning handles per-slot isolation.
             dataDirectoryConfigured = true
             false
         }
@@ -53,8 +53,56 @@ class SessionIsolationManager(context: Context) {
     }
 
     /**
-     * Snapshots cookies for [previousTabId] (if any) and swaps the active domain cookie jar to
-     * [targetTabId] when switching between slots sharing the same AI provider domain.
+     * Suspends until any required same-provider cookie snapshot swap completes before a WebView
+     * begins loading the target URL. Never wipes cookies across different provider domains.
+     */
+    suspend fun switchActiveAccountSlotAsync(
+        previousTabId: String?,
+        previousDomains: List<String>,
+        targetTabId: String,
+        targetDomains: List<String>
+    ) = withContext(Dispatchers.Main) {
+        if (previousTabId != null && previousDomains.isNotEmpty()) {
+            activeSlotDomainsByTab[previousTabId] = previousDomains
+        }
+        if (targetDomains.isNotEmpty()) {
+            activeSlotDomainsByTab[targetTabId] = targetDomains
+        }
+
+        if (previousTabId != null && previousTabId != targetTabId && previousDomains.isNotEmpty()) {
+            snapshotSlotCookies(previousTabId, previousDomains)
+        }
+
+        val isSameProviderSwap = previousTabId != null &&
+            previousTabId != targetTabId &&
+            isSameProviderDomain(previousDomains, targetDomains)
+
+        if (isSameProviderSwap) {
+            // Snapshot all active non-conflicting provider tabs so same-provider swap never wipes other providers.
+            activeSlotDomainsByTab.forEach { (tabId, domains) ->
+                if (tabId != targetTabId && !isSameProviderDomain(domains, targetDomains)) {
+                    snapshotSlotCookies(tabId, domains)
+                }
+            }
+            removeAllCookiesSuspending()
+            // Restore other providers' non-shared cookies first, then restore the target slot's jar.
+            activeSlotDomainsByTab.forEach { (tabId, domains) ->
+                if (tabId != targetTabId && !isSameProviderDomain(domains, targetDomains)) {
+                    restoreSlotCookiesSuspending(tabId, domains.filterNot { it.equals("accounts.google.com", ignoreCase = true) })
+                }
+            }
+            restoreSlotCookiesSuspending(targetTabId, targetDomains)
+        } else if (lastAppliedSlotId == null) {
+            restoreSlotCookiesSuspending(targetTabId, targetDomains)
+        }
+
+        lastAppliedSlotId = targetTabId
+        cookieManager.flush()
+    }
+
+    /**
+     * Synchronous helper for non-coroutine callers. Only swaps cookies when switching between two
+     * different slots of the SAME provider domain; never clears cookies across distinct providers.
      */
     fun switchActiveAccountSlot(
         previousTabId: String?,
@@ -62,18 +110,17 @@ class SessionIsolationManager(context: Context) {
         targetTabId: String,
         targetDomains: List<String>
     ) {
-        if (previousTabId != null && previousTabId != targetTabId) {
+        if (previousTabId != null && previousTabId != targetTabId && previousDomains.isNotEmpty()) {
             snapshotSlotCookies(previousTabId, previousDomains)
         }
 
-        if (lastAppliedSlotId != null && lastAppliedSlotId != targetTabId) {
-            val sharedDomains = targetDomains.filter { d ->
-                previousDomains.any { it.equals(d, ignoreCase = true) }
-            }
-            if (sharedDomains.isNotEmpty() || previousTabId != targetTabId) {
-                clearDomainCookies(targetDomains)
-                restoreSlotCookies(targetTabId, targetDomains)
-            }
+        val isSameProviderSwap = previousTabId != null &&
+            previousTabId != targetTabId &&
+            isSameProviderDomain(previousDomains, targetDomains)
+
+        if (isSameProviderSwap) {
+            clearDomainCookies(targetDomains)
+            restoreSlotCookies(targetTabId, targetDomains)
         } else if (lastAppliedSlotId == null) {
             restoreSlotCookies(targetTabId, targetDomains)
         }
@@ -83,6 +130,9 @@ class SessionIsolationManager(context: Context) {
     }
 
     fun snapshotSlotCookies(tabId: String, domains: List<String>) {
+        if (domains.isNotEmpty()) {
+            activeSlotDomainsByTab[tabId] = domains
+        }
         val jar = JSONObject()
         domains.forEach { domain ->
             val url = normalizeDomainUrl(domain)
@@ -116,7 +166,51 @@ class SessionIsolationManager(context: Context) {
         cookieManager.flush()
     }
 
+    private suspend fun removeAllCookiesSuspending() {
+        suspendCancellableCoroutine { continuation ->
+            cookieManager.removeAllCookies {
+                if (continuation.isActive) {
+                    continuation.resume(Unit)
+                }
+            }
+        }
+        cookieManager.flush()
+    }
+
+    private suspend fun restoreSlotCookiesSuspending(tabId: String, domains: List<String>) {
+        val rawJson = prefs.getString(jarKey(tabId), null) ?: return
+        val jar = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return
+        }
+
+        val pendingCookies = buildList {
+            domains.forEach { domain ->
+                val url = normalizeDomainUrl(domain)
+                val cookieHeader = jar.optString(url)
+                if (cookieHeader.isNotBlank()) {
+                    parseCookiePairs(cookieHeader).forEach { pair ->
+                        add(url to "$pair; Path=/; Secure")
+                    }
+                }
+            }
+        }
+
+        pendingCookies.forEach { (url, cookieValue) ->
+            suspendCancellableCoroutine { continuation ->
+                cookieManager.setCookie(url, cookieValue) {
+                    if (continuation.isActive) {
+                        continuation.resume(Unit)
+                    }
+                }
+            }
+        }
+        cookieManager.flush()
+    }
+
     fun clearSlotJar(tabId: String) {
+        activeSlotDomainsByTab.remove(tabId)
         prefs.edit { remove(jarKey(tabId)) }
     }
 
@@ -143,6 +237,13 @@ class SessionIsolationManager(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "multi_ai_slot_cookie_jars"
+
+        fun isSameProviderDomain(previousDomains: List<String>, targetDomains: List<String>): Boolean {
+            val prevPrimary = previousDomains.filterNot { it.equals("accounts.google.com", ignoreCase = true) }
+            val nextPrimary = targetDomains.filterNot { it.equals("accounts.google.com", ignoreCase = true) }
+            if (prevPrimary.isEmpty() || nextPrimary.isEmpty()) return false
+            return nextPrimary.any { d -> prevPrimary.any { it.equals(d, ignoreCase = true) } }
+        }
 
         fun sanitizeDirectorySuffix(raw: String): String {
             return raw.replace(Regex("[^A-Za-z0-9._-]"), "_")

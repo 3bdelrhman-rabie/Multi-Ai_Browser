@@ -217,7 +217,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectTab(tabId: String) {
         if (!_uiState.value.tabs.containsKey(tabId)) return
-        ensureTabInitialized(tabId)
         _uiState.update { state ->
             state.copy(activeTabId = tabId)
         }
@@ -227,6 +226,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             lastChatUrl = activeTab.currentUrl
         )
         schedulePersistSession()
+        viewModelScope.launch {
+            ensureTabInitializedAsync(tabId)
+        }
     }
 
     fun openNewTopicDialog() {
@@ -296,9 +298,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
         }
-        ensureTabInitialized(resolvedSlot.tabId)
-        webViewPool.loadUrl(resolvedSlot.tabId, resolvedSlot.preset.homeUrl)
         schedulePersistSession()
+        viewModelScope.launch {
+            ensureTabInitializedAsync(resolvedSlot.tabId)
+            webViewPool.loadUrl(resolvedSlot.tabId, resolvedSlot.preset.homeUrl)
+        }
         _snackbarEvents.tryEmit("Created workspace \"$cleanTitle\" on ${resolvedSlot.customLabel}")
     }
 
@@ -361,11 +365,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        ensureTabInitialized(resolvedSlotId)
-        if (needsUrlLoad) {
-            webViewPool.loadUrl(resolvedSlotId, resumeUrl)
-        }
         schedulePersistSession()
+        viewModelScope.launch {
+            ensureTabInitializedAsync(resolvedSlotId)
+            if (needsUrlLoad) {
+                webViewPool.loadUrl(resolvedSlotId, resumeUrl)
+            }
+        }
         _snackbarEvents.tryEmit(
             "Switched to \"${targetTopic.title}\" · ${targetSlot.customLabel} (Hop #${targetTopic.hopCount})"
         )
@@ -409,8 +415,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 tabs = state.tabs + (candidateId to newTab)
             )
         }
-        ensureTabInitialized(candidateId)
         schedulePersistSession()
+        viewModelScope.launch {
+            ensureTabInitializedAsync(candidateId)
+        }
         _snackbarEvents.tryEmit("Added isolated account slot $cleanLabel ($partitionKey)")
     }
 
@@ -835,16 +843,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        ensureTabInitialized(targetTabId)
         schedulePersistSession()
-
-        if (startFreshChat) {
-            webViewPool.loadUrl(targetTabId, targetPreset.freshChatUrl)
-        }
 
         activeInjectionJob?.cancel()
         activeInjectionJob = viewModelScope.launch {
+            ensureTabInitializedAsync(targetTabId)
             if (startFreshChat) {
+                webViewPool.loadUrl(targetTabId, targetPreset.freshChatUrl)
                 delay(350L)
             }
 
@@ -1270,15 +1275,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             ?: return null
 
         onProgress("Preparing ${candidateTab.customLabel} in background slot (LRU cap 2)...")
+        webViewPool.getOrCreateAsync(
+            tabId = candidateTab.tabId,
+            preset = candidateTab.preset,
+            initialUrl = candidateTab.preset.freshChatUrl,
+            isDesktopMode = candidateTab.isDesktopMode,
+            switchCookieIsolation = true,
+            protectedTabId = sourceTabId
+        )
         withContext(Dispatchers.Main) {
-            webViewPool.getOrCreate(
-                tabId = candidateTab.tabId,
-                preset = candidateTab.preset,
-                initialUrl = candidateTab.preset.freshChatUrl,
-                isDesktopMode = candidateTab.isDesktopMode,
-                switchCookieIsolation = true,
-                protectedTabId = sourceTabId
-            )
             webViewPool.loadUrl(candidateTab.tabId, candidateTab.preset.freshChatUrl)
         }
         syncPoolState()
@@ -1320,24 +1325,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
 
         onProgress("Waiting for ${candidateTab.customLabel} response...")
-        val scrapeScript = CompressionService.buildScrapeLatestAssistantScript(profile)
+        val extractScript = TranscriptExtractor.buildExtractionScript(profile)
+        val streamingScript = CompressionService.buildCheckStreamingScript()
         val scraped = withTimeoutOrNull(25_000L) {
             var stableCycles = 0
             var lastText = ""
             while (true) {
                 delay(700L)
-                val raw = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, scrapeScript) ?: continue
-                val parsed = parseEvalJsonObject(raw) ?: continue
-                val text = parsed.optString("text").trim()
-                val streaming = parsed.optBoolean("streaming", true)
-                if (text.length > 80 && !streaming && CompressionService.hasFiveSectionHeadings(text)) {
-                    if (text == lastText) {
+                val streamingRaw = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, streamingScript)
+                val streaming = streamingRaw?.let { parseEvalJsonObject(it)?.optBoolean("streaming", true) } ?: true
+                if (streaming) continue
+
+                val rawExtract = webViewPool.evaluateJavascriptAsync(candidateTab.tabId, extractScript) ?: continue
+                val transcript = TranscriptExtractor.parseEvaluateJavascriptResult(
+                    rawEvalResult = rawExtract,
+                    providerId = candidateTab.preset.id,
+                    providerLabel = candidateTab.customLabel,
+                    fallbackUrl = candidateTab.preset.freshChatUrl,
+                    fallbackTitle = candidateTab.customLabel
+                )
+                val finalTurnText = CompressionService.extractFinalTurnFromTranscript(transcript)
+                if (finalTurnText.length > 80 && CompressionService.hasFiveSectionHeadings(finalTurnText)) {
+                    if (finalTurnText == lastText) {
                         stableCycles += 1
                     } else {
                         stableCycles = 0
-                        lastText = text
+                        lastText = finalTurnText
                     }
-                    if (stableCycles >= 1) return@withTimeoutOrNull text
+                    if (stableCycles >= 1) return@withTimeoutOrNull finalTurnText
                 }
             }
             @Suppress("UNREACHABLE_CODE")
@@ -1350,9 +1365,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun restoreSourceIsolation(sourceTabId: String) {
         val sourceTab = _uiState.value.tabs[sourceTabId] ?: return
-        withContext(Dispatchers.Main) {
-            webViewPool.activateSlotIsolation(sourceTab.tabId, sourceTab.preset)
-        }
+        webViewPool.activateSlotIsolationAsync(sourceTab.tabId, sourceTab.preset)
     }
 
     private fun parseEvalJsonObject(rawEvalResult: String): JSONObject? {
@@ -1375,6 +1388,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _popupWebView.value = null
         current?.stopLoading()
         current?.destroy()
+    }
+
+    private suspend fun ensureTabInitializedAsync(tabId: String) {
+        val tab = _uiState.value.tabs[tabId] ?: return
+        webViewPool.getOrCreateAsync(
+            tabId = tab.tabId,
+            preset = tab.preset,
+            initialUrl = tab.currentUrl,
+            isDesktopMode = tab.isDesktopMode
+        )
+        syncPoolState()
     }
 
     private fun ensureTabInitialized(tabId: String) {

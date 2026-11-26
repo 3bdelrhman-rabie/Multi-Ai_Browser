@@ -1,13 +1,13 @@
 {
-  "version": 4,
+  "version": 5,
   "profiles": [
     {
       "providerId": "chatgpt",
       "displayName": "ChatGPT",
       "hostPatterns": ["chatgpt.com", "chat.openai.com"],
-      "messageTurnSelector": "article[data-testid^='conversation-turn-'], [data-message-author-role], [data-turn], [data-role='chat-message']",
-      "userMessageSelector": "[data-message-author-role='user'], [data-turn='user'], [data-role='chat-message'][data-author='user']",
-      "assistantMessageSelector": "[data-message-author-role='assistant'], [data-turn='assistant'], [data-role='chat-message'][data-author='assistant']",
+      "messageTurnSelector": "article[data-testid^='conversation-turn-'], [data-message-author-role]",
+      "userMessageSelector": "article[data-testid^='conversation-turn-'] .whitespace-pre-wrap, [data-message-author-role='user']",
+      "assistantMessageSelector": "article[data-testid^='conversation-turn-'] .markdown, [data-message-author-role='assistant']",
       "codeBlockSelector": "pre code, pre",
       "stripSelectors": ["button", ".sr-only", "[aria-hidden='true']", "[data-testid='copy-turn-action-button']", "[data-testid='copy-code-button']", ".code-header-actions", "footer", "[role='contentinfo']"],
       "inputSelectors": [
@@ -42,9 +42,9 @@
       "providerId": "claude",
       "displayName": "Claude",
       "hostPatterns": ["claude.ai"],
-      "messageTurnSelector": "[data-testid='user-message'], .font-claude-message, .font-claude-response, [data-is-streaming], [data-role='chat-message']",
-      "userMessageSelector": "[data-testid='user-message'], [data-role='chat-message'][data-author='user']",
-      "assistantMessageSelector": ".font-claude-message, .font-claude-response, [data-is-streaming], [data-role='chat-message'][data-author='assistant']",
+      "messageTurnSelector": "[data-testid='user-message'], .font-claude-message, .font-claude-response",
+      "userMessageSelector": "[data-testid='user-message']",
+      "assistantMessageSelector": ".font-claude-message, .font-claude-response",
       "codeBlockSelector": "pre code, pre",
       "stripSelectors": ["button", "[aria-label='Copy']", ".code-block-header", "footer", "[role='contentinfo']"],
       "inputSelectors": [
@@ -78,9 +78,9 @@
       "providerId": "gemini",
       "displayName": "Gemini",
       "hostPatterns": ["gemini.google.com", "google.com"],
-      "messageTurnSelector": "user-query, .user-query-container, model-response, .model-response-container, .response-container, [data-role='chat-message']",
-      "userMessageSelector": "user-query, .user-query-container, [data-role='chat-message'][data-author='user']",
-      "assistantMessageSelector": "model-response, .model-response-container, .response-container, [data-role='chat-message'][data-author='assistant']",
+      "messageTurnSelector": "user-query, model-response",
+      "userMessageSelector": "user-query, .user-query-container",
+      "assistantMessageSelector": "model-response, .model-response-container",
       "codeBlockSelector": "code-block pre code, pre code, pre",
       "stripSelectors": ["button", ".code-block-decoration", "mat-icon", "footer", "[role='contentinfo']"],
       "inputSelectors": [
@@ -114,9 +114,9 @@
       "providerId": "deepseek",
       "displayName": "DeepSeek",
       "hostPatterns": ["chat.deepseek.com", "deepseek.com"],
-      "messageTurnSelector": ".fbb737a4, .ds-markdown, .ds-message, [class*='message'], [data-role='chat-message']",
-      "userMessageSelector": ".fbb737a4, .ds-message--user, [data-role='chat-message'][data-author='user']",
-      "assistantMessageSelector": ".ds-markdown, .ds-message--assistant, [data-role='chat-message'][data-author='assistant']",
+      "messageTurnSelector": ".fbb737a4, .ds-markdown, .ds-message--user, .ds-message--assistant",
+      "userMessageSelector": ".fbb737a4, .ds-message--user",
+      "assistantMessageSelector": ".ds-markdown, .ds-message--assistant",
       "codeBlockSelector": ".md-code-block pre, pre code, pre",
       "stripSelectors": ["button", ".md-code-block-banner-wrap", "footer", "[role='contentinfo']"],
       "inputSelectors": [

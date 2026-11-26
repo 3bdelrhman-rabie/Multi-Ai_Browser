@@ -29,8 +29,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Summarize
@@ -39,10 +37,7 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -167,13 +162,26 @@ fun BrowserScreen(
                 BrowserTopAddressBar(
                     activeTab = activeTab,
                     layoutMode = uiState.layoutMode,
+                    isBusy = isBusy,
+                    activeTabCooldownLabel = activeCooldownLabel,
                     onBack = viewModel::goBackInActiveTab,
                     onForward = viewModel::goForwardInActiveTab,
                     onReloadOrStop = viewModel::reloadOrStopActiveTab,
                     onResetHome = viewModel::resetActiveTabToPresetHome,
                     onToggleDesktopMode = viewModel::toggleDesktopModeActiveTab,
                     onToggleLayoutMode = viewModel::toggleNavigationLayout,
-                    onOpenSettings = viewModel::openSettings
+                    onOpenSettings = viewModel::openSettings,
+                    onExtractAndTransfer = viewModel::extractAndTransferActiveTab,
+                    onQuickSummary = viewModel::summarizeChatOnlyActiveTab,
+                    onDownloadMarkdown = viewModel::downloadActiveTabAsMarkdown,
+                    onToggleCooldown = {
+                        if (activeCooldownLabel != null) {
+                            viewModel.clearTabCooldown(activeTab.tabId)
+                        } else {
+                            viewModel.markActiveTabCooldownFiveHours()
+                            nowEpochMs = System.currentTimeMillis()
+                        }
+                    }
                 )
                 TopicSwitcherBar(
                     topics = uiState.topics,
@@ -277,107 +285,6 @@ fun BrowserScreen(
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = 12.dp, vertical = 84.dp)
                     )
-                }
-
-                var isFabMenuExpanded by remember { mutableStateOf(false) }
-
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(
-                            start = 16.dp,
-                            top = 16.dp,
-                            end = 16.dp,
-                            bottom = if (uiState.activeHandoffBanner != null) 156.dp else 84.dp
-                        )
-                ) {
-                    ExtendedFloatingActionButton(
-                        onClick = {
-                            if (!isBusy) {
-                                isFabMenuExpanded = !isFabMenuExpanded
-                            }
-                        },
-                        icon = {
-                            if (isBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.Download,
-                                    contentDescription = null
-                                )
-                            }
-                        },
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = when {
-                                        uiState.isExtracting -> "Extracting..."
-                                        uiState.isCompressing -> "Compressing..."
-                                        uiState.isInjectingHandoff -> "Injecting..."
-                                        else -> "Extract & Transfer"
-                                    }
-                                )
-                                if (!isBusy) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ExpandLess,
-                                        contentDescription = "Choose action",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    )
-
-                    DropdownMenu(
-                        expanded = isFabMenuExpanded,
-                        onDismissRequest = { isFabMenuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Summarize,
-                                    contentDescription = null
-                                )
-                            },
-                            text = { Text("Summarize Chat Only") },
-                            onClick = {
-                                isFabMenuExpanded = false
-                                viewModel.summarizeChatOnlyActiveTab()
-                            }
-                        )
-                        DropdownMenuItem(
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.SwapHoriz,
-                                    contentDescription = null
-                                )
-                            },
-                            text = { Text("Extract & Transfer") },
-                            onClick = {
-                                isFabMenuExpanded = false
-                                viewModel.extractAndTransferActiveTab()
-                            }
-                        )
-                        DropdownMenuItem(
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Description,
-                                    contentDescription = null
-                                )
-                            },
-                            text = { Text("Download Markdown (.md)") },
-                            onClick = {
-                                isFabMenuExpanded = false
-                                viewModel.downloadActiveTabAsMarkdown()
-                            }
-                        )
-                    }
                 }
             }
         }

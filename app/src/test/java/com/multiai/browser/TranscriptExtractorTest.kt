@@ -40,10 +40,11 @@ class TranscriptExtractorTest {
             timestampMs = 1764004484000L
         )
 
-        assertTrue(markdown.contains("## User"))
-        assertTrue(markdown.contains("## Claude"))
+        assertTrue(markdown.contains("> **Note:** Messages are listed in chronological order starting with the user's opening prompt (Turn 1 = User, Turn 2 = AI, etc., unless consecutive messages were sent)."))
+        assertTrue(markdown.contains("### Turn 1"))
+        assertTrue(markdown.contains("### Turn 2"))
         assertTrue(markdown.contains("```kotlin\ndata class Tab(val id: String, val url: String)\n```"))
-        assertTrue(markdown.indexOf("## User") < markdown.indexOf("## Claude"))
+        assertTrue(markdown.indexOf("### Turn 1") < markdown.indexOf("### Turn 2"))
     }
 
     @Test
@@ -170,6 +171,7 @@ class TranscriptExtractorTest {
         assertTrue(script.contains("user-message-bubble-color"))
         assertTrue(script.contains("conversation-turn-"))
         assertTrue(script.contains("isRootContainer"))
+        assertTrue(script.contains("hasMultipleDescendantTurns"))
         assertTrue(script.contains("if (!headingBody)"))
         assertTrue(script.contains(".sr-only"))
     }

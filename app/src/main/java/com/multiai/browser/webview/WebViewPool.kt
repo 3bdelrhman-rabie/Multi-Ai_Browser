@@ -24,11 +24,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.multiai.browser.data.export.TranscriptExporter
 import com.multiai.browser.model.AiPreset
 import com.multiai.browser.scraper.ScraperConfigRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 interface WebViewEventListener {
@@ -93,6 +96,46 @@ class WebViewPool(
         }
     }
 
+    suspend fun getOrCreateAsync(
+        tabId: String,
+        preset: AiPreset,
+        initialUrl: String = preset.homeUrl,
+        isDesktopMode: Boolean = false,
+        switchCookieIsolation: Boolean = true,
+        protectedTabId: String? = null
+    ): WebView = withContext(Dispatchers.Main) {
+        if (instances.isEmpty()) {
+            sessionIsolationManager.tryConfigureProcessDataDirectorySuffix("multiai_pool")
+        }
+        if (switchCookieIsolation) {
+            activateSlotIsolationAsync(tabId, preset)
+        }
+        tabPresets[tabId] = preset
+        tabDesktopModes[tabId] = isDesktopMode
+        if (initialUrl.isNotBlank()) {
+            tabLastKnownUrls.putIfAbsent(tabId, initialUrl)
+        }
+
+        val existing = instances[tabId]
+        if (existing != null) {
+            configureCookies(existing)
+            touchLru(tabId)
+            return@withContext existing
+        }
+
+        evictOldestIfNeeded(incomingTabId = tabId, protectedTabId = protectedTabId)
+
+        val created = createConfiguredWebView(
+            tabId = tabId,
+            preset = preset,
+            initialUrl = initialUrl,
+            isDesktopMode = isDesktopMode
+        )
+        instances[tabId] = created
+        touchLru(tabId)
+        created
+    }
+
     fun getOrCreate(
         tabId: String,
         preset: AiPreset,
@@ -115,6 +158,7 @@ class WebViewPool(
 
         val existing = instances[tabId]
         if (existing != null) {
+            configureCookies(existing)
             touchLru(tabId)
             return existing
         }
@@ -172,6 +216,22 @@ class WebViewPool(
         }
     }
 
+    suspend fun activateSlotIsolationAsync(targetTabId: String, targetPreset: AiPreset) {
+        val prevId = activeSlotId
+        val prevPreset = prevId?.let { tabPresets[it] }
+        val prevDomains = prevPreset?.let { SessionIsolationManager.domainsForPreset(it.homeUrl) }
+            ?: emptyList()
+        val nextDomains = SessionIsolationManager.domainsForPreset(targetPreset.homeUrl)
+
+        sessionIsolationManager.switchActiveAccountSlotAsync(
+            previousTabId = prevId,
+            previousDomains = prevDomains,
+            targetTabId = targetTabId,
+            targetDomains = nextDomains
+        )
+        activeSlotId = targetTabId
+    }
+
     fun activateSlotIsolation(targetTabId: String, targetPreset: AiPreset) {
         val prevId = activeSlotId
         val prevPreset = prevId?.let { tabPresets[it] }
@@ -203,6 +263,9 @@ class WebViewPool(
 
     fun setDarkModeForWebsites(enabled: Boolean) {
         darkModeEnabled = enabled
+        AppCompatDelegate.setDefaultNightMode(
+            if (enabled) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        )
         val themeScript = buildDarkModeInjectionScript(enabled)
         instances.values.forEach { webView ->
             webView.post {
@@ -213,6 +276,9 @@ class WebViewPool(
     }
 
     private fun applyDarkModeSettings(webView: WebView, enabled: Boolean) {
+        AppCompatDelegate.setDefaultNightMode(
+            if (enabled) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        )
         webView.setBackgroundColor(if (enabled) DARK_SURFACE_COLOR else Color.WHITE)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, enabled)
@@ -415,6 +481,7 @@ class WebViewPool(
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(webView, true)
+            flush()
         }
     }
 
@@ -706,6 +773,7 @@ class WebViewPool(
                           root.classList.add('dark');
                           root.classList.remove('light');
                           root.setAttribute('data-theme', 'dark');
+                          root.setAttribute('data-mode', 'dark');
                           root.style.colorScheme = 'dark';
                         }
                         if (window.localStorage) {
@@ -732,6 +800,9 @@ class WebViewPool(
                           root.style.colorScheme = '';
                           if (root.getAttribute('data-theme') === 'dark') {
                             root.removeAttribute('data-theme');
+                          }
+                          if (root.getAttribute('data-mode') === 'dark') {
+                            root.removeAttribute('data-mode');
                           }
                         }
                       } catch (_) {}

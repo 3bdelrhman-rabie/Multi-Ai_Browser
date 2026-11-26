@@ -4,6 +4,7 @@ package com.multiai.browser.ui.components
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,9 +23,11 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -32,7 +35,12 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Summarize
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
@@ -49,6 +57,10 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -68,6 +80,8 @@ import java.net.URI
 fun BrowserTopAddressBar(
     activeTab: TabUiState,
     layoutMode: NavigationLayoutMode,
+    isBusy: Boolean = false,
+    activeTabCooldownLabel: String? = null,
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
@@ -75,8 +89,13 @@ fun BrowserTopAddressBar(
     onToggleDesktopMode: () -> Unit,
     onToggleLayoutMode: () -> Unit,
     onOpenSettings: () -> Unit,
+    onExtractAndTransfer: () -> Unit = {},
+    onQuickSummary: () -> Unit = {},
+    onDownloadMarkdown: () -> Unit = {},
+    onToggleCooldown: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    var isOverflowMenuExpanded by remember { mutableStateOf(false) }
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surface
@@ -193,6 +212,96 @@ fun BrowserTopAddressBar(
                         imageVector = Icons.Rounded.Settings,
                         contentDescription = "Compression settings"
                     )
+                }
+
+                Box {
+                    IconButton(onClick = { isOverflowMenuExpanded = true }) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "More chat actions"
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = isOverflowMenuExpanded,
+                        onDismissRequest = { isOverflowMenuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            enabled = !isBusy,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Extract & Transfer to Another AI") },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onExtractAndTransfer()
+                            }
+                        )
+                        DropdownMenuItem(
+                            enabled = !isBusy,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Summarize,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Quick Summary (Current Chat)") },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onQuickSummary()
+                            }
+                        )
+                        DropdownMenuItem(
+                            enabled = !isBusy,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Download Chat as Markdown (.md)") },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onDownloadMarkdown()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    tint = if (activeTabCooldownLabel != null) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            },
+                            text = {
+                                Text(
+                                    if (activeTabCooldownLabel != null) {
+                                        "Mark Account Cooldown (5h) · Active ($activeTabCooldownLabel)"
+                                    } else {
+                                        "Mark Account Cooldown (5h)"
+                                    }
+                                )
+                            },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onToggleCooldown()
+                            }
+                        )
+                    }
                 }
             }
 
