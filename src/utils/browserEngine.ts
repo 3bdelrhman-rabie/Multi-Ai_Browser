@@ -151,6 +151,8 @@ export interface TabSession {
   cooldownUntilEpochMs: number | null;
   connectionError: WebViewErrorState | null;
   scrollY: number;
+  liveContextCharCount: number;
+  restorableDraftText: string | null;
 }
 
 export const MAX_ACTIVE_WEBVIEWS = 2;
@@ -295,6 +297,8 @@ export function createTabSession(
     cooldownUntilEpochMs: null,
     connectionError: null,
     scrollY: 0,
+    liveContextCharCount: 0,
+    restorableDraftText: null,
   };
 }
 
@@ -364,10 +368,13 @@ function applyLruActivation(
   const nextTabs: Record<string, TabSession> = { ...tabs };
   const wasInitialized = target.isInitialized;
   if (!wasInitialized) {
+    const recoveredDraft =
+      !target.draftPrompt.trim() ? loadUnsentDraftBackup(targetTabId) : null;
     nextTabs[targetTabId] = {
       ...target,
       isInitialized: true,
       mountCount: target.mountCount + 1,
+      restorableDraftText: recoveredDraft ?? target.restorableDraftText ?? null,
     };
   }
 
@@ -474,6 +481,17 @@ export function parsePersistedBrowserSession(rawJson: string): BrowserState | nu
             ? rawTab.cooldownUntilEpochMs
             : null,
         connectionError: null,
+        liveContextCharCount: Array.isArray(rawTab.messages)
+          ? rawTab.messages.reduce(
+              (sum, m) =>
+                sum +
+                (m.text?.length ?? 0) +
+                (m.codeBlocks?.reduce((c, b) => c + (b.code?.length ?? 0), 0) ?? 0),
+              0
+            )
+          : 0,
+        restorableDraftText:
+          !(rawTab.draftPrompt ?? '').trim() ? loadUnsentDraftBackup(tabId) : null,
       };
     }
 
@@ -649,6 +667,8 @@ export function createTopicWorkspace(
       activeChainId: null,
       nextHopNumber: 1,
       previousHandoffBrief: null,
+      liveContextCharCount: 0,
+      restorableDraftText: null,
     },
   };
 
@@ -946,6 +966,85 @@ export function updateWebViewConfig(
   };
 }
 
+export function getDraftBackupStorageKey(tabId: string): string {
+  return `__multiai_draft_backup_${tabId}`;
+}
+
+export function saveUnsentDraftBackup(tabId: string, draftPrompt: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const key = getDraftBackupStorageKey(tabId);
+    if (draftPrompt.trim().length > 0) {
+      window.localStorage.setItem(key, draftPrompt);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadUnsentDraftBackup(tabId: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(getDraftBackupStorageKey(tabId));
+    return raw && raw.trim().length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearUnsentDraftBackup(tabId: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(getDraftBackupStorageKey(tabId));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getLiveContextUsage(
+  charCount: number,
+  thresholdChars: number = 25_000
+): { label: string; isAmberWarning: boolean; ratio: number } {
+  const safeChars = Math.max(0, Math.round(charCount));
+  const safeThreshold = Math.max(1_000, Math.round(thresholdChars));
+  const ratio = safeChars / safeThreshold;
+  return {
+    label: `${Math.floor(safeChars / 1_000)}k / ${Math.floor(safeThreshold / 1_000)}k`,
+    isAmberWarning: ratio >= 0.75,
+    ratio,
+  };
+}
+
+export function computeTabChatCharacterCount(tab: TabSession): number {
+  return tab.messages.reduce(
+    (sum, m) =>
+      sum + m.text.length + (m.codeBlocks?.reduce((c, b) => c + b.code.length, 0) ?? 0),
+    0
+  );
+}
+
+export function findNextAvailableSameProviderSlot(
+  state: BrowserState,
+  sourceTabId: string,
+  nowMs: number = Date.now()
+): TabSession | null {
+  const sourceTab = state.tabs[sourceTabId];
+  if (!sourceTab) return null;
+  for (const candidateId of state.tabOrder) {
+    if (candidateId === sourceTabId) continue;
+    const candidate = state.tabs[candidateId];
+    if (!candidate) continue;
+    if (candidate.presetId !== sourceTab.presetId) continue;
+    if (candidate.cooldownUntilEpochMs && candidate.cooldownUntilEpochMs > nowMs) {
+      continue;
+    }
+    return candidate;
+  }
+  return null;
+}
+
 export function updateTabDraft(
   state: BrowserState,
   tabId: string,
@@ -953,6 +1052,7 @@ export function updateTabDraft(
 ): BrowserState {
   const tab = state.tabs[tabId];
   if (!tab) return state;
+  saveUnsentDraftBackup(tabId, draftPrompt);
   return {
     ...state,
     tabs: {
@@ -960,6 +1060,66 @@ export function updateTabDraft(
       [tabId]: {
         ...tab,
         draftPrompt,
+      },
+    },
+  };
+}
+
+export function restoreTabDraft(
+  state: BrowserState,
+  tabId: string
+): BrowserState {
+  const tab = state.tabs[tabId];
+  if (!tab || !tab.restorableDraftText) return state;
+  saveUnsentDraftBackup(tabId, tab.restorableDraftText);
+  return {
+    ...state,
+    tabs: {
+      ...state.tabs,
+      [tabId]: {
+        ...tab,
+        draftPrompt: tab.restorableDraftText,
+        restorableDraftText: null,
+      },
+    },
+  };
+}
+
+export function dismissTabDraftBackup(
+  state: BrowserState,
+  tabId: string
+): BrowserState {
+  const tab = state.tabs[tabId];
+  if (!tab) return state;
+  clearUnsentDraftBackup(tabId);
+  return {
+    ...state,
+    tabs: {
+      ...state.tabs,
+      [tabId]: {
+        ...tab,
+        restorableDraftText: null,
+      },
+    },
+  };
+}
+
+export function updateTabLiveContextCharCount(
+  state: BrowserState,
+  tabId: string,
+  charCount: number
+): BrowserState {
+  const tab = state.tabs[tabId];
+  if (!tab) return state;
+  const normalized = Math.max(0, Math.round(charCount));
+  if (tab.liveContextCharCount === normalized) return state;
+  return {
+    ...state,
+    tabs: {
+      ...state.tabs,
+      [tabId]: {
+        ...tab,
+        liveContextCharCount: normalized,
       },
     },
   };
@@ -1054,6 +1214,10 @@ export function goForwardTab(state: BrowserState, tabId: string): BrowserState {
 export function reloadTab(state: BrowserState, tabId: string): BrowserState {
   const tab = state.tabs[tabId];
   if (!tab) return state;
+  const draftToSave = tab.draftPrompt.trim() ? tab.draftPrompt : loadUnsentDraftBackup(tabId);
+  if (draftToSave) {
+    saveUnsentDraftBackup(tabId, draftToSave);
+  }
   return {
     ...state,
     tabs: {
@@ -1061,6 +1225,8 @@ export function reloadTab(state: BrowserState, tabId: string): BrowserState {
       [tabId]: {
         ...tab,
         reloadCount: tab.reloadCount + 1,
+        draftPrompt: '',
+        restorableDraftText: draftToSave,
         oauthError: null,
         connectionError: null,
       },
@@ -1152,6 +1318,8 @@ export function sendTabMessage(
       ? [...tab.history.slice(0, tab.historyIndex + 1), chatSlugUrl]
       : tab.history;
 
+  const nextMessages = [...tab.messages, userMsg, assistantMsg];
+  clearUnsentDraftBackup(tabId);
   return {
     ...state,
     tabs: {
@@ -1159,8 +1327,14 @@ export function sendTabMessage(
       [tabId]: {
         ...tab,
         draftPrompt: '',
+        restorableDraftText: null,
         attachedFileName: null,
-        messages: [...tab.messages, userMsg, assistantMsg],
+        messages: nextMessages,
+        liveContextCharCount: nextMessages.reduce(
+          (sum, m) =>
+            sum + m.text.length + (m.codeBlocks?.reduce((c, b) => c + b.code.length, 0) ?? 0),
+          0
+        ),
         history: nextHistory,
         historyIndex: nextHistory.length - 1,
         title: `${tab.customLabel} · Active Chat`,
@@ -1196,6 +1370,7 @@ export function startFreshChatTab(
   if (!tab) return state;
   const preset = getPreset(tab.presetId);
   const nextHistory = [...tab.history.slice(0, tab.historyIndex + 1), preset.freshChatUrl];
+  clearUnsentDraftBackup(tabId);
   return {
     ...state,
     activeTabId: tabId,
@@ -1210,6 +1385,8 @@ export function startFreshChatTab(
         title: `${tab.customLabel} · New Chat`,
         messages: [],
         draftPrompt: '',
+        restorableDraftText: null,
+        liveContextCharCount: 0,
         attachedFileName: null,
         oauthError: null,
       },
@@ -1334,13 +1511,19 @@ export function injectSimulatedLongChatMessages(
     codeBlocks: [{ language: 'kotlin', code: repeatedCode }],
   };
 
+  const nextMessages = [...tab.messages, userMsg, assistantMsg];
   return {
     ...state,
     tabs: {
       ...state.tabs,
       [tabId]: {
         ...tab,
-        messages: [...tab.messages, userMsg, assistantMsg],
+        messages: nextMessages,
+        liveContextCharCount: nextMessages.reduce(
+          (sum, m) =>
+            sum + m.text.length + (m.codeBlocks?.reduce((c, b) => c + b.code.length, 0) ?? 0),
+          0
+        ),
         title: `${tab.customLabel} · Long Session`,
       },
     },

@@ -34,12 +34,26 @@ object HandoffInjector {
         return rawTranscriptCharCount in 1 until RAW_MD_AUTO_SUGGEST_CHAR_LIMIT
     }
 
+    private val MARKDOWN_LINK_REGEX = Regex("\\[([^\\]]+)]\\((?:https?|content)://[^)\\s]+\\)")
+    private val RAW_EXTERNAL_URL_REGEX = Regex("(?:https?|content)://[^\\s)>\"'`]+")
+
+    fun stripExternalLinks(text: String): String {
+        return text
+            .replace(MARKDOWN_LINK_REGEX) { match -> match.groupValues[1] }
+            .replace(RAW_EXTERNAL_URL_REGEX, "")
+            .replace(Regex("\\(\\s*\\)"), "")
+            .replace(Regex("[ \\t]{2,}"), " ")
+            .replace(Regex(" \\n"), "\n")
+            .trim()
+    }
+
     fun buildTransferPrompt(
         handoffBriefContent: String,
         sourceProviderLabel: String,
         rawTranscriptFileName: String,
         attachRawMd: Boolean = false
     ): String {
+        val cleanBrief = stripExternalLinks(handoffBriefContent)
         return buildString {
             appendLine("I am continuing an engineering conversation transferred from $sourceProviderLabel because the session hit a usage limit or required cross-model handoff.")
             if (attachRawMd) {
@@ -48,7 +62,7 @@ object HandoffInjector {
                 appendLine("Below is the Self-Sufficient State Snapshot handoff brief (Brief-Only Mode to preserve your quota; raw `.md` omitted because active code, file paths, schemas, and constraints are preserved verbatim). Review all 5 sections and await my next instruction:")
             }
             appendLine()
-            append(handoffBriefContent.trim())
+            append(cleanBrief)
         }.trimEnd()
     }
 

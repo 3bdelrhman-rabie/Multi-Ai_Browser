@@ -214,6 +214,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(savedTranscriptCount = count) }
             }
             .launchIn(viewModelScope)
+
+        transcriptDao.observeAll()
+            .onEach { entities ->
+                _uiState.update { it.copy(savedTranscripts = entities) }
+            }
+            .launchIn(viewModelScope)
     }
 
     fun selectTab(tabId: String) {
@@ -282,7 +288,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 currentUrl = resolvedSlot.preset.homeUrl,
                 activeChainId = null,
                 nextHopNumber = 1,
-                previousHandoffBrief = null
+                previousHandoffBrief = null,
+                liveContextCharCount = 0,
+                restorableDraftText = null
             )
             state.copy(
                 showNewTopicDialog = false,
@@ -585,7 +593,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         lastThresholdAlertCharCountByTab.remove(active.tabId)
         _uiState.update { state ->
             val current = state.tabs[active.tabId] ?: return@update state
-            state.copy(tabs = state.tabs + (active.tabId to current.copy(connectionError = null)))
+            state.copy(
+                tabs = state.tabs + (
+                    active.tabId to current.copy(
+                        connectionError = null,
+                        liveContextCharCount = 0
+                    )
+                )
+            )
         }
         webViewPool.loadHome(active.tabId, active.preset)
     }
@@ -616,12 +631,175 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         runExtractAndCompress(targetTabId = alertTabId ?: _uiState.value.activeTabId, openTargetPicker = true)
     }
 
+    fun findAvailableSameProviderSlot(
+        sourceTabId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): TabUiState? {
+        val state = _uiState.value
+        val sourceTab = state.tabs[sourceTabId] ?: return null
+        return state.orderedTabs.firstOrNull { tab ->
+            tab.tabId != sourceTabId &&
+                tab.preset == sourceTab.preset &&
+                (tab.cooldownUntilEpochMs == null || tab.cooldownUntilEpochMs <= nowMs)
+        }
+    }
+
+    fun continueInNextSameProviderAccountOrPicker(sourceTabId: String = _uiState.value.activeTabId) {
+        _uiState.update { it.copy(quotaAlert = null, longChatAlert = null) }
+        val autoEnabled = settingsRepository.getCurrent().autoContinueSameProvider
+        val nextSlot = if (autoEnabled) findAvailableSameProviderSlot(sourceTabId) else null
+        if (nextSlot != null) {
+            runExtractAndCompress(
+                targetTabId = sourceTabId,
+                openTargetPicker = false,
+                autoTargetTabId = nextSlot.tabId,
+                autoSend = true
+            )
+        } else {
+            runExtractAndCompress(
+                targetTabId = sourceTabId,
+                openTargetPicker = true
+            )
+        }
+    }
+
     fun summarizeChatOnlyActiveTab() {
         runExtractAndCompress(targetTabId = _uiState.value.activeTabId, openTargetPicker = false)
     }
 
     fun extractAndTransferActiveTab() {
         runExtractAndCompress(targetTabId = _uiState.value.activeTabId, openTargetPicker = true)
+    }
+
+    fun openSavedBriefsArchive() {
+        _uiState.update { it.copy(showSavedBriefsArchive = true) }
+    }
+
+    fun dismissSavedBriefsArchive() {
+        _uiState.update { it.copy(showSavedBriefsArchive = false) }
+    }
+
+    fun reinjectSavedTranscriptIntoActiveTab(transcript: ChatTranscriptEntity) {
+        val activeTab = _uiState.value.activeTab
+        val brief = transcript.handoffBriefContent?.takeIf { it.isNotBlank() } ?: transcript.markdownContent
+        val rawFileName = File(transcript.rawTranscriptPath).name.ifBlank { "transcript.md" }
+        val profile = scraperConfigRepository.getProfile(
+            providerId = activeTab.preset.id,
+            currentUrl = activeTab.currentUrl
+        )
+        val promptText = HandoffInjector.buildTransferPrompt(
+            handoffBriefContent = brief,
+            sourceProviderLabel = transcript.providerLabel,
+            rawTranscriptFileName = rawFileName,
+            attachRawMd = false
+        )
+        val injectScript = HandoffInjector.buildInjectPromptScript(profile, promptText)
+        _uiState.update { it.copy(showSavedBriefsArchive = false) }
+        viewModelScope.launch {
+            ensureTabInitializedAsync(activeTab.tabId)
+            val rawResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, injectScript)
+            val parsed = HandoffInjector.parseInjectionResult(rawResult)
+            _snackbarEvents.tryEmit(
+                if (parsed.injected) {
+                    "Re-injected Hop #${transcript.hopNumber} brief into ${activeTab.customLabel}"
+                } else {
+                    "Could not locate prompt box in ${activeTab.customLabel} (${parsed.reason ?: "focus input"})"
+                }
+            )
+        }
+    }
+
+    fun copySavedBrief(transcript: ChatTranscriptEntity) {
+        val text = transcript.handoffBriefContent?.takeIf { it.isNotBlank() } ?: transcript.markdownContent
+        val app = getApplication<Application>()
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Saved Brief (${transcript.providerLabel})", text))
+        _snackbarEvents.tryEmit("Copied saved brief (${transcript.providerLabel})")
+    }
+
+    fun exportOrShareSavedTranscript(transcript: ChatTranscriptEntity) {
+        val suggestedName = transcriptExporter.buildChatMarkdownFileName(
+            providerName = transcript.providerLabel,
+            timestampMs = transcript.createdAtEpochMs
+        )
+        val launcher = launchCreateMarkdownDocument
+        if (launcher != null) {
+            launcher.invoke(suggestedName, transcript.markdownContent)
+            return
+        }
+        val contentUri = getShareableRawMdUri(transcript.rawTranscriptPath)
+        if (contentUri != null) {
+            val app = getApplication<Application>()
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/markdown"
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                putExtra(Intent.EXTRA_SUBJECT, suggestedName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(shareIntent, "Share $suggestedName").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(chooser)
+        } else {
+            _snackbarEvents.tryEmit("Raw transcript file not available on disk")
+        }
+    }
+
+    fun copyActiveChatUrl() {
+        val activeUrl = _uiState.value.activeTab.currentUrl
+        val app = getApplication<Application>()
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("AI Chat URL", activeUrl))
+        _snackbarEvents.tryEmit("Copied chat URL")
+    }
+
+    fun openActiveChatInExternalBrowser() {
+        val activeUrl = _uiState.value.activeTab.currentUrl
+        val app = getApplication<Application>()
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(activeUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(intent)
+        } catch (e: Exception) {
+            _snackbarEvents.tryEmit("Could not open external browser: ${e.localizedMessage ?: "No browser found"}")
+        }
+    }
+
+    fun restoreUnsentDraftActiveTab() {
+        val activeTab = _uiState.value.activeTab
+        val draftText = activeTab.restorableDraftText?.takeIf { it.isNotBlank() } ?: return
+        val profile = scraperConfigRepository.getProfile(
+            providerId = activeTab.preset.id,
+            currentUrl = activeTab.currentUrl
+        )
+        val injectScript = HandoffInjector.buildInjectPromptScript(profile, draftText)
+        _uiState.update { state ->
+            val current = state.tabs[activeTab.tabId] ?: return@update state
+            state.copy(tabs = state.tabs + (activeTab.tabId to current.copy(restorableDraftText = null)))
+        }
+        viewModelScope.launch {
+            val rawResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, injectScript)
+            val parsed = HandoffInjector.parseInjectionResult(rawResult)
+            _snackbarEvents.tryEmit(
+                if (parsed.injected) "Restored unsent draft" else "Draft copied back (focus input box)"
+            )
+        }
+    }
+
+    fun dismissUnsentDraftPill() {
+        val activeTab = _uiState.value.activeTab
+        _uiState.update { state ->
+            val current = state.tabs[activeTab.tabId] ?: return@update state
+            state.copy(tabs = state.tabs + (activeTab.tabId to current.copy(restorableDraftText = null)))
+        }
+        viewModelScope.launch {
+            webViewPool.evaluateJavascriptAsync(
+                activeTab.tabId,
+                WebViewPool.buildClearDraftBackupScript(activeTab.tabId)
+            )
+        }
     }
 
     fun scrollActiveInputIntoView() {
@@ -784,7 +962,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun transferHandoffToTarget(
         targetTabId: String,
         startFreshChat: Boolean,
-        attachRawMd: Boolean = false
+        attachRawMd: Boolean = false,
+        autoSend: Boolean = false
     ) {
         val handoff = _uiState.value.latestHandoffReady ?: return
         val targetTab = _uiState.value.tabs[targetTabId] ?: return
@@ -798,7 +977,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 currentUrl = targetUrl,
                 activeChainId = handoff.chainId,
                 nextHopNumber = handoff.hopNumber + 1,
-                previousHandoffBrief = handoff.handoffBriefContent
+                previousHandoffBrief = handoff.handoffBriefContent,
+                liveContextCharCount = if (startFreshChat) 0 else targetTab.liveContextCharCount,
+                restorableDraftText = if (startFreshChat) null else targetTab.restorableDraftText
             )
             val updatedTopics = state.topics.map { topic ->
                 if (topic.topicId == state.activeTopicId) {
@@ -905,6 +1086,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
+            var autoSendClicked = false
+            if (injectResult.injected && autoSend) {
+                delay(180L)
+                val submitEval = webViewPool.evaluateJavascriptAsync(
+                    targetTabId,
+                    CompressionService.buildClickSubmitScript(profile)
+                )
+                autoSendClicked = submitEval?.let {
+                    parseEvalJsonObject(it)?.optBoolean("clicked", false)
+                } == true
+            }
+
             _uiState.update {
                 it.copy(
                     isInjectingHandoff = false,
@@ -924,6 +1117,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             if (injectResult.injected) {
                 _snackbarEvents.tryEmit(
                     when {
+                        autoSend && autoSendClicked ->
+                            "Auto-continued Hop #${handoff.hopNumber + 1} on ${targetTab.customLabel} and clicked Send."
+                        autoSend ->
+                            "Injected Hop #${handoff.hopNumber + 1} into ${targetTab.customLabel}. Tap Send."
                         attachRawMd && fileAttachedViaDom ->
                             "Brief + $rawFileName injected into ${targetTab.customLabel} (Hop #${handoff.hopNumber + 1}). Tap Send."
                         attachRawMd ->
@@ -1108,17 +1305,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         profile: com.multiai.browser.scraper.ScraperProfile,
         timestampMs: Long
     ) = withContext(Dispatchers.Main) {
-        webViewPool.evaluateJavascriptAsync(tabId, TranscriptExtractor.buildScrollUpHydrationScript(18_000L))
-        val statusScript = TranscriptExtractor.buildHydrationStatusScript()
-        withTimeoutOrNull(18_500L) {
-            while (true) {
-                delay(250L)
-                val statusRaw = webViewPool.evaluateJavascriptAsync(tabId, statusScript)
-                val done = statusRaw?.let { parseEvalJsonObject(it)?.optBoolean("done", true) } ?: true
-                if (done) return@withTimeoutOrNull true
+        val startEval = webViewPool.evaluateJavascriptAsync(
+            tabId,
+            TranscriptExtractor.buildScrollUpHydrationScript(18_000L)
+        )
+        val fastExit = startEval?.let { parseEvalJsonObject(it)?.optBoolean("immediate", false) } == true
+        if (!fastExit) {
+            val statusScript = TranscriptExtractor.buildHydrationStatusScript()
+            withTimeoutOrNull(18_500L) {
+                while (true) {
+                    delay(100L)
+                    val statusRaw = webViewPool.evaluateJavascriptAsync(tabId, statusScript)
+                    val done = statusRaw?.let { parseEvalJsonObject(it)?.optBoolean("done", true) } ?: true
+                    if (done) return@withTimeoutOrNull true
+                }
+                @Suppress("UNREACHABLE_CODE")
+                true
             }
-            @Suppress("UNREACHABLE_CODE")
-            true
         }
         val rawJsonResult = webViewPool.evaluateJavascriptAsync(
             tabId,
@@ -1136,7 +1339,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun runExtractAndCompress(targetTabId: String, openTargetPicker: Boolean) {
+    private fun runExtractAndCompress(
+        targetTabId: String,
+        openTargetPicker: Boolean,
+        autoTargetTabId: String? = null,
+        autoSend: Boolean = false
+    ) {
         val targetTab = _uiState.value.tabs[targetTabId] ?: _uiState.value.activeTab
         if (_uiState.value.isExtracting || _uiState.value.isCompressing) return
 
@@ -1270,7 +1478,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         hopNumber = hopNumber,
                         timestampMs = timestampMs
                     )
-                    if (openTargetPicker) {
+                    if (autoTargetTabId != null) {
+                        _uiState.update {
+                            it.copy(
+                                latestHandoffReady = event,
+                                showTargetPicker = false
+                            )
+                        }
+                        _handoffReadyEvents.tryEmit(event)
+                        transferHandoffToTarget(
+                            targetTabId = autoTargetTabId,
+                            startFreshChat = true,
+                            attachRawMd = false,
+                            autoSend = autoSend
+                        )
+                    } else if (openTargetPicker) {
                         _uiState.update {
                             it.copy(
                                 latestHandoffReady = event,
@@ -1535,18 +1757,51 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 state.tabs
             }
-            state.copy(
-                tabs = updatedTabs,
-                quotaAlert = QuotaAlertState(
-                    tabId = tabId,
-                    providerId = tab.preset.id,
-                    providerLabel = tab.customLabel,
-                    reason = reason,
-                    detectedAtEpochMs = now
-                )
-            )
+            state.copy(tabs = updatedTabs)
         }
         schedulePersistSession()
+
+        val autoEnabled = settingsRepository.getCurrent().autoContinueSameProvider
+        val nextSameProvider = if (autoEnabled) findAvailableSameProviderSlot(tabId, now) else null
+        if (nextSameProvider != null) {
+            _snackbarEvents.tryEmit(
+                "Quota limit reached on ${tab.customLabel} — rotating to ${nextSameProvider.customLabel}..."
+            )
+            continueInNextSameProviderAccountOrPicker(tabId)
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    quotaAlert = QuotaAlertState(
+                        tabId = tabId,
+                        providerId = tab.preset.id,
+                        providerLabel = tab.customLabel,
+                        reason = reason,
+                        detectedAtEpochMs = now
+                    )
+                )
+            }
+        }
+    }
+
+    override fun onChatLengthUpdated(tabId: String, charCount: Int) {
+        _uiState.update { state ->
+            val current = state.tabs[tabId] ?: return@update state
+            if (current.liveContextCharCount == charCount) return@update state
+            state.copy(
+                tabs = state.tabs + (tabId to current.copy(liveContextCharCount = charCount))
+            )
+        }
+    }
+
+    override fun onDraftBackupAvailable(tabId: String, draftText: String?) {
+        val normalized = draftText?.takeIf { it.isNotBlank() }
+        _uiState.update { state ->
+            val current = state.tabs[tabId] ?: return@update state
+            if (current.restorableDraftText == normalized) return@update state
+            state.copy(
+                tabs = state.tabs + (tabId to current.copy(restorableDraftText = normalized))
+            )
+        }
     }
 
     override fun onLongChatThresholdExceeded(tabId: String, charCount: Int) {

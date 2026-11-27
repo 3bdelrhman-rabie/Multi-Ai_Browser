@@ -14,7 +14,8 @@ import org.json.JSONObject
  */
 class QuotaDetectorBridge(
     private val onDetected: (providerId: String, reason: String) -> Unit,
-    private val onLongChatThreshold: (providerId: String, charCount: Int) -> Unit = { _, _ -> }
+    private val onLongChatThreshold: (providerId: String, charCount: Int) -> Unit = { _, _ -> },
+    private val onChatLengthUpdated: (providerId: String, charCount: Int) -> Unit = { _, _ -> }
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -29,6 +30,13 @@ class QuotaDetectorBridge(
     fun onLongChatThresholdExceeded(providerId: String, charCount: Int) {
         mainHandler.post {
             onLongChatThreshold(providerId, charCount)
+        }
+    }
+
+    @JavascriptInterface
+    fun onChatLengthUpdated(providerId: String, charCount: Int) {
+        mainHandler.post {
+            onChatLengthUpdated(providerId, charCount)
         }
     }
 
@@ -72,12 +80,17 @@ class QuotaDetectorBridge(
                     if (prevState && prevState.charTimer) {
                       clearTimeout(prevState.charTimer);
                     }
+                    if (prevState && prevState.pollTimer) {
+                      clearInterval(prevState.pollTimer);
+                    }
 
                     var lastTriggeredAt = (prevState && prevState.lastTriggeredAt) || 0;
                     var lastCharThresholdAt = (prevState && prevState.lastCharThresholdAt) || 0;
                     var lastAlertedCharCount = (prevState && prevState.lastAlertedCharCount) || 0;
+                    var lastReportedLiveChars = -1;
                     var timer = null;
                     var charTimer = null;
+                    var pollTimer = null;
 
                     function isIgnoredChatOrEditorNode(el) {
                       if (!el || el.nodeType !== 1) return false;
@@ -184,13 +197,22 @@ class QuotaDetectorBridge(
                       return totalChars;
                     }
 
+                    function reportLiveContextChars(charCount) {
+                      if (charCount === lastReportedLiveChars) return;
+                      lastReportedLiveChars = charCount;
+                      if (window.${BRIDGE_NAME} && typeof window.${BRIDGE_NAME}.onChatLengthUpdated === 'function') {
+                        window.${BRIDGE_NAME}.onChatLengthUpdated(cfg.providerId, charCount);
+                      }
+                    }
+
                     function checkLongChatThreshold() {
+                      var charCount = measureScrapedChatCharacters();
+                      reportLiveContextChars(charCount);
                       if (window.__multiAiThresholdSuppressed) return;
                       var threshold = cfg.longChatThresholdChars || 25000;
                       var cooldown = Math.max(cfg.cooldownMs || 30000, 60000);
                       var now = Date.now();
                       if (now - lastCharThresholdAt < cooldown) return;
-                      var charCount = measureScrapedChatCharacters();
                       var requiredChars = lastAlertedCharCount > 0 ? (lastAlertedCharCount + 25000) : threshold;
                       if (charCount >= requiredChars) {
                         lastCharThresholdAt = now;
@@ -265,10 +287,15 @@ class QuotaDetectorBridge(
                       });
                     }
 
+                    pollTimer = setInterval(function() {
+                      reportLiveContextChars(measureScrapedChatCharacters());
+                    }, 2500);
+
                     window[stateKey] = {
                       observer: observer,
                       timer: timer,
                       charTimer: charTimer,
+                      pollTimer: pollTimer,
                       lastTriggeredAt: lastTriggeredAt,
                       lastCharThresholdAt: lastCharThresholdAt,
                       lastAlertedCharCount: lastAlertedCharCount

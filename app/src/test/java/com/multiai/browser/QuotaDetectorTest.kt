@@ -33,6 +33,8 @@ class QuotaDetectorTest {
         assertTrue(script.contains(QuotaDetectorBridge.BRIDGE_NAME))
         assertTrue(script.contains("onQuotaLimitDetected"))
         assertTrue(script.contains("onLongChatThresholdExceeded"))
+        assertTrue(script.contains("onChatLengthUpdated"))
+        assertTrue(script.contains("reportLiveContextChars"))
         assertTrue(script.contains("longChatThresholdChars"))
         assertTrue(script.contains("measureScrapedChatCharacters"))
         assertTrue(script.contains("MutationObserver"))

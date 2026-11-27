@@ -65,7 +65,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Unobstructed WebView Scaffold with WindowInsets/imePadding keyboard handling, top-bar 3-dot menu wiring, TopicSwitcherBar, and Target AI Picker.',
+    summary: 'Unobstructed WebView Scaffold with WindowInsets/imePadding keyboard handling, floating Restore Unsent Draft pill, Saved Briefs & History dialog, Continue in Next Account sheets, and Target AI Picker.',
     content: browserScreenKt,
   },
   {
@@ -73,7 +73,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings with Dark Mode for Websites, Operit Smart Local default, Quick Provider Presets (Pollinations AI, NVIDIA NIM, OpenRouter, Local Proxy), and live scraper_profiles.json editor.',
+    summary: 'Material 3 settings with Dark Mode for Websites, Auto-Continue Same-Provider Account (#1 -> #2) toggle, Operit Smart Local default, Quick Provider Presets, and live scraper_profiles.json editor.',
     content: settingsScreenKt,
   },
   {
@@ -89,7 +89,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserBars.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Status-bar-padded Top Address Bar with 3-dot MoreVert overflow menu (Extract & Transfer, Quick Summary, Download .md, Mark Cooldown), TopicSwitcherBar, and cooldown badges.',
+    summary: 'Status-bar-padded Top Address Bar with 3-dot MoreVert menu (Saved Briefs & History, Copy Chat URL, Open in External Browser, Extract & Transfer, Quick Summary, Download .md, Cooldown), live context badge (0k/25k), and TopicSwitcherBar.',
     content: browserBarsKt,
   },
   {
@@ -105,7 +105,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool with hardware layer acceleration, FORCE_DARK + ALGORITHMIC_DARKENING, CookieManager flush on loadUrl/loadHome, async cookie swaps, and Downloads.',
+    summary: '2-slot LRU WebView pool with DraftBackupBridge crash/reload protection, hardware layer acceleration, FORCE_DARK + ALGORITHMIC_DARKENING, CookieManager flush, async cookie swaps, and Downloads.',
     content: webViewPoolKt,
   },
   {
@@ -121,7 +121,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'QuotaDetectorBridge.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '@JavascriptInterface bridge & debounced MutationObserver with +25,000 char increment gating and __multiAiThresholdSuppressed suppression during compression.',
+    summary: '@JavascriptInterface bridge & debounced MutationObserver with passive onChatLengthUpdated telemetry, +25,000 char increment gating, and __multiAiThresholdSuppressed suppression.',
     content: quotaDetectorBridgeKt,
   },
   {
@@ -145,7 +145,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'DOM scraper with MutationObserver & spinner-aware deep-scroll hydration (25 cycles / 18s max), individual turn bubble extraction, and chronological ### Turn 1..N Markdown.',
+    summary: 'DOM scraper with <500ms short-chat fast-exit + 18s MutationObserver deep-scroll hydration, individual turn bubble extraction, and chronological ### Turn 1..N Markdown.',
     content: transcriptExtractorKt,
   },
   {
@@ -153,7 +153,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Operit-Style Two-Tier Context Compactor (rolling verified state + verbatim last-6-turns tail) with CookieJar.NO_COOKIES and zero WebView cookie interference.',
+    summary: 'Operit-Style Two-Tier Context Compactor (rolling verified state + verbatim last-6-turns tail) with auto-Send DOM trigger and CookieJar.NO_COOKIES.',
     content: compressionServiceKt,
   },
   {
@@ -161,7 +161,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'HandoffInjector.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Quota-aware transfer prompt builder, input readiness poller, DOM injector, and File/DataTransfer ClipboardEvent paste + input[type=file] .md attachment injector.',
+    summary: 'Link-free transfer prompt builder (stripExternalLinks), input readiness poller, DOM injector, and File/DataTransfer ClipboardEvent paste + input[type=file] .md attachment.',
     content: handoffInjectorKt,
   },
   {
@@ -169,7 +169,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Topic Workspaces, 18s deep-scroll hydrated scraping, cookie-free Operit compaction, threshold suppression, DataTransfer .md injection, and SAF exports.',
+    summary: 'Orchestrates strict same-provider #1 -> #2 auto-rotation + auto-Send, Saved Briefs archive actions, draft backup restore, live context badge telemetry, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -177,7 +177,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'AiTab.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'AiPreset, TopicWorkspaceUiState, TabUiState (cooldownUntilEpochMs & WebViewErrorState), formatCooldownRemaining, and HandoffReadyEvent.',
+    summary: 'AiPreset, TopicWorkspaceUiState, TabUiState (liveContextCharCount, restorableDraftText, cooldownUntilEpochMs), Saved Briefs archive UI state, and HandoffReadyEvent.',
     content: aiTabKt,
   },
   {
@@ -193,7 +193,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionSettingsRepository.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'EncryptedSharedPreferences persisting SummarizationMode (LOCAL_DETERMINISTIC Operit Smart Local default, EXTERNAL_API with CookieJar.NO_COOKIES) and API settings.',
+    summary: 'EncryptedSharedPreferences persisting autoContinueSameProvider (default true), SummarizationMode (LOCAL_DETERMINISTIC default), and API settings.',
     content: compressionSettingsRepositoryKt,
   },
   {

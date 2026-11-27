@@ -50,7 +50,8 @@ data class CompressionSettings(
     val baseUrl: String = LlmProviderFormat.GEMINI_REST.defaultBaseUrl,
     val apiKey: String = "",
     val modelName: String = "gemini-2.5-flash",
-    val chunkSizeChars: Int = DEFAULT_CHUNK_SIZE_CHARS
+    val chunkSizeChars: Int = DEFAULT_CHUNK_SIZE_CHARS,
+    val autoContinueSameProvider: Boolean = true
 ) {
     companion object {
         const val DEFAULT_SUMMARIZER_TAB_ID = "deepseek-1"
@@ -100,6 +101,7 @@ class CompressionSettingsRepository(appContext: Context) {
             .putString(KEY_API_KEY, sanitized.apiKey)
             .putString(KEY_MODEL_NAME, sanitized.modelName)
             .putInt(KEY_CHUNK_SIZE, sanitized.chunkSizeChars)
+            .putBoolean(KEY_AUTO_CONTINUE_SAME_PROVIDER, sanitized.autoContinueSameProvider)
             .apply()
 
         _settings.value = sanitized
@@ -139,6 +141,7 @@ class CompressionSettingsRepository(appContext: Context) {
                 CompressionSettings.MIN_CHUNK_SIZE_CHARS,
                 CompressionSettings.MAX_CHUNK_SIZE_CHARS
             )
+        val autoContinueSameProvider = prefs.getBoolean(KEY_AUTO_CONTINUE_SAME_PROVIDER, true)
 
         return CompressionSettings(
             summarizationMode = summarizationMode,
@@ -147,7 +150,8 @@ class CompressionSettingsRepository(appContext: Context) {
             baseUrl = baseUrl,
             apiKey = apiKey,
             modelName = modelName,
-            chunkSizeChars = chunkSize
+            chunkSizeChars = chunkSize,
+            autoContinueSameProvider = autoContinueSameProvider
         )
     }
 
@@ -177,5 +181,6 @@ class CompressionSettingsRepository(appContext: Context) {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_MODEL_NAME = "model_name"
         private const val KEY_CHUNK_SIZE = "chunk_size_chars"
+        private const val KEY_AUTO_CONTINUE_SAME_PROVIDER = "auto_continue_same_provider"
     }
 }

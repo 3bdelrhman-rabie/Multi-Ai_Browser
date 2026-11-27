@@ -57,6 +57,8 @@ interface WebViewEventListener {
     fun onCloseOAuthPopup(popupWebView: WebView)
     fun onQuotaLimitDetected(tabId: String, reason: String)
     fun onLongChatThresholdExceeded(tabId: String, charCount: Int)
+    fun onChatLengthUpdated(tabId: String, charCount: Int)
+    fun onDraftBackupAvailable(tabId: String, draftText: String?)
     fun onAudioPermissionRequested(request: PermissionRequest)
     fun onFileDownloaded(fileName: String)
     fun onMainFrameError(tabId: String, failingUrl: String, errorCode: Int, description: String)
@@ -208,6 +210,7 @@ class WebViewPool(
             if (victimView != null) {
                 victimView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
                 victimView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
+                victimView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
                 (victimView.parent as? ViewGroup)?.removeView(victimView)
                 victimView.stopLoading()
                 victimView.destroy()
@@ -347,6 +350,7 @@ class WebViewPool(
         val webView = instances.remove(tabId) ?: return
         webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
         webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
+        webView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
         webView.destroy()
@@ -417,6 +421,7 @@ class WebViewPool(
         instances.values.forEach { webView ->
             webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
             webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
+            webView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()
             webView.destroy()
@@ -451,10 +456,14 @@ class WebViewPool(
             },
             onLongChatThreshold = { _, charCount ->
                 listener.onLongChatThresholdExceeded(tabId, charCount)
+            },
+            onChatLengthUpdated = { _, charCount ->
+                listener.onChatLengthUpdated(tabId, charCount)
             }
         )
         webView.addJavascriptInterface(slotQuotaBridge, QuotaDetectorBridge.BRIDGE_NAME)
         webView.addJavascriptInterface(BlobDownloadBridge(), BLOB_BRIDGE_NAME)
+        webView.addJavascriptInterface(DraftBackupBridge(tabId), DRAFT_BRIDGE_NAME)
         attachDownloadListener(webView)
         attachClients(webView, tabId, preset)
 
@@ -563,6 +572,18 @@ class WebViewPool(
         }
         val exported = transcriptExporter.exportBinaryDownload(fallbackName, mime, bytes)
         listener.onFileDownloaded(exported.fileName)
+    }
+
+    private inner class DraftBackupBridge(private val tabId: String) {
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @JavascriptInterface
+        fun onDraftBackupState(hasRestorableDraft: Boolean, draftText: String?) {
+            val cleaned = draftText?.takeIf { hasRestorableDraft && it.isNotBlank() }
+            mainHandler.post {
+                listener.onDraftBackupAvailable(tabId, cleaned)
+            }
+        }
     }
 
     private inner class BlobDownloadBridge {
@@ -676,6 +697,7 @@ class WebViewPool(
                 wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 wv.evaluateJavascript(observerScript, null)
                 wv.evaluateJavascript(KEYBOARD_FOCUS_SCROLL_SCRIPT, null)
+                wv.evaluateJavascript(buildDraftGuardianScript(tabId), null)
             }
         }
 
@@ -778,7 +800,105 @@ class WebViewPool(
     companion object {
         const val MAX_ACTIVE_WEBVIEWS = 2
         private const val BLOB_BRIDGE_NAME = "AndroidBlobBridge"
+        private const val DRAFT_BRIDGE_NAME = "MultiAiDraftBridge"
         private val DARK_SURFACE_COLOR = Color.parseColor("#121212")
+
+        fun buildDraftBackupKey(tabId: String): String = "__multiai_draft_backup_$tabId"
+
+        fun buildClearDraftBackupScript(tabId: String): String {
+            val qKey = JSONObject.quote(buildDraftBackupKey(tabId))
+            return """
+                (function() {
+                  try {
+                    if (window.localStorage) window.localStorage.removeItem($qKey);
+                    if (window.$DRAFT_BRIDGE_NAME) {
+                      window.$DRAFT_BRIDGE_NAME.onDraftBackupState(false, '');
+                    }
+                  } catch (_) {}
+                })();
+            """.trimIndent()
+        }
+
+        fun buildDraftGuardianScript(tabId: String): String {
+            val qKey = JSONObject.quote(buildDraftBackupKey(tabId))
+            return """
+                (function() {
+                  try {
+                    var key = $qKey;
+                    var EDITOR_SELECTOR = 'textarea, [contenteditable="true"], [role="textbox"]';
+                    function readEditorText(el) {
+                      if (!el) return '';
+                      var tag = (el.tagName || '').toLowerCase();
+                      return String(tag === 'textarea' || tag === 'input' ? (el.value || '') : (el.innerText || el.textContent || ''));
+                    }
+                    function findEditor() {
+                      return document.querySelector(EDITOR_SELECTOR);
+                    }
+                    function clearBackup() {
+                      try {
+                        if (window.localStorage) window.localStorage.removeItem(key);
+                        if (window.$DRAFT_BRIDGE_NAME) window.$DRAFT_BRIDGE_NAME.onDraftBackupState(false, '');
+                      } catch (_) {}
+                    }
+                    function notifyRestorableIfNeeded() {
+                      if (!window.localStorage) return;
+                      var saved = window.localStorage.getItem(key) || '';
+                      if (!saved.trim()) return;
+                      var ed = findEditor();
+                      var current = readEditorText(ed).trim();
+                      if (!current && window.$DRAFT_BRIDGE_NAME) {
+                        window.$DRAFT_BRIDGE_NAME.onDraftBackupState(true, saved);
+                      }
+                    }
+
+                    if (!window.__multiAiDraftGuardianAttached) {
+                      window.__multiAiDraftGuardianAttached = true;
+                      var saveTimer = null;
+                      document.addEventListener('input', function(e) {
+                        var t = e.target;
+                        if (!t || !t.matches || !t.matches(EDITOR_SELECTOR)) return;
+                        if (saveTimer) clearTimeout(saveTimer);
+                        saveTimer = setTimeout(function() {
+                          try {
+                            var val = readEditorText(t);
+                            if (window.localStorage) {
+                              if (val && val.trim().length > 0) {
+                                window.localStorage.setItem(key, val);
+                              } else {
+                                window.localStorage.removeItem(key);
+                              }
+                            }
+                            if (window.$DRAFT_BRIDGE_NAME) {
+                              window.$DRAFT_BRIDGE_NAME.onDraftBackupState(false, '');
+                            }
+                          } catch (_) {}
+                        }, 250);
+                      }, true);
+
+                      document.addEventListener('submit', clearBackup, true);
+                      document.addEventListener('keydown', function(e) {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          var t = e.target;
+                          if (t && t.matches && t.matches(EDITOR_SELECTOR)) {
+                            setTimeout(clearBackup, 150);
+                          }
+                        }
+                      }, true);
+                      document.addEventListener('click', function(e) {
+                        var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+                        if (!btn) return;
+                        var label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('data-testid') || '') + ' ' + (btn.innerText || '')).toLowerCase();
+                        if (/send|submit/.test(label)) {
+                          setTimeout(clearBackup, 150);
+                        }
+                      }, true);
+                    }
+
+                    setTimeout(notifyRestorableIfNeeded, 350);
+                  } catch (_) {}
+                })();
+            """.trimIndent()
+        }
 
         fun buildDarkModeInjectionScript(enabled: Boolean): String {
             return if (enabled) {

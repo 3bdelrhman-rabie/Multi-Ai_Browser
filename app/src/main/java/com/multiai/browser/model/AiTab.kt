@@ -1,6 +1,7 @@
 package com.multiai.browser.model
 
 import androidx.compose.ui.graphics.Color
+import com.multiai.browser.data.local.ChatTranscriptEntity
 
 enum class AiPreset(
     val id: String,
@@ -154,6 +155,8 @@ data class TabUiState(
     val nextHopNumber: Int = 1,
     val previousHandoffBrief: String? = null,
     val cooldownUntilEpochMs: Long? = null,
+    val liveContextCharCount: Int = 0,
+    val restorableDraftText: String? = null,
     val connectionError: WebViewErrorState? = null
 )
 
@@ -181,7 +184,9 @@ data class BrowserUiState(
     val darkModeForWebsites: Boolean = true,
     val showAddAccountDialog: Boolean = false,
     val showNewTopicDialog: Boolean = false,
+    val showSavedBriefsArchive: Boolean = false,
     val savedTranscriptCount: Int = 0,
+    val savedTranscripts: List<ChatTranscriptEntity> = emptyList(),
     val quotaAlert: QuotaAlertState? = null,
     val longChatAlert: LongChatThresholdAlertState? = null,
     val quickSummaryDialog: QuickSummaryDialogState? = null,

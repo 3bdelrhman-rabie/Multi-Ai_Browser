@@ -119,6 +119,7 @@ class CompressionServiceTest {
     fun compressionDefaultsToCookieFreeLocalCompactorAndNeverCallsWebTabDelegate() = runBlocking {
         val defaults = CompressionSettings()
         assertEquals(SummarizationMode.LOCAL_DETERMINISTIC, defaults.summarizationMode)
+        assertTrue(defaults.autoContinueSameProvider)
 
         var delegateInvoked = false
         val delegate = WebTabSummarizerDelegate { _, _, _ ->

@@ -100,9 +100,12 @@ object TranscriptExtractor {
                 }
 
                 var scroller = findScrollContainer();
-                if (!scroller || (scroller.scrollHeight - scroller.clientHeight) <= 40) {
-                    window.__multiAiHydrationState = { done: true, iterations: 0, turns: countRenderedTurns() };
-                  return JSON.stringify({ started: true, immediate: true });
+                var currentTop = scroller ? (scroller.scrollTop || 0) : 0;
+                var renderedTurns = countRenderedTurns();
+                var spinnerVisible = hasVisibleSpinner();
+                if (!scroller || (scroller.scrollHeight - scroller.clientHeight) <= 40 || (currentTop <= 5 && renderedTurns < 6 && !spinnerVisible)) {
+                  window.__multiAiHydrationState = { done: true, fastExit: true, iteration: 0, iterations: 0, turns: renderedTurns };
+                  return JSON.stringify({ started: true, immediate: true, fastExit: true });
                 }
 
                 var state = {

@@ -62,4 +62,23 @@ class HandoffInjectorTest {
         assertTrue(script.contains("div.ProseMirror[contenteditable='true']"))
         assertFalse(script.contains(".submit("))
     }
+
+    @Test
+    fun transferPromptStripsExternalHttpLinksCleanly() {
+        val cleaned = HandoffInjector.stripExternalLinks(
+            "Source: https://chatgpt.com/c/12345 and content://media/1 plus BrowserViewModel.kt"
+        )
+        assertFalse(cleaned.contains("https://"))
+        assertFalse(cleaned.contains("content://"))
+        assertTrue(cleaned.contains("BrowserViewModel.kt"))
+
+        val prompt = HandoffInjector.buildTransferPrompt(
+            handoffBriefContent = "Source Chat: https://claude.ai/chat/abc\nKeep File: HandoffInjector.kt",
+            sourceProviderLabel = "Claude #1",
+            rawTranscriptFileName = "chat.md",
+            attachRawMd = false
+        )
+        assertFalse(prompt.contains("https://claude.ai"))
+        assertTrue(prompt.contains("HandoffInjector.kt"))
+    }
 }

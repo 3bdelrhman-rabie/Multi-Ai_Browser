@@ -1260,6 +1260,8 @@ export const DEEP_SCROLL_HYDRATION_CONFIG = {
   maxDurationMs: 18_000,
   minWaitMs: 1_800,
   requiredStableCycles: 3,
+  fastExitMaxTurns: 6,
+  fastExitMaxScrollTop: 5,
   turnSelector:
     'user-query, model-response, article[data-testid^="conversation-turn-"], [data-message-author-role], [data-testid="user-message"], .font-claude-message, .font-claude-response, .ds-markdown',
   spinnerSelector: '[role="progressbar"], mat-spinner, .loading',
@@ -1275,7 +1277,11 @@ export function buildScrollUpHydrationScript(maxDurationMs = 18_000): string {
       var minWaitMs = ${DEEP_SCROLL_HYDRATION_CONFIG.minWaitMs};
       var requiredStableCycles = ${DEEP_SCROLL_HYDRATION_CONFIG.requiredStableCycles};
       var maxMs = ${safeMaxMs};
+      var renderedTurns = document.querySelectorAll(TURN_SELECTOR).length;
+      var fastExit = (window.scrollY <= ${DEEP_SCROLL_HYDRATION_CONFIG.fastExitMaxScrollTop} && renderedTurns < ${DEEP_SCROLL_HYDRATION_CONFIG.fastExitMaxTurns});
       return JSON.stringify({
+        fastExit: fastExit,
+        immediate: fastExit,
         maxIterations: maxIterations,
         minWaitMs: minWaitMs,
         requiredStableCycles: requiredStableCycles,
@@ -1284,7 +1290,7 @@ export function buildScrollUpHydrationScript(maxDurationMs = 18_000): string {
         spinnerSelector: SPINNER_SELECTOR
       });
     } catch (_) {
-      return JSON.stringify({ maxIterations: 25, minWaitMs: 1800 });
+      return JSON.stringify({ maxIterations: 25, minWaitMs: 1800, fastExit: true });
     }
   })();`;
 }

@@ -11,6 +11,7 @@ export interface CompressionSettings {
   apiKey: string;
   modelName: string;
   chunkSizeChars: number;
+  autoContinueSameProvider: boolean;
 }
 
 export interface HandoffReadyEvent {
@@ -47,6 +48,7 @@ export const DEFAULT_COMPRESSION_SETTINGS: CompressionSettings = {
   apiKey: '',
   modelName: 'gemini-2.5-flash',
   chunkSizeChars: 12_000,
+  autoContinueSameProvider: true,
 };
 
 export interface QuickProviderPreset {
@@ -159,6 +161,7 @@ export function sanitizeCompressionSettings(
     apiKey,
     modelName,
     chunkSizeChars,
+    autoContinueSameProvider: input.autoContinueSameProvider ?? true,
   };
 }
 

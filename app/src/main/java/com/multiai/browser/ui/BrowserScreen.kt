@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -174,6 +175,9 @@ fun BrowserScreen(
                     onExtractAndTransfer = viewModel::extractAndTransferActiveTab,
                     onQuickSummary = viewModel::summarizeChatOnlyActiveTab,
                     onDownloadMarkdown = viewModel::downloadActiveTabAsMarkdown,
+                    onOpenSavedBriefs = viewModel::openSavedBriefsArchive,
+                    onCopyChatUrl = viewModel::copyActiveChatUrl,
+                    onOpenExternalBrowser = viewModel::openActiveChatInExternalBrowser,
                     onToggleCooldown = {
                         if (activeCooldownLabel != null) {
                             viewModel.clearTabCooldown(activeTab.tabId)
@@ -188,6 +192,7 @@ fun BrowserScreen(
                     activeTopicId = uiState.activeTopicId,
                     activePoolSize = uiState.activePoolTabIds.size,
                     activeTabCooldownLabel = activeCooldownLabel,
+                    liveContextCharCount = activeTab.liveContextCharCount,
                     onSelectTopic = viewModel::selectTopic,
                     onNewTopic = viewModel::openNewTopicDialog,
                     onMarkActiveCooldown = {
@@ -285,6 +290,42 @@ fun BrowserScreen(
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = 12.dp, vertical = 84.dp)
                     )
+                } ?: activeTab.restorableDraftText?.takeIf { it.isNotBlank() }?.let {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        tonalElevation = 4.dp,
+                        shadowElevation = 3.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            TextButton(onClick = viewModel::restoreUnsentDraftActiveTab) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Restore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("Restore Unsent Draft")
+                            }
+                            IconButton(
+                                onClick = viewModel::dismissUnsentDraftPill,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss unsent draft",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -311,6 +352,9 @@ fun BrowserScreen(
     uiState.quotaAlert?.let { alert ->
         QuotaTransferBottomSheet(
             alert = alert,
+            onContinueSameProvider = {
+                viewModel.continueInNextSameProviderAccountOrPicker(alert.tabId)
+            },
             onExtractAndTransferNow = viewModel::extractAndTransferFromQuotaAlert,
             onDismiss = viewModel::dismissQuotaAlert
         )
@@ -319,9 +363,24 @@ fun BrowserScreen(
     uiState.longChatAlert?.let { alert ->
         LongChatThresholdBottomSheet(
             alert = alert,
+            onContinueSameProvider = {
+                viewModel.continueInNextSameProviderAccountOrPicker(alert.tabId)
+            },
             onSummarizeOnly = viewModel::summarizeFromLongChatAlert,
             onExtractAndTransfer = viewModel::extractAndTransferFromLongChatAlert,
             onDismiss = viewModel::dismissLongChatAlert
+        )
+    }
+
+    if (uiState.showSavedBriefsArchive) {
+        SavedBriefsArchiveDialog(
+            transcripts = uiState.savedTranscripts,
+            topics = uiState.topics,
+            activeTopicId = uiState.activeTopicId,
+            onReinject = viewModel::reinjectSavedTranscriptIntoActiveTab,
+            onCopyBrief = viewModel::copySavedBrief,
+            onExportOrShare = viewModel::exportOrShareSavedTranscript,
+            onDismiss = viewModel::dismissSavedBriefsArchive
         )
     }
 
@@ -879,10 +938,12 @@ private fun HandoffReadyBanner(
 @Composable
 private fun QuotaTransferBottomSheet(
     alert: QuotaAlertState,
+    onContinueSameProvider: () -> Unit,
     onExtractAndTransferNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val baseProvider = alert.providerLabel.substringBefore(" #").trim().ifBlank { alert.providerId }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -892,7 +953,8 @@ private fun QuotaTransferBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
-                .padding(bottom = 28.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -910,14 +972,10 @@ private fun QuotaTransferBottomSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
             Text(
-                text = "Quota limit reached on ${alert.providerLabel}. Extract, compress, and transfer this chat to another AI?",
+                text = "Quota limit reached on ${alert.providerLabel}. Extract, compress, and continue on another account?",
                 style = MaterialTheme.typography.bodyLarge
             )
-
-            Spacer(modifier = Modifier.height(6.dp))
 
             Text(
                 text = "Detected trigger: ${alert.reason}",
@@ -925,7 +983,12 @@ private fun QuotaTransferBottomSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Button(
+                onClick = onContinueSameProvider,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Continue in Next $baseProvider Account")
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -937,11 +1000,11 @@ private fun QuotaTransferBottomSheet(
                 ) {
                     Text("Dismiss")
                 }
-                Button(
+                OutlinedButton(
                     onClick = onExtractAndTransferNow,
                     modifier = Modifier.weight(1.4f)
                 ) {
-                    Text("Extract & Transfer Now")
+                    Text("Choose Another AI")
                 }
             }
         }
@@ -1019,11 +1082,13 @@ private fun QuickSummaryDialog(
 @Composable
 private fun LongChatThresholdBottomSheet(
     alert: LongChatThresholdAlertState,
+    onContinueSameProvider: () -> Unit,
     onSummarizeOnly: () -> Unit,
     onExtractAndTransfer: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val baseProvider = alert.providerLabel.substringBefore(" #").trim().ifBlank { alert.providerId }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1057,6 +1122,13 @@ private fun LongChatThresholdBottomSheet(
                 style = MaterialTheme.typography.bodyMedium
             )
 
+            Button(
+                onClick = onContinueSameProvider,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Continue in Next $baseProvider Account")
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1067,11 +1139,11 @@ private fun LongChatThresholdBottomSheet(
                 ) {
                     Text("Summarize Chat Only", maxLines = 1)
                 }
-                Button(
+                OutlinedButton(
                     onClick = onExtractAndTransfer,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Extract & Transfer", maxLines = 1)
+                    Text("Choose Another AI", maxLines = 1)
                 }
             }
 
@@ -1083,6 +1155,133 @@ private fun LongChatThresholdBottomSheet(
             }
         }
     }
+}
+
+@Composable
+private fun SavedBriefsArchiveDialog(
+    transcripts: List<com.multiai.browser.data.local.ChatTranscriptEntity>,
+    topics: List<com.multiai.browser.model.TopicWorkspaceUiState>,
+    activeTopicId: String,
+    onReinject: (com.multiai.browser.data.local.ChatTranscriptEntity) -> Unit,
+    onCopyBrief: (com.multiai.browser.data.local.ChatTranscriptEntity) -> Unit,
+    onExportOrShare: (com.multiai.browser.data.local.ChatTranscriptEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedTopicFilter by remember { mutableStateOf<String?>("ALL") }
+    val activeTopicChainId = topics.firstOrNull { it.topicId == activeTopicId }?.activeChainId
+    val filteredTranscripts = remember(transcripts, topics, selectedTopicFilter, activeTopicChainId) {
+        if (selectedTopicFilter == null || selectedTopicFilter == "ALL") {
+            transcripts
+        } else {
+            val selectedTopic = topics.firstOrNull { it.topicId == selectedTopicFilter }
+            val chainId = selectedTopic?.activeChainId
+            if (chainId.isNullOrBlank()) emptyList() else transcripts.filter { it.chainId == chainId }
+        }
+    }
+    val formatter = remember {
+        java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault())
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Description,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = { Text("Saved Briefs & History (${filteredTranscripts.size})") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedTopicFilter == "ALL",
+                        onClick = { selectedTopicFilter = "ALL" },
+                        label = { Text("All Topics") }
+                    )
+                    topics.take(3).forEach { topic ->
+                        FilterChip(
+                            selected = selectedTopicFilter == topic.topicId,
+                            onClick = { selectedTopicFilter = topic.topicId },
+                            label = { Text(topic.title, maxLines = 1) }
+                        )
+                    }
+                }
+
+                if (filteredTranscripts.isEmpty()) {
+                    Text(
+                        text = "No saved briefs or transcripts match this topic yet. Extract or summarize any conversation to save it offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        filteredTranscripts.forEach { entry ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                tonalElevation = 2.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${entry.providerLabel} · Hop #${entry.hopNumber}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${formatter.format(java.util.Date(entry.createdAtEpochMs))} · ${entry.markdownContent.length} chars · ${entry.messageCount} msgs",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { onReinject(entry) },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Re-inject", maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onCopyBrief(entry) },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Copy Brief", maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onExportOrShare(entry) },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Export .md", maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

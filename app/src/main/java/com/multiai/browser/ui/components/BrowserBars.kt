@@ -23,11 +23,14 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -91,7 +94,10 @@ fun BrowserTopAddressBar(
     onOpenSettings: () -> Unit,
     onExtractAndTransfer: () -> Unit = {},
     onQuickSummary: () -> Unit = {},
+    onOpenSavedBriefs: () -> Unit = {},
     onDownloadMarkdown: () -> Unit = {},
+    onCopyChatUrl: () -> Unit = {},
+    onOpenExternalBrowser: () -> Unit = {},
     onToggleCooldown: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -262,6 +268,19 @@ fun BrowserTopAddressBar(
                             }
                         )
                         DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Saved Briefs & History") },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onOpenSavedBriefs()
+                            }
+                        )
+                        DropdownMenuItem(
                             enabled = !isBusy,
                             leadingIcon = {
                                 Icon(
@@ -273,6 +292,32 @@ fun BrowserTopAddressBar(
                             onClick = {
                                 isOverflowMenuExpanded = false
                                 onDownloadMarkdown()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Copy Chat URL") },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onCopyChatUrl()
+                            }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInBrowser,
+                                    contentDescription = null
+                                )
+                            },
+                            text = { Text("Open in External Browser") },
+                            onClick = {
+                                isOverflowMenuExpanded = false
+                                onOpenExternalBrowser()
                             }
                         )
                         DropdownMenuItem(
@@ -325,6 +370,8 @@ fun TopicSwitcherBar(
     activeTopicId: String,
     activePoolSize: Int,
     activeTabCooldownLabel: String? = null,
+    liveContextCharCount: Int = 0,
+    longChatThresholdChars: Int = 25_000,
     onSelectTopic: (String) -> Unit,
     onNewTopic: () -> Unit,
     onMarkActiveCooldown: () -> Unit = {},
@@ -398,6 +445,33 @@ fun TopicSwitcherBar(
                         },
                         maxLines = 1,
                         style = MaterialTheme.typography.labelSmall
+                    )
+                }
+
+                val safeThreshold = longChatThresholdChars.coerceAtLeast(1_000)
+                val isAmberWarning = liveContextCharCount * 4 >= safeThreshold * 3
+                val liveLabel = "${liveContextCharCount / 1000}k / ${safeThreshold / 1000}k"
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isAmberWarning) {
+                        androidx.compose.ui.graphics.Color(0xFFFEF3C7)
+                    } else {
+                        androidx.compose.ui.graphics.Color(0xFFDCFCE7)
+                    }
+                ) {
+                    Text(
+                        text = liveLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = if (isAmberWarning) {
+                            androidx.compose.ui.graphics.Color(0xFF92400E)
+                        } else {
+                            androidx.compose.ui.graphics.Color(0xFF166534)
+                        },
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
 

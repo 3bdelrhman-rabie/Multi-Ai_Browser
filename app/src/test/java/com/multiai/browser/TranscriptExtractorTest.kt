@@ -186,5 +186,7 @@ class TranscriptExtractorTest {
         assertTrue(hydrator.contains("WheelEvent"))
         assertTrue(hydrator.contains("[role=\"progressbar\"], mat-spinner, .loading"))
         assertTrue(hydrator.contains("scroller.scrollTo"))
+        assertTrue(hydrator.contains("fastExit: true"))
+        assertTrue(hydrator.contains("renderedTurns < 6"))
     }
 }

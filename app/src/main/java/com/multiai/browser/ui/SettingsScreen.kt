@@ -83,6 +83,9 @@ fun SettingsScreen(
     var chunkSizeText by remember(currentSettings) {
         mutableStateOf(currentSettings.chunkSizeChars.toString())
     }
+    var autoContinueSameProvider by remember(currentSettings) {
+        mutableStateOf(currentSettings.autoContinueSameProvider)
+    }
     var showApiKey by remember { mutableStateOf(false) }
     var showSelectorEditor by remember { mutableStateOf(false) }
     var editableScraperJson by remember(scraperProfilesJson) { mutableStateOf(scraperProfilesJson) }
@@ -151,6 +154,40 @@ fun SettingsScreen(
                     Switch(
                         checked = darkModeForWebsites,
                         onCheckedChange = onToggleDarkModeForWebsites
+                    )
+                }
+            }
+
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                tonalElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Auto-Continue to Same-Provider Account (#1 \u2192 #2)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Only rotates to another non-cooldown slot of the exact same AI provider and auto-clicks Send. Never switches providers automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = autoContinueSameProvider,
+                        onCheckedChange = { autoContinueSameProvider = it }
                     )
                 }
             }
@@ -418,7 +455,8 @@ fun SettingsScreen(
                                 baseUrl = baseUrl,
                                 apiKey = apiKey,
                                 modelName = modelName,
-                                chunkSizeChars = parsedChunk
+                                chunkSizeChars = parsedChunk,
+                                autoContinueSameProvider = autoContinueSameProvider
                             )
                         )
                         onNavigateBack()

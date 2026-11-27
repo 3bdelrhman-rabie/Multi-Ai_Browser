@@ -31,6 +31,8 @@ import {
   clearSimulatedQuotaBanner,
   clearTabCooldown,
   createTopicWorkspace,
+  dismissTabDraftBackup,
+  findNextAvailableSameProviderSlot,
   getCurrentTabUrl,
   getPreset,
   goBackTab,
@@ -44,6 +46,7 @@ import {
   reloadTab,
   removeAccountTab,
   resetTabHome,
+  restoreTabDraft,
   selectBrowserTab,
   sendTabMessage,
   setTabConnectionError,
@@ -55,6 +58,7 @@ import {
   toggleTabMicVoiceMode,
   triggerGoogleOAuthFlow,
   updateTabDraft,
+  updateTabLiveContextCharCount,
   updateTabScroll,
   updateWebViewConfig,
 } from './utils/browserEngine';
@@ -132,6 +136,7 @@ export default function App() {
   const [longChatAlert, setLongChatAlert] = useState<LongChatAlertMirror | null>(null);
   const [quickSummaryDialog, setQuickSummaryDialog] =
     useState<QuickSummaryDialogMirror | null>(null);
+  const [showSavedBriefsArchive, setShowSavedBriefsArchive] = useState(false);
 
   const scraperProfilesByPreset = useMemo(() => {
     const config = parseScraperConfigJson(scraperConfigJson);
@@ -330,7 +335,8 @@ export default function App() {
   const handleExtractDomContainer = async (
     tabId: string,
     domContainer: HTMLElement | null,
-    mode: 'transfer' | 'summary_only' = 'transfer'
+    mode: 'transfer' | 'summary_only' = 'transfer',
+    autoRoute?: { targetTabId: string; autoSend: boolean }
   ) => {
     if (!domContainer || isCompressing || isInjectingHandoff) return;
     const targetTab = browserState.tabs[tabId];
@@ -385,8 +391,7 @@ export default function App() {
         hopNumber,
       };
 
-      setSavedTranscripts((prev) => [completedRecord, ...prev]);
-      setLatestHandoffReady({
+      const readyHandoffEvent: HandoffReadyEvent = {
         transcriptId: completedRecord.id,
         sourceTabId: tabId,
         sourceProviderId: completedRecord.providerId,
@@ -401,7 +406,10 @@ export default function App() {
         chainId,
         hopNumber,
         createdAtEpochMs: completedRecord.createdAtEpochMs,
-      });
+      };
+
+      setSavedTranscripts((prev) => [completedRecord, ...prev]);
+      setLatestHandoffReady(readyHandoffEvent);
 
       setBrowserState((prev) =>
         syncActiveTopicOnTransfer(prev, {
@@ -414,7 +422,16 @@ export default function App() {
         })
       );
 
-      if (mode === 'summary_only') {
+      if (autoRoute) {
+        setShowTargetPicker(false);
+        await performHandoffTransfer(
+          readyHandoffEvent,
+          autoRoute.targetTabId,
+          true,
+          false,
+          autoRoute.autoSend
+        );
+      } else if (mode === 'summary_only') {
         setShowTargetPicker(false);
         setQuickSummaryDialog({
           transcriptId: completedRecord.id,
@@ -458,19 +475,21 @@ export default function App() {
     return simulatorRef.current?.getTabContainer(targetTabId) ?? null;
   };
 
-  const handleSelectTargetAi = async (
+  const performHandoffTransfer = async (
+    handoff: HandoffReadyEvent,
     targetTabId: string,
     startFreshChat: boolean,
-    attachRawMd: boolean = false
+    attachRawMd: boolean = false,
+    autoSend: boolean = false
   ) => {
-    if (!latestHandoffReady || isInjectingHandoff) return;
+    if (isInjectingHandoff) return;
 
     const targetTab = browserState.tabs[targetTabId];
     if (!targetTab) return;
     const targetPreset = getPreset(targetTab.presetId);
     const targetProfile = scraperProfilesByPreset[targetTab.presetId];
     const rawFileName =
-      latestHandoffReady.rawTranscriptPath.split('/').pop() || 'chat_transcript.md';
+      handoff.rawTranscriptPath.split('/').pop() || 'chat_transcript.md';
 
     setShowTargetPicker(false);
     setQuotaAlert(null);
@@ -482,17 +501,17 @@ export default function App() {
       const chained = assignRelayChainToTab(
         switched,
         targetTabId,
-        latestHandoffReady.chainId,
-        latestHandoffReady.hopNumber + 1,
-        latestHandoffReady.handoffBriefText
+        handoff.chainId,
+        handoff.hopNumber + 1,
+        handoff.handoffBriefText
       );
       const synced = syncActiveTopicOnTransfer(chained, {
         targetTabId,
         targetUrl: getCurrentTabUrl(chained.tabs[targetTabId]),
-        chainId: latestHandoffReady.chainId,
-        hopCount: latestHandoffReady.hopNumber + 1,
-        latestHandoffBrief: latestHandoffReady.handoffBriefText,
-        rawTranscriptPath: latestHandoffReady.rawTranscriptPath,
+        chainId: handoff.chainId,
+        hopCount: handoff.hopNumber + 1,
+        latestHandoffBrief: handoff.handoffBriefText,
+        rawTranscriptPath: handoff.rawTranscriptPath,
       });
       return attachFileToTab(synced, targetTabId, attachRawMd ? rawFileName : null);
     });
@@ -509,8 +528,8 @@ export default function App() {
     try {
       const container = await waitForPromptInputReady(targetTabId, targetProfile);
       const promptText = buildTransferPrompt({
-        handoffBriefContent: latestHandoffReady.handoffBriefText,
-        sourceProviderLabel: latestHandoffReady.sourceProviderLabel,
+        handoffBriefContent: handoff.handoffBriefText,
+        sourceProviderLabel: handoff.sourceProviderLabel,
         rawTranscriptFileName: rawFileName,
         attachRawMd,
       });
@@ -523,7 +542,7 @@ export default function App() {
 
       if (attachRawMd) {
         const matchedTranscript = savedTranscripts.find(
-          (item) => item.id === latestHandoffReady.transcriptId
+          (item) => item.id === handoff.transcriptId
         );
         if (matchedTranscript?.markdownContent) {
           attachMarkdownFileToDomContainer({
@@ -535,36 +554,73 @@ export default function App() {
         }
       }
 
-      setBrowserState((prev) => updateTabDraft(prev, targetTabId, promptText));
+      if (result.injected && autoSend) {
+        setBrowserState((prev) => sendTabMessage(prev, targetTabId, promptText));
+        setActiveHandoffBanner({
+          transcriptId: handoff.transcriptId,
+          sourceProviderId: handoff.sourceProviderId,
+          sourceProviderLabel: handoff.sourceProviderLabel,
+          targetTabId,
+          targetProviderId: targetPreset.id,
+          targetProviderLabel: targetTab.customLabel,
+          rawTranscriptPath: handoff.rawTranscriptPath,
+          rawFileName,
+          handoffBriefPath: handoff.handoffBriefPath,
+          handoffBriefText: handoff.handoffBriefText,
+          hopNumber: handoff.hopNumber,
+          injectionSucceeded: true,
+          matchedSelector: result.matchedSelector,
+          attachRawMdMode: attachRawMd,
+        });
+        setSnackbarMessage(
+          `Auto-continued Hop #${handoff.hopNumber + 1} on ${targetTab.customLabel} and clicked Send.`
+        );
+      } else {
+        setBrowserState((prev) => updateTabDraft(prev, targetTabId, promptText));
+        setActiveHandoffBanner({
+          transcriptId: handoff.transcriptId,
+          sourceProviderId: handoff.sourceProviderId,
+          sourceProviderLabel: handoff.sourceProviderLabel,
+          targetTabId,
+          targetProviderId: targetPreset.id,
+          targetProviderLabel: targetTab.customLabel,
+          rawTranscriptPath: handoff.rawTranscriptPath,
+          rawFileName,
+          handoffBriefPath: handoff.handoffBriefPath,
+          handoffBriefText: handoff.handoffBriefText,
+          hopNumber: handoff.hopNumber,
+          injectionSucceeded: result.injected,
+          matchedSelector: result.matchedSelector,
+          attachRawMdMode: attachRawMd,
+        });
 
-      setActiveHandoffBanner({
-        transcriptId: latestHandoffReady.transcriptId,
-        sourceProviderId: latestHandoffReady.sourceProviderId,
-        sourceProviderLabel: latestHandoffReady.sourceProviderLabel,
-        targetTabId,
-        targetProviderId: targetPreset.id,
-        targetProviderLabel: targetTab.customLabel,
-        rawTranscriptPath: latestHandoffReady.rawTranscriptPath,
-        rawFileName,
-        handoffBriefPath: latestHandoffReady.handoffBriefPath,
-        handoffBriefText: latestHandoffReady.handoffBriefText,
-        hopNumber: latestHandoffReady.hopNumber,
-        injectionSucceeded: result.injected,
-        matchedSelector: result.matchedSelector,
-        attachRawMdMode: attachRawMd,
-      });
-
-      setSnackbarMessage(
-        result.injected
-          ? attachRawMd
-            ? `Brief + ${rawFileName} ready on ${targetTab.customLabel} (Hop #${latestHandoffReady.hopNumber + 1} armed). Tap Send.`
-            : `Self-Sufficient Brief injected into ${targetTab.customLabel} (Brief-Only Mode · Raw .md kept in Room DB).`
-          : `Switched to ${targetTab.customLabel}. Tap Re-inject Brief once editor loads.`
-      );
+        setSnackbarMessage(
+          result.injected
+            ? attachRawMd
+              ? `Brief + ${rawFileName} ready on ${targetTab.customLabel} (Hop #${handoff.hopNumber + 1} armed). Tap Send.`
+              : `Self-Sufficient Brief injected into ${targetTab.customLabel} (Brief-Only Mode · Raw .md kept in Room DB).`
+            : `Switched to ${targetTab.customLabel}. Tap Re-inject Brief once editor loads.`
+        );
+      }
     } finally {
       setIsInjectingHandoff(false);
       setInjectionStatusMessage(null);
     }
+  };
+
+  const handleSelectTargetAi = async (
+    targetTabId: string,
+    startFreshChat: boolean,
+    attachRawMd: boolean = false
+  ) => {
+    if (!latestHandoffReady) return;
+    await performHandoffTransfer(
+      latestHandoffReady,
+      targetTabId,
+      startFreshChat,
+      attachRawMd,
+      false
+    );
   };
 
   const handleAttachRawMdBackup = () => {
@@ -708,7 +764,27 @@ export default function App() {
     if (!tab) return;
     const now = Date.now();
     setNowEpochMs(now);
-    setBrowserState((prev) => markTabCooldown(prev, tabId, FIVE_HOURS_MS, now));
+    const updatedWithCooldown = markTabCooldown(browserState, tabId, FIVE_HOURS_MS, now);
+    setBrowserState(updatedWithCooldown);
+
+    const nextSameProvider = compressionSettings.autoContinueSameProvider
+      ? findNextAvailableSameProviderSlot(updatedWithCooldown, tabId, now)
+      : null;
+
+    if (nextSameProvider) {
+      setQuotaAlert(null);
+      setBrowserState((prev) => clearSimulatedQuotaBanner(prev, tabId));
+      setSnackbarMessage(
+        `Quota limit reached on ${tab.customLabel} — rotating to ${nextSameProvider.customLabel}...`
+      );
+      const container = simulatorRef.current?.getTabContainer(tabId) ?? null;
+      void handleExtractDomContainer(tabId, container, 'transfer', {
+        targetTabId: nextSameProvider.tabId,
+        autoSend: true,
+      });
+      return;
+    }
+
     setQuotaAlert({
       tabId,
       providerId: tab.presetId,
@@ -820,6 +896,99 @@ export default function App() {
       charCount,
       thresholdChars,
     });
+  };
+
+  const handleContinueSameProvider = (
+    tabId: string,
+    domContainer: HTMLElement | null
+  ) => {
+    setQuotaAlert(null);
+    setLongChatAlert(null);
+    setBrowserState((prev) => clearSimulatedQuotaBanner(prev, tabId));
+    const nextSameProvider = compressionSettings.autoContinueSameProvider
+      ? findNextAvailableSameProviderSlot(browserState, tabId, Date.now())
+      : null;
+    if (nextSameProvider) {
+      void handleExtractDomContainer(tabId, domContainer, 'transfer', {
+        targetTabId: nextSameProvider.tabId,
+        autoSend: true,
+      });
+    } else {
+      void handleExtractDomContainer(tabId, domContainer, 'transfer');
+    }
+  };
+
+  const handleReinjectSavedBrief = async (record: SavedTranscriptRecord) => {
+    const activeTab = browserState.tabs[browserState.activeTabId];
+    if (!activeTab) return;
+    setShowSavedBriefsArchive(false);
+    const brief = record.handoffBriefContent?.trim() || record.markdownContent;
+    const rawFileName =
+      record.rawTranscriptPath.split('/').pop() || 'chat_transcript.md';
+    const promptText = buildTransferPrompt({
+      handoffBriefContent: brief,
+      sourceProviderLabel: record.providerLabel,
+      rawTranscriptFileName: rawFileName,
+      attachRawMd: false,
+    });
+    const profile = scraperProfilesByPreset[activeTab.presetId];
+    const container = await waitForPromptInputReady(activeTab.tabId, profile);
+    injectPromptIntoDomContainer({ container, profile, promptText });
+    setBrowserState((prev) => updateTabDraft(prev, activeTab.tabId, promptText));
+    setSnackbarMessage(
+      `Re-injected Hop #${record.hopNumber} brief into ${activeTab.customLabel}`
+    );
+  };
+
+  const handleCopySavedBrief = (record: SavedTranscriptRecord) => {
+    const text = record.handoffBriefContent?.trim() || record.markdownContent;
+    try {
+      void navigator.clipboard?.writeText(text)?.catch(() => {});
+    } catch {
+      // Ignore clipboard unavailability in headless contexts
+    }
+    setSnackbarMessage(`Copied saved brief (${record.providerLabel})`);
+  };
+
+  const handleExportSavedTranscript = (record: SavedTranscriptRecord) => {
+    const fileName = buildChatMarkdownDownloadFilename(
+      record.providerLabel,
+      record.createdAtEpochMs
+    );
+    handleDownloadMarkdown(record, fileName);
+    setSnackbarMessage(`Exported ${fileName}`);
+  };
+
+  const handleCopyChatUrl = () => {
+    const activeTab = browserState.tabs[browserState.activeTabId];
+    if (!activeTab) return;
+    const url = getCurrentTabUrl(activeTab);
+    try {
+      void navigator.clipboard?.writeText(url)?.catch(() => {});
+    } catch {
+      // Ignore clipboard unavailability in headless contexts
+    }
+    setSnackbarMessage(`Copied chat URL: ${url}`);
+  };
+
+  const handleOpenExternalBrowser = () => {
+    const activeTab = browserState.tabs[browserState.activeTabId];
+    if (!activeTab) return;
+    const url = getCurrentTabUrl(activeTab);
+    setSnackbarMessage(`Android Intent ACTION_VIEW prepared for ${url}`);
+  };
+
+  const handleRestoreUnsentDraft = (tabId: string) => {
+    setBrowserState((prev) => restoreTabDraft(prev, tabId));
+    setSnackbarMessage('Restored unsent draft');
+  };
+
+  const handleDismissUnsentDraft = (tabId: string) => {
+    setBrowserState((prev) => dismissTabDraftBackup(prev, tabId));
+  };
+
+  const handleLiveContextMeasured = (tabId: string, charCount: number) => {
+    setBrowserState((prev) => updateTabLiveContextCharCount(prev, tabId, charCount));
   };
 
   const handleSummarizeFromLongChatAlert = (domContainer: HTMLElement | null) => {
@@ -1112,6 +1281,32 @@ export default function App() {
                   void handleCopyQuickSummary();
                 }}
                 onDismissQuickSummary={() => setQuickSummaryDialog(null)}
+                savedTranscripts={savedTranscripts}
+                showSavedBriefsArchive={showSavedBriefsArchive}
+                onOpenSavedBriefsArchive={() => setShowSavedBriefsArchive(true)}
+                onCloseSavedBriefsArchive={() => setShowSavedBriefsArchive(false)}
+                onReinjectSavedBrief={(record) => {
+                  void handleReinjectSavedBrief(record);
+                }}
+                onCopySavedBrief={handleCopySavedBrief}
+                onExportSavedTranscript={handleExportSavedTranscript}
+                onCopyChatUrl={handleCopyChatUrl}
+                onOpenExternalBrowser={handleOpenExternalBrowser}
+                onContinueSameProviderFromQuota={(dom) =>
+                  handleContinueSameProvider(
+                    quotaAlert?.tabId ?? browserState.activeTabId,
+                    dom
+                  )
+                }
+                onContinueSameProviderFromLongChat={(dom) =>
+                  handleContinueSameProvider(
+                    longChatAlert?.tabId ?? browserState.activeTabId,
+                    dom
+                  )
+                }
+                onRestoreUnsentDraft={handleRestoreUnsentDraft}
+                onDismissUnsentDraft={handleDismissUnsentDraft}
+                onLiveContextMeasured={handleLiveContextMeasured}
               />
             </section>
 

@@ -9,9 +9,11 @@ import {
   Compass,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
+  History,
   Home,
   Loader2,
   Lock,
@@ -23,6 +25,7 @@ import {
   Paperclip,
   Plus,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScrollText,
   Search,
@@ -44,10 +47,12 @@ import {
   type BrowserState,
   DEFAULT_ANDROID_WEBVIEW_UA,
   type TabSession,
+  type TopicWorkspace,
   evaluateOAuthCompatibility,
   extractHost,
   formatCooldownRemaining,
   getCurrentTabUrl,
+  getLiveContextUsage,
   getPreset,
 } from '../utils/browserEngine';
 import {
@@ -67,6 +72,7 @@ import {
   shouldDefaultAttachRawMd,
 } from '../utils/handoffInjector';
 import {
+  type SavedTranscriptRecord,
   type ScraperProfile,
   detectQuotaTriggerInDom,
   evaluateLongChatThreshold,
@@ -187,6 +193,20 @@ interface MobileDeviceSimulatorProps {
   onExtractFromLongChatAlert: (activeDomContainer: HTMLElement | null) => void;
   onCopyQuickSummary: () => void;
   onDismissQuickSummary: () => void;
+  savedTranscripts: SavedTranscriptRecord[];
+  showSavedBriefsArchive: boolean;
+  onOpenSavedBriefsArchive: () => void;
+  onCloseSavedBriefsArchive: () => void;
+  onReinjectSavedBrief: (record: SavedTranscriptRecord) => void;
+  onCopySavedBrief: (record: SavedTranscriptRecord) => void;
+  onExportSavedTranscript: (record: SavedTranscriptRecord) => void;
+  onCopyChatUrl: () => void;
+  onOpenExternalBrowser: () => void;
+  onContinueSameProviderFromQuota: (activeDomContainer: HTMLElement | null) => void;
+  onContinueSameProviderFromLongChat: (activeDomContainer: HTMLElement | null) => void;
+  onRestoreUnsentDraft: (tabId: string) => void;
+  onDismissUnsentDraft: (tabId: string) => void;
+  onLiveContextMeasured: (tabId: string, charCount: number) => void;
 }
 
 function PresetGlyph({ id, className }: { id: AiPresetId; className?: string }) {
@@ -284,11 +304,30 @@ export function MobileDeviceSimulator({
   onExtractFromLongChatAlert,
   onCopyQuickSummary,
   onDismissQuickSummary,
+  savedTranscripts,
+  showSavedBriefsArchive,
+  onOpenSavedBriefsArchive,
+  onCloseSavedBriefsArchive,
+  onReinjectSavedBrief,
+  onCopySavedBrief,
+  onExportSavedTranscript,
+  onCopyChatUrl,
+  onOpenExternalBrowser,
+  onContinueSameProviderFromQuota,
+  onContinueSameProviderFromLongChat,
+  onRestoreUnsentDraft,
+  onDismissUnsentDraft,
+  onLiveContextMeasured,
 }: MobileDeviceSimulatorProps) {
   const activeTab = state.tabs[state.activeTabId] ?? state.tabs[state.tabOrder[0]];
   const activeCooldownLabel = formatCooldownRemaining(
     activeTab.cooldownUntilEpochMs,
     nowEpochMs
+  );
+  const activeProfile = scraperProfilesByPreset[activeTab.presetId];
+  const liveUsage = getLiveContextUsage(
+    activeTab.liveContextCharCount,
+    activeProfile?.quotaTriggers.longChatThresholdChars ?? 25_000
   );
   const currentUrl = getCurrentTabUrl(activeTab);
   const canGoBack = activeTab.historyIndex > 0;
@@ -529,6 +568,52 @@ export function MobileDeviceSimulator({
                       <button
                         type="button"
                         role="menuitem"
+                        data-testid="menu-action-saved-briefs"
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          onOpenSavedBriefsArchive();
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100"
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <History className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+                          <span>Saved Briefs &amp; History</span>
+                        </span>
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-slate-700">
+                          {savedTranscripts.length}
+                        </span>
+                      </button>
+                      <div className="my-1 border-t border-slate-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-action-copy-url"
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          onCopyChatUrl();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100"
+                      >
+                        <Copy className="h-4 w-4 shrink-0 text-slate-600" aria-hidden="true" />
+                        <span>Copy Chat URL</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-action-open-external"
+                        onClick={() => {
+                          setIsOverflowMenuOpen(false);
+                          onOpenExternalBrowser();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-slate-900 transition-colors hover:bg-slate-100"
+                      >
+                        <ExternalLink className="h-4 w-4 shrink-0 text-slate-600" aria-hidden="true" />
+                        <span>Open in External Browser</span>
+                      </button>
+                      <div className="my-1 border-t border-slate-100" />
+                      <button
+                        type="button"
+                        role="menuitem"
                         data-testid="menu-action-cooldown"
                         onClick={() => {
                           setIsOverflowMenuOpen(false);
@@ -629,6 +714,18 @@ export function MobileDeviceSimulator({
             >
               {activeCooldownLabel ? `Cooldown ${activeCooldownLabel} (Clear)` : 'Mark Cooldown (5h)'}
             </button>
+            <span
+              data-testid="live-context-badge"
+              data-status={liveUsage.isAmberWarning ? 'warning' : 'normal'}
+              title={`Live context length: ${activeTab.liveContextCharCount.toLocaleString()} chars`}
+              className={`shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums whitespace-nowrap ${
+                liveUsage.isAmberWarning
+                  ? 'border-amber-300 bg-amber-100 text-amber-900'
+                  : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+              }`}
+            >
+              {liveUsage.label}
+            </span>
             <span
               data-testid="lru-pool-indicator"
               className="shrink-0 pl-0.5 font-mono text-[10px] tabular-nums text-slate-500 whitespace-nowrap"
@@ -736,6 +833,9 @@ export function MobileDeviceSimulator({
                   onQuotaDetected={(reason) => onQuotaDetected(tab.tabId, reason)}
                   onLongChatThresholdExceeded={(charCount) =>
                     onLongChatThresholdExceeded(tab.tabId, charCount)
+                  }
+                  onLiveContextMeasured={(charCount) =>
+                    onLiveContextMeasured(tab.tabId, charCount)
                   }
                 />
               );
@@ -874,6 +974,36 @@ export function MobileDeviceSimulator({
                 </div>
               )}
 
+            {/* Floating Restore Unsent Draft Pill (Crash & Reload Protection) */}
+            {!isCompressing &&
+              !isInjectingHandoff &&
+              !activeHandoffBanner &&
+              activeTab.restorableDraftText && (
+                <div
+                  data-testid="restore-unsent-draft-pill"
+                  className="absolute bottom-[74px] left-1/2 z-25 flex -translate-x-1/2 items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50/95 py-1 pr-1.5 pl-3 text-xs font-semibold text-indigo-950 shadow-md backdrop-blur-xs"
+                >
+                  <button
+                    type="button"
+                    data-testid="restore-unsent-draft-btn"
+                    onClick={() => onRestoreUnsentDraft(activeTab.tabId)}
+                    className="inline-flex min-h-[28px] items-center gap-1.5 whitespace-nowrap hover:text-indigo-700 focus-visible:outline-2 focus-visible:outline-blue-600"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-indigo-700" aria-hidden="true" />
+                    <span>Restore Unsent Draft</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="dismiss-unsent-draft-btn"
+                    onClick={() => onDismissUnsentDraft(activeTab.tabId)}
+                    aria-label="Dismiss unsent draft"
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-indigo-700 hover:bg-indigo-100"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
             {/* Confirmation Snackbar */}
             {snackbarMessage && (
               <div
@@ -1008,27 +1138,44 @@ export function MobileDeviceSimulator({
                   Detected trigger: {quotaAlert.reason}
                 </p>
 
-                <div className="mt-5 flex items-center gap-3">
+                <div className="mt-4 flex flex-col gap-2">
                   <button
                     type="button"
-                    onClick={onDismissQuotaAlert}
-                    className="min-h-[44px] flex-1 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-blue-600"
-                  >
-                    Dismiss
-                  </button>
-                  <button
-                    type="button"
+                    data-testid="quota-auto-continue-btn"
                     onClick={() =>
-                      onExtractFromQuotaAlert(
+                      onContinueSameProviderFromQuota(
                         webViewRefs.current[quotaAlert.tabId] ??
                           webViewRefs.current[state.activeTabId] ??
                           null
                       )
                     }
-                    className="min-h-[44px] flex-[1.4] rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600"
+                    className="min-h-[44px] w-full rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600"
                   >
-                    Extract &amp; Transfer Now
+                    Continue in Next {getPreset(quotaAlert.providerId).label} Account
                   </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={onDismissQuotaAlert}
+                      className="min-h-[42px] flex-1 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-blue-600"
+                    >
+                      Dismiss
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="quota-manual-picker-btn"
+                      onClick={() =>
+                        onExtractFromQuotaAlert(
+                          webViewRefs.current[quotaAlert.tabId] ??
+                            webViewRefs.current[state.activeTabId] ??
+                            null
+                        )
+                      }
+                      className="min-h-[42px] flex-[1.4] rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-900 hover:bg-slate-50 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600"
+                    >
+                      Choose Another AI
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1059,7 +1206,22 @@ export function MobileDeviceSimulator({
                   Scraped {longChatAlert.charCount.toLocaleString()} characters on {longChatAlert.providerLabel} (threshold: {longChatAlert.thresholdChars.toLocaleString()}). Summarize or compress before hitting a quota limit?
                 </p>
 
-                <div className="mt-4 grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  data-testid="long-chat-auto-continue-btn"
+                  onClick={() =>
+                    onContinueSameProviderFromLongChat(
+                      webViewRefs.current[longChatAlert.tabId] ??
+                        webViewRefs.current[state.activeTabId] ??
+                        null
+                    )
+                  }
+                  className="mt-4 min-h-[44px] w-full rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600"
+                >
+                  Continue in Next {getPreset(longChatAlert.providerId).label} Account
+                </button>
+
+                <div className="mt-2.5 grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={() =>
@@ -1075,6 +1237,7 @@ export function MobileDeviceSimulator({
                   </button>
                   <button
                     type="button"
+                    data-testid="long-chat-manual-picker-btn"
                     onClick={() =>
                       onExtractFromLongChatAlert(
                         webViewRefs.current[longChatAlert.tabId] ??
@@ -1082,9 +1245,9 @@ export function MobileDeviceSimulator({
                           null
                       )
                     }
-                    className="min-h-[42px] rounded-xl bg-blue-600 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600"
+                    className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 hover:bg-slate-50 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600"
                   >
-                    Extract &amp; Transfer
+                    Choose Another AI
                   </button>
                 </div>
 
@@ -1097,6 +1260,18 @@ export function MobileDeviceSimulator({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* Material 3 Saved Briefs & History Archive Dialog */}
+          {showSavedBriefsArchive && (
+            <SavedBriefsArchiveDialogMirror
+              transcripts={savedTranscripts}
+              topics={state.topics}
+              onReinject={onReinjectSavedBrief}
+              onCopyBrief={onCopySavedBrief}
+              onExportMd={onExportSavedTranscript}
+              onDismiss={onCloseSavedBriefsArchive}
+            />
           )}
 
           {/* Material 3 AlertDialog Mirror for Quick Summary ('Summarize Chat Only') */}
@@ -1705,6 +1880,9 @@ function SettingsScreenMirror({
   const [chunkSizeText, setChunkSizeText] = useState<string>(
     String(currentSettings.chunkSizeChars)
   );
+  const [autoContinueSameProvider, setAutoContinueSameProvider] = useState<boolean>(
+    currentSettings.autoContinueSameProvider ?? true
+  );
   const [showApiKey, setShowApiKey] = useState(false);
   const [showScraperEditor, setShowScraperEditor] = useState(false);
   const [scraperJsonDraft, setScraperJsonDraft] = useState(scraperConfigJson);
@@ -1718,6 +1896,7 @@ function SettingsScreenMirror({
     setApiKey(currentSettings.apiKey);
     setModelName(currentSettings.modelName);
     setChunkSizeText(String(currentSettings.chunkSizeChars));
+    setAutoContinueSameProvider(currentSettings.autoContinueSameProvider ?? true);
   }, [currentSettings]);
 
   useEffect(() => {
@@ -1772,6 +1951,7 @@ function SettingsScreenMirror({
       chunkSizeChars: Number.isFinite(parsedChunk)
         ? parsedChunk
         : DEFAULT_COMPRESSION_SETTINGS.chunkSizeChars,
+      autoContinueSameProvider,
     });
   };
 
@@ -1827,6 +2007,37 @@ function SettingsScreenMirror({
             <span
               className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
                 darkModeForWebsites ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+          <div className="min-w-0">
+            <label
+              htmlFor="settings-auto-continue-same-provider"
+              className="block cursor-pointer text-xs font-semibold text-slate-900"
+            >
+              Auto-Continue to Same-Provider Account (#1 → #2)
+            </label>
+            <p className="mt-0.5 text-[10.5px] leading-snug text-slate-500">
+              Automatically rotates to another non-cooldown slot of the exact same AI provider and clicks Send. Falls back to picker if none exist.
+            </p>
+          </div>
+          <button
+            id="settings-auto-continue-same-provider"
+            type="button"
+            role="switch"
+            aria-checked={autoContinueSameProvider}
+            data-testid="toggle-auto-continue-same-provider"
+            onClick={() => setAutoContinueSameProvider((v) => !v)}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+              autoContinueSameProvider ? 'bg-blue-600' : 'bg-slate-300'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                autoContinueSameProvider ? 'translate-x-6' : 'translate-x-1'
               }`}
             />
           </button>
@@ -2183,6 +2394,7 @@ interface PersistentWebViewViewportProps {
   onUpdateScroll: (scrollY: number) => void;
   onQuotaDetected: (reason: string) => void;
   onLongChatThresholdExceeded: (charCount: number) => void;
+  onLiveContextMeasured: (charCount: number) => void;
 }
 
 function PersistentWebViewViewport({
@@ -2209,6 +2421,7 @@ function PersistentWebViewViewport({
   onUpdateScroll,
   onQuotaDetected,
   onLongChatThresholdExceeded,
+  onLiveContextMeasured,
 }: PersistentWebViewViewportProps) {
   const localRootRef = useRef<HTMLDivElement | null>(null);
   const contentEditableRef = useRef<HTMLDivElement | null>(null);
@@ -2217,8 +2430,10 @@ function PersistentWebViewViewport({
   const lastAlertedCharCountRef = useRef<number>(0);
   const onQuotaDetectedRef = useRef(onQuotaDetected);
   const onLongChatThresholdRef = useRef(onLongChatThresholdExceeded);
+  const onLiveContextMeasuredRef = useRef(onLiveContextMeasured);
   onQuotaDetectedRef.current = onQuotaDetected;
   onLongChatThresholdRef.current = onLongChatThresholdExceeded;
+  onLiveContextMeasuredRef.current = onLiveContextMeasured;
 
   const usesContentEditable = preset.id === 'claude' || preset.id === 'gemini';
 
@@ -2261,6 +2476,7 @@ function PersistentWebViewViewport({
     const runCharThresholdScan = () => {
       const now = Date.now();
       const charCount = measureChatCharacterCountInDom(root, profile);
+      onLiveContextMeasuredRef.current(charCount);
       const evalRes = evaluateLongChatThreshold({
         charCount,
         thresholdChars: profile.quotaTriggers.longChatThresholdChars,
@@ -2750,6 +2966,164 @@ function PersistentWebViewViewport({
           </button>
         </div>
       </form>
+    </div>
+  );
+}
+
+function SavedBriefsArchiveDialogMirror({
+  transcripts,
+  topics,
+  onReinject,
+  onCopyBrief,
+  onExportMd,
+  onDismiss,
+}: {
+  transcripts: SavedTranscriptRecord[];
+  topics: TopicWorkspace[];
+  onReinject: (record: SavedTranscriptRecord) => void;
+  onCopyBrief: (record: SavedTranscriptRecord) => void;
+  onExportMd: (record: SavedTranscriptRecord) => void;
+  onDismiss: () => void;
+}) {
+  const [selectedTopicFilter, setSelectedTopicFilter] = useState<string>('ALL');
+
+  const filtered =
+    selectedTopicFilter === 'ALL'
+      ? transcripts
+      : (() => {
+          const topic = topics.find((t) => t.topicId === selectedTopicFilter);
+          const chainId = topic?.activeChainId;
+          return chainId ? transcripts.filter((item) => item.chainId === chainId) : [];
+        })();
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="saved-briefs-archive-title"
+      data-testid="saved-briefs-archive-dialog"
+      className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-3.5 backdrop-blur-[1px]"
+    >
+      <div className="flex max-h-[88%] w-full flex-col rounded-2xl bg-white p-4 shadow-2xl">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <History className="h-5 w-5 shrink-0 text-indigo-600" aria-hidden="true" />
+            <h3
+              id="saved-briefs-archive-title"
+              className="truncate font-display text-sm font-semibold text-slate-900"
+            >
+              Saved Briefs &amp; History ({filtered.length})
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Close saved briefs archive"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="mt-2.5 flex items-center gap-1.5 overflow-x-auto pb-1">
+          <button
+            type="button"
+            data-testid="archive-filter-ALL"
+            onClick={() => setSelectedTopicFilter('ALL')}
+            className={`min-h-[30px] shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+              selectedTopicFilter === 'ALL'
+                ? 'border-blue-600 bg-blue-600 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            All Topics
+          </button>
+          {topics.slice(0, 3).map((topic) => (
+            <button
+              key={topic.topicId}
+              type="button"
+              data-testid={`archive-filter-${topic.topicId}`}
+              onClick={() => setSelectedTopicFilter(topic.topicId)}
+              className={`min-h-[30px] shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+                selectedTopicFilter === topic.topicId
+                  ? 'border-blue-600 bg-blue-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {topic.title}
+            </button>
+          ))}
+        </div>
+
+        <div className="mt-2.5 flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+          {filtered.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
+              No saved briefs match this topic yet. Extract or summarize any chat to store it here.
+            </div>
+          ) : (
+            filtered.map((entry) => {
+              const dt = new Date(entry.createdAtEpochMs);
+              const tsLabel = `${dt.toLocaleDateString()} · ${dt.toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}`;
+              return (
+                <div
+                  key={entry.id}
+                  data-testid={`archive-entry-${entry.id}`}
+                  className="rounded-xl border border-slate-200 bg-slate-50 p-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-xs font-semibold text-slate-900">
+                      {entry.providerLabel} · Hop #{entry.hopNumber}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
+                      {entry.markdownContent.length.toLocaleString()} chars
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[10.5px] text-slate-500">
+                    {tsLabel} · {entry.messageCount} msgs
+                  </p>
+                  <div className="mt-2 grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid={`archive-reinject-${entry.id}`}
+                      onClick={() => onReinject(entry)}
+                      className="min-h-[32px] rounded-lg bg-slate-900 px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      Re-inject
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`archive-copy-${entry.id}`}
+                      onClick={() => onCopyBrief(entry)}
+                      className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    >
+                      Copy Brief
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`archive-export-${entry.id}`}
+                      onClick={() => onExportMd(entry)}
+                      className="min-h-[32px] rounded-lg border border-slate-300 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    >
+                      Export .md
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="mt-3 min-h-[38px] w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+        >
+          Close
+        </button>
+      </div>
     </div>
   );
 }

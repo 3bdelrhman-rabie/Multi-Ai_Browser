@@ -12,23 +12,32 @@ import {
   assignRelayChainToTab,
   attachFileToTab,
   clearTabCooldown,
+  clearUnsentDraftBackup,
+  computeTabChatCharacterCount,
   containsWvFlag,
   createInitialBrowserState,
   createTopicWorkspace,
+  dismissTabDraftBackup,
   evaluateOAuthCompatibility,
+  findNextAvailableSameProviderSlot,
   formatCooldownRemaining,
   getActiveTopicWorkspace,
   getCurrentTabUrl,
+  getDraftBackupStorageKey,
+  getLiveContextUsage,
   goBackTab,
   goForwardTab,
   injectSimulatedLongChatMessages,
+  loadUnsentDraftBackup,
   markTabCooldown,
   navigateTab,
   parsePersistedBrowserSession,
   reloadTab,
   removeAccountTab,
   resolveEffectiveUserAgent,
+  restoreTabDraft,
   sanitizeUserAgentToChromeMobile,
+  saveUnsentDraftBackup,
   selectBrowserTab,
   sendTabMessage,
   serializeBrowserSession,
@@ -42,12 +51,15 @@ import {
   touchLruPoolForBackgroundTab,
   triggerGoogleOAuthFlow,
   updateTabDraft,
+  updateTabLiveContextCharCount,
   updateWebViewConfig,
 } from './browserEngine';
 import {
   DEFAULT_QUOTA_TRIGGERS,
+  DEEP_SCROLL_HYDRATION_CONFIG,
   LONG_CHAT_STEP_INCREMENT_CHARS,
   buildChatMarkdownDownloadFilename,
+  buildScrollUpHydrationScript,
   buildTimestampFilename,
   evaluateLongChatThreshold,
   evaluateQuotaCandidates,
@@ -66,6 +78,7 @@ import {
   buildDeterministicHandoffBrief,
   buildHandoffFilename,
   compressTranscriptWithSettings,
+  sanitizeCompressionSettings,
   splitMarkdownIntoChunks,
 } from './compressionEngine';
 import {
@@ -77,6 +90,7 @@ import {
   isPromptInputReadyInDom,
   isStrictQuotaProvider,
   shouldDefaultAttachRawMd,
+  stripExternalLinks,
 } from './handoffInjector';
 import { buildZipBytes } from './zipBuilder';
 
@@ -2300,7 +2314,206 @@ test('Operit two-tier compaction, cookie-free summarization, 18s deep-scroll hyd
   assert.ok(browserBarsKt.includes('statusBarsPadding'));
 });
 
+test('findNextAvailableSameProviderSlot strictly matches same provider, skips cooled-down slots, and never jumps providers', () => {
+  const nowMs = 1_700_000_000_000;
+  let state = createInitialBrowserState();
+  state = addAccountTab(state, 'claude').nextState; // claude-2
 
+  const firstHop = findNextAvailableSameProviderSlot(state, 'claude-1', nowMs);
+  assert.equal(firstHop?.tabId, 'claude-2');
+  assert.equal(firstHop?.presetId, 'claude');
 
+  // If Claude #2 is in cooldown, NEVER fall back to ChatGPT/Gemini/DeepSeek
+  state = markTabCooldown(state, 'claude-2', nowMs);
+  const noSameProviderFree = findNextAvailableSameProviderSlot(state, 'claude-1', nowMs + 1_000);
+  assert.equal(noSameProviderFree, null);
 
+  // When only one ChatGPT slot exists, returns null instead of cross-model jumping
+  assert.equal(findNextAvailableSameProviderSlot(state, 'chatgpt-1', nowMs), null);
+});
 
+test('stripExternalLinks sanitizes http(s)/content URIs and buildTransferPrompt omits external links', () => {
+  const dirtyBrief = [
+    '## 1. Core Goal',
+    'Inspect https://claude.ai/chat/abc-123 and content://com.multiai.browser.fileprovider/transcripts/raw.md.',
+    'Keep local file paths like `app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt` intact.',
+  ].join('\n');
+
+  const cleaned = stripExternalLinks(dirtyBrief);
+  assert.equal(cleaned.includes('https://'), false);
+  assert.equal(cleaned.includes('content://'), false);
+  assert.ok(cleaned.includes('[link removed]'));
+  assert.ok(cleaned.includes('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt'));
+
+  const prompt = buildTransferPrompt({
+    handoffBriefContent: dirtyBrief,
+    sourceProviderLabel: 'Claude #1',
+    rawTranscriptFileName: 'chat.md',
+    attachRawMd: false,
+  });
+  assert.equal(prompt.includes('https://'), false);
+  assert.equal(prompt.includes('content://'), false);
+  assert.ok(prompt.includes('Claude #1'));
+});
+
+test('CompressionSettings autoContinueSameProvider defaults to true and sanitizes cleanly', () => {
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.autoContinueSameProvider, true);
+  assert.equal(sanitizeCompressionSettings({}).autoContinueSameProvider, true);
+  assert.equal(
+    sanitizeCompressionSettings({ autoContinueSameProvider: false }).autoContinueSameProvider,
+    false
+  );
+});
+
+test('getLiveContextUsage formats k-counter and flips to amber warning at >=75% threshold', () => {
+  const zero = getLiveContextUsage(0, 25_000);
+  assert.equal(zero.label, '0k / 25k');
+  assert.equal(zero.isAmberWarning, false);
+
+  const below = getLiveContextUsage(18_749, 25_000);
+  assert.equal(below.label, '18k / 25k');
+  assert.equal(below.isAmberWarning, false);
+
+  const threshold = getLiveContextUsage(18_750, 25_000);
+  assert.equal(threshold.label, '18k / 25k');
+  assert.equal(threshold.isAmberWarning, true);
+
+  const full = getLiveContextUsage(26_400, 25_000);
+  assert.equal(full.label, '26k / 25k');
+  assert.equal(full.isAmberWarning, true);
+});
+
+test('draft backup guardian preserves unsent draft across reloadTab, restores/dismisses cleanly, and clears on sendTabMessage', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const storageMap = new Map<string, string>();
+  (globalThis as { window: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+    },
+  };
+
+  try {
+    let state = createInitialBrowserState();
+    state = updateTabDraft(state, 'claude-1', 'Unsent engineering handoff instructions');
+    assert.equal(
+      storageMap.get(getDraftBackupStorageKey('claude-1')),
+      'Unsent engineering handoff instructions'
+    );
+    assert.equal(loadUnsentDraftBackup('claude-1'), 'Unsent engineering handoff instructions');
+
+    // Reload clears live input and surfaces restorableDraftText pill
+    state = reloadTab(state, 'claude-1');
+    assert.equal(state.tabs['claude-1'].draftPrompt, '');
+    assert.equal(
+      state.tabs['claude-1'].restorableDraftText,
+      'Unsent engineering handoff instructions'
+    );
+
+    // Restore puts text back into draftPrompt and hides pill
+    state = restoreTabDraft(state, 'claude-1');
+    assert.equal(state.tabs['claude-1'].draftPrompt, 'Unsent engineering handoff instructions');
+    assert.equal(state.tabs['claude-1'].restorableDraftText, null);
+
+    // Sending clears backup from storage & updates liveContextCharCount
+    state = sendTabMessage(state, 'claude-1', state.tabs['claude-1'].draftPrompt);
+    assert.equal(loadUnsentDraftBackup('claude-1'), null);
+    assert.ok(state.tabs['claude-1'].liveContextCharCount > 0);
+    assert.equal(
+      state.tabs['claude-1'].liveContextCharCount,
+      computeTabChatCharacterCount(state.tabs['claude-1'])
+    );
+
+    // Dismissing pill clears storage backup
+    saveUnsentDraftBackup('chatgpt-1', 'Temporary draft');
+    state = updateTabDraft(state, 'chatgpt-1', 'Temporary draft');
+    state = reloadTab(state, 'chatgpt-1');
+    assert.equal(state.tabs['chatgpt-1'].restorableDraftText, 'Temporary draft');
+    state = dismissTabDraftBackup(state, 'chatgpt-1');
+    assert.equal(state.tabs['chatgpt-1'].restorableDraftText, null);
+    assert.equal(loadUnsentDraftBackup('chatgpt-1'), null);
+
+    // Explicit live context update
+    state = updateTabLiveContextCharCount(state, 'chatgpt-1', 21_500);
+    assert.equal(state.tabs['chatgpt-1'].liveContextCharCount, 21_500);
+    clearUnsentDraftBackup('claude-1');
+  } finally {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  }
+});
+
+test('short-chat fast exit hydration script config completes rapidly while preserving 18s long-chat budgets', () => {
+  assert.equal(DEEP_SCROLL_HYDRATION_CONFIG.fastExitMaxTurns, 6);
+  assert.equal(DEEP_SCROLL_HYDRATION_CONFIG.fastExitMaxScrollTop, 5);
+  const script = buildScrollUpHydrationScript(18_000);
+  assert.ok(script.includes('fastExit'));
+  assert.ok(script.includes('renderedTurns < 6'));
+  assert.ok(script.includes('window.scrollY <= 5'));
+});
+
+test('daily-driver auto-rotation, saved briefs archive, draft guardian, live context badge, and zero pull-to-refresh are synced in Kotlin & JUnit tests', () => {
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+
+  const kotlinFiles = [
+    'app/src/main/java/com/multiai/browser/model/AiTab.kt',
+    'app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt',
+    'app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt',
+    'app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt',
+    'app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt',
+    'app/src/main/java/com/multiai/browser/webview/QuotaDetectorBridge.kt',
+    'app/src/main/java/com/multiai/browser/webview/WebViewPool.kt',
+    'app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt',
+    'app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt',
+    'app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt',
+  ];
+
+  // Assert NO pull-to-refresh anywhere in Kotlin source
+  for (const file of kotlinFiles) {
+    const content = readApp(file);
+    assert.equal(/PullToRefresh|pullToRefresh|SwipeRefresh/i.test(content), false, `Found unexpected pull-to-refresh in ${file}`);
+  }
+
+  const aiTabKt = readApp('app/src/main/java/com/multiai/browser/model/AiTab.kt');
+  assert.ok(aiTabKt.includes('liveContextCharCount'));
+  assert.ok(aiTabKt.includes('restorableDraftText'));
+  assert.ok(aiTabKt.includes('showSavedBriefsArchive'));
+  assert.ok(aiTabKt.includes('savedTranscripts'));
+
+  const browserBarsKt = readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt');
+  assert.ok(browserBarsKt.includes('Saved Briefs & History'));
+  assert.ok(browserBarsKt.includes('Copy Chat URL'));
+  assert.ok(browserBarsKt.includes('Open in External Browser'));
+  assert.ok(browserBarsKt.includes('liveContextCharCount'));
+
+  const webViewPoolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  assert.ok(webViewPoolKt.includes('MultiAiDraftBridge'));
+  assert.ok(webViewPoolKt.includes('buildDraftGuardianScript'));
+  assert.ok(webViewPoolKt.includes('__multiai_draft_backup_'));
+
+  const browserVmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  assert.ok(browserVmKt.includes('findAvailableSameProviderSlot'));
+  assert.ok(browserVmKt.includes('continueInNextSameProviderAccountOrPicker'));
+  assert.ok(browserVmKt.includes('reinjectSavedTranscriptIntoActiveTab'));
+  assert.ok(browserVmKt.includes('restoreUnsentDraftActiveTab'));
+  assert.ok(browserVmKt.includes('delay(100L)'));
+
+  const browserScreenKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt');
+  assert.ok(browserScreenKt.includes('Restore Unsent Draft'));
+  assert.ok(browserScreenKt.includes('SavedBriefsArchiveDialog'));
+  assert.ok(browserScreenKt.includes('Continue in Next'));
+
+  const handoffTestKt = readApp('app/src/test/java/com/multiai/browser/HandoffInjectorTest.kt');
+  assert.ok(handoffTestKt.includes('stripExternalLinks'));
+  const transcriptTestKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  assert.ok(transcriptTestKt.includes('fastExit'));
+});

@@ -43,6 +43,17 @@ export interface PromptInjectionResult {
   reason?: string;
 }
 
+const EXTERNAL_LINK_REGEX = /\b(?:https?|content):\/\/[^\s)\]>]+/gi;
+
+export function stripExternalLinks(text: string): string {
+  return text
+    .replace(EXTERNAL_LINK_REGEX, '[link removed]')
+    .replace(/\(\s*\[link removed\]\s*\)/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function buildTransferPrompt(params: {
   handoffBriefContent: string;
   sourceProviderLabel: string;
@@ -55,13 +66,14 @@ export function buildTransferPrompt(params: {
     rawTranscriptFileName,
     attachRawMd = false,
   } = params;
+  const cleanBrief = stripExternalLinks(handoffBriefContent);
   return [
     `I am continuing an engineering conversation transferred from ${sourceProviderLabel} because the session hit a usage limit or required cross-model handoff.`,
     attachRawMd
       ? `Below is the Self-Sufficient State Snapshot brief alongside the attached raw transcript file \`${rawTranscriptFileName}\`. Review all 5 sections carefully and await my next instruction:`
       : 'Below is the Self-Sufficient State Snapshot handoff brief (Brief-Only Mode to preserve your quota; raw `.md` omitted because active code, file paths, schemas, and constraints are preserved verbatim). Review all 5 sections and await my next instruction:',
     '',
-    handoffBriefContent.trim(),
+    cleanBrief,
   ].join('\n');
 }
 
