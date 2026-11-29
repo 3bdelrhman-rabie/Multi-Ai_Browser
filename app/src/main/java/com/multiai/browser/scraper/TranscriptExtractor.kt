@@ -1662,8 +1662,8 @@ object TranscriptExtractor {
                   if (isChatGptShare) {
                     try {
                       var loaderData = window.__reactRouterContext && window.__reactRouterContext.state && window.__reactRouterContext.state.loaderData;
-                      var shareData = loaderData && loaderData['routes/share.$shareId.($action)'] && loaderData['routes/share.$shareId.($action)'].serverResponse && loaderData['routes/share.$shareId.($action)'].serverResponse.data;
-                      if (shareData && shareData.mapping) {
+                     var shareData = loaderData && loaderData['routes/share.${'$'}shareId.(${'$'}action)'] && loaderData['routes/share.${'$'}shareId.(${'$'}action)'].serverResponse && loaderData['routes/share.${'$'}shareId.(${'$'}action)'].serverResponse.data;
+                    if (shareData && shareData.mapping) {
                         processChatGptConversation(shareData);
                         return JSON.stringify({ started: true, supported: true, immediate: true, tier: 1, provider: 'chatgpt' });
                       }
