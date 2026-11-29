@@ -51,13 +51,21 @@ data class CompressionSettings(
     val apiKey: String = "",
     val modelName: String = "gemini-2.5-flash",
     val chunkSizeChars: Int = DEFAULT_CHUNK_SIZE_CHARS,
-    val autoContinueSameProvider: Boolean = true
+    val targetBudgetChars: Int = DEFAULT_TARGET_BUDGET_CHARS,
+    val autoContinueSameProvider: Boolean = true,
+    val verbatimTailTurns: Int = DEFAULT_VERBATIM_TAIL_TURNS
 ) {
     companion object {
         const val DEFAULT_SUMMARIZER_TAB_ID = "deepseek-1"
         const val DEFAULT_CHUNK_SIZE_CHARS = 12_000
         const val MIN_CHUNK_SIZE_CHARS = 2_000
         const val MAX_CHUNK_SIZE_CHARS = 100_000
+        const val DEFAULT_TARGET_BUDGET_CHARS = 18_000
+        const val MIN_TARGET_BUDGET_CHARS = 4_000
+        const val MAX_TARGET_BUDGET_CHARS = 60_000
+        const val DEFAULT_VERBATIM_TAIL_TURNS = 6
+        const val MIN_VERBATIM_TAIL_TURNS = 2
+        const val MAX_VERBATIM_TAIL_TURNS = 12
     }
 }
 
@@ -90,6 +98,14 @@ class CompressionSettingsRepository(appContext: Context) {
             chunkSizeChars = updated.chunkSizeChars.coerceIn(
                 CompressionSettings.MIN_CHUNK_SIZE_CHARS,
                 CompressionSettings.MAX_CHUNK_SIZE_CHARS
+            ),
+            targetBudgetChars = updated.targetBudgetChars.coerceIn(
+                CompressionSettings.MIN_TARGET_BUDGET_CHARS,
+                CompressionSettings.MAX_TARGET_BUDGET_CHARS
+            ),
+            verbatimTailTurns = updated.verbatimTailTurns.coerceIn(
+                CompressionSettings.MIN_VERBATIM_TAIL_TURNS,
+                CompressionSettings.MAX_VERBATIM_TAIL_TURNS
             )
         )
 
@@ -101,7 +117,9 @@ class CompressionSettingsRepository(appContext: Context) {
             .putString(KEY_API_KEY, sanitized.apiKey)
             .putString(KEY_MODEL_NAME, sanitized.modelName)
             .putInt(KEY_CHUNK_SIZE, sanitized.chunkSizeChars)
+            .putInt(KEY_TARGET_BUDGET_CHARS, sanitized.targetBudgetChars)
             .putBoolean(KEY_AUTO_CONTINUE_SAME_PROVIDER, sanitized.autoContinueSameProvider)
+            .putInt(KEY_VERBATIM_TAIL_TURNS, sanitized.verbatimTailTurns)
             .apply()
 
         _settings.value = sanitized
@@ -141,7 +159,21 @@ class CompressionSettingsRepository(appContext: Context) {
                 CompressionSettings.MIN_CHUNK_SIZE_CHARS,
                 CompressionSettings.MAX_CHUNK_SIZE_CHARS
             )
+        val targetBudgetChars = prefs.getInt(
+            KEY_TARGET_BUDGET_CHARS,
+            CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS
+        ).coerceIn(
+            CompressionSettings.MIN_TARGET_BUDGET_CHARS,
+            CompressionSettings.MAX_TARGET_BUDGET_CHARS
+        )
         val autoContinueSameProvider = prefs.getBoolean(KEY_AUTO_CONTINUE_SAME_PROVIDER, true)
+        val verbatimTailTurns = prefs.getInt(
+            KEY_VERBATIM_TAIL_TURNS,
+            CompressionSettings.DEFAULT_VERBATIM_TAIL_TURNS
+        ).coerceIn(
+            CompressionSettings.MIN_VERBATIM_TAIL_TURNS,
+            CompressionSettings.MAX_VERBATIM_TAIL_TURNS
+        )
 
         return CompressionSettings(
             summarizationMode = summarizationMode,
@@ -151,7 +183,9 @@ class CompressionSettingsRepository(appContext: Context) {
             apiKey = apiKey,
             modelName = modelName,
             chunkSizeChars = chunkSize,
-            autoContinueSameProvider = autoContinueSameProvider
+            targetBudgetChars = targetBudgetChars,
+            autoContinueSameProvider = autoContinueSameProvider,
+            verbatimTailTurns = verbatimTailTurns
         )
     }
 
@@ -181,6 +215,8 @@ class CompressionSettingsRepository(appContext: Context) {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_MODEL_NAME = "model_name"
         private const val KEY_CHUNK_SIZE = "chunk_size_chars"
+        private const val KEY_TARGET_BUDGET_CHARS = "target_budget_chars"
         private const val KEY_AUTO_CONTINUE_SAME_PROVIDER = "auto_continue_same_provider"
+        private const val KEY_VERBATIM_TAIL_TURNS = "verbatim_tail_turns"
     }
 }

@@ -35,6 +35,7 @@ import themeKt from '../../app/src/main/java/com/multiai/browser/ui/theme/Theme.
 import mainActivityKt from '../../app/src/main/java/com/multiai/browser/MainActivity.kt?raw';
 import filePathsXml from '../../app/src/main/res/xml/file_paths.xml?raw';
 import userAgentSanitizerTestKt from '../../app/src/test/java/com/multiai/browser/UserAgentSanitizerTest.kt?raw';
+import sessionIsolationManagerTestKt from '../../app/src/test/java/com/multiai/browser/SessionIsolationManagerTest.kt?raw';
 import transcriptExtractorTestKt from '../../app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt?raw';
 import quotaDetectorTestKt from '../../app/src/test/java/com/multiai/browser/QuotaDetectorTest.kt?raw';
 import compressionServiceTestKt from '../../app/src/test/java/com/multiai/browser/CompressionServiceTest.kt?raw';
@@ -57,7 +58,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'MainActivity.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'ComponentActivity with edge-to-edge insets, AppCompatDelegate/UiModeManager dark mode sync, SAF CreateDocument("text/markdown"), RECORD_AUDIO, and file chooser.',
+    summary: 'ComponentActivity with edge-to-edge insets, deduplicated dark mode sync, onConfigurationChanged WebView theme refresh, SAF CreateDocument("text/markdown"), expanded image/code MIME file chooser, and clean teardown onDestroy.',
     content: mainActivityKt,
   },
   {
@@ -73,7 +74,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SettingsScreen.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Material 3 settings with Dark Mode for Websites, Auto-Continue Same-Provider Account (#1 -> #2) toggle, Operit Smart Local default, Quick Provider Presets, and live scraper_profiles.json editor.',
+    summary: 'Material 3 settings with Dark Mode for Websites, Auto-Continue Same-Provider (#1 -> #2), Target Handoff Budget (4k-60k chars), Verbatim Tail Window (2-12 turns), Quick Provider Presets, and live scraper_profiles.json editor.',
     content: settingsScreenKt,
   },
   {
@@ -81,7 +82,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'PersistentWebViewHost.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Persistent FrameLayout host keeping active LRU WebViews attached, detaching evicted Views, and rendering a Material 3 Connection Error — Tap to Retry overlay.',
+    summary: 'Persistent FrameLayout host keeping active LRU WebViews attached without bringToFront IME thrashing, disabling focusability on hidden tabs or Connection Error overlays, calling syncTabVisibilityAndLifecycle, and rendering recovery UI.',
     content: persistentWebViewHostKt,
   },
   {
@@ -105,7 +106,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool with DraftBackupBridge crash/reload protection, hardware layer acceleration, FORCE_DARK + ALGORITHMIC_DARKENING, CookieManager flush, async cookie swaps, and Downloads.',
+    summary: '2-slot LRU WebView pool with X-Requested-With suppression, HTTPS upgrade, cleartext/tracker blocking, fail-closed SSL, saveFormData=false, destroyed/paused async JS safety, nested-node Draft Guardian, IME focus scroll, and RFC 5987 downloads.',
     content: webViewPoolKt,
   },
   {
@@ -113,7 +114,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'SessionIsolationManager.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Preserves Google Sign-In & accounts.google.com cookies across non-Google switches and swaps domain cookies selectively via suspendCancellableCoroutine on same-provider slot changes.',
+    summary: 'Domain-partitioned isolation with dirty-checked cookie/storage writes, CookieManager runCatching guards, deleted-slot live cookie scrub, dual localStorage/sessionStorage v2 isolation, and shared OAuth protection.',
     content: sessionIsolationManagerKt,
   },
   {
@@ -129,7 +130,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'UserAgentSanitizer.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strips "; wv" and Version/x.y tokens for Google OAuth and switches cleanly between Mobile Chrome and Desktop Chrome User-Agents.',
+    summary: 'Strips control chars (\\u0000/\\r/\\n), "; wv", and Version/x.y tokens for Google OAuth while switching cleanly between Mobile Chrome and Desktop Chrome User-Agents.',
     content: userAgentSanitizerKt,
   },
   {
@@ -145,7 +146,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'TranscriptExtractor.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'DOM scraper with <500ms short-chat fast-exit + 18s MutationObserver deep-scroll hydration, individual turn bubble extraction, and chronological ### Turn 1..N Markdown.',
+    summary: 'Two-tier extractor (chatgpt-exporter + deepseek-exporter + SingleFile + Turndown v7.2.5): Tier 1 session-API fetch (/c, /g, /share, workspace, Canvas, Claude tree, DeepSeek cache_version=0 + biz_code + branch tree + FILE + <think> + SEARCH citations) + Tier 2 hydration, KaTeX, whitespace-collapsed/flanked Markdown, shortest-unused inline backticks, escaped links/images, ol[start], rich tables, and dynamic fences.',
     content: transcriptExtractorKt,
   },
   {
@@ -153,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Operit-Style Two-Tier Context Compactor (rolling verified state + verbatim last-6-turns tail) with auto-Send DOM trigger and CookieJar.NO_COOKIES.',
+    summary: 'Operit + Cline + Roo Code compactor: latest-wins dedup, Smart Code Folding, dynamic fences, fence-aware chunking, prose-only constraints, ANSI/log scrub, Retry-After backoff, max_completion_tokens, 413 overflow recovery, and CookieJar.NO_COOKIES.',
     content: compressionServiceKt,
   },
   {
@@ -161,7 +162,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'HandoffInjector.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Link-free transfer prompt builder (stripExternalLinks), input readiness poller, DOM injector, and File/DataTransfer ClipboardEvent paste + input[type=file] .md attachment.',
+    summary: 'ChatHub + ChatGPTBox injector: Shadow-DOM & iframe traversal, computed visibility/inert guards, IME compositionend, delta _valueTracker, didApplyPrompt verification, Trusted-Types <p> fallback, composed events, accept-type filter, and pasteHandled drag-drop.',
     content: handoffInjectorKt,
   },
   {
@@ -169,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates strict same-provider #1 -> #2 auto-rotation + auto-Send, Saved Briefs archive actions, draft backup restore, live context badge telemetry, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction, same-provider #1 -> #2 auto-rotation + auto-Send, Saved Briefs archive, draft restore, structured parseAttachmentResult, accept-filtered one-shot file chooser, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -193,7 +194,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionSettingsRepository.kt',
     group: 'Room & Export',
     language: 'kotlin',
-    summary: 'EncryptedSharedPreferences persisting autoContinueSameProvider (default true), SummarizationMode (LOCAL_DETERMINISTIC default), and API settings.',
+    summary: 'EncryptedSharedPreferences persisting autoContinueSameProvider (default true), targetBudgetChars (default 18k), verbatimTailTurns (2-12, default 6), SummarizationMode (LOCAL_DETERMINISTIC default), and API settings.',
     content: compressionSettingsRepositoryKt,
   },
   {
@@ -249,7 +250,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'scraper_profiles.json',
     group: 'Gradle & Assets',
     language: 'json',
-    summary: 'Customizable DOM selectors, inputSelectors, fileInputSelector, and quotaTriggers for ChatGPT, Claude, Gemini, and DeepSeek.',
+    summary: 'Hardened DOM selectors ([data-turn-key], .bg-user-message), DeepSeek DeepThink/search/citation stripSelectors (.ds-think-content, .ds-thinking, .ds-markdown-cite), ChatGPT/Claude/Gemini/DeepSeek inputSelectors, fileInputSelector, and quotaTriggers.',
     content: scraperProfilesJson,
   },
   {
@@ -257,7 +258,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'AndroidManifest.xml',
     group: 'Gradle & Assets',
     language: 'xml',
-    summary: 'Declares INTERNET, RECORD_AUDIO, maxSdkVersion=28 storage permission, FileProvider authority, and MainActivity configChanges.',
+    summary: 'Declares INTERNET, RECORD_AUDIO, allowBackup=false, WebView.MetricsOptOut=true, FileProvider authority, and MainActivity configChanges (including smallestScreenSize and uiMode).',
     content: androidManifest,
   },
   {
@@ -349,11 +350,19 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     content: userAgentSanitizerTestKt,
   },
   {
+    path: 'app/src/test/java/com/multiai/browser/SessionIsolationManagerTest.kt',
+    name: 'SessionIsolationManagerTest.kt',
+    group: 'Tests',
+    language: 'kotlin',
+    summary: 'JUnit 4 tests verifying Google/Apple/Auth0/Microsoft OAuth preservation, same-provider CookieSwapPlan, OAuth popup return, X-Requested-With suppression, RFC 5987 filenames, v2 sessionStorage, HTTPS upgrade, and tracker filtering.',
+    content: sessionIsolationManagerTestKt,
+  },
+  {
     path: 'app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt',
     name: 'TranscriptExtractorTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 unit tests verifying chronological Markdown formatting, ChatGPT/Claude/Gemini extraction, and 25-cycle / 18s MutationObserver deep-scroll hydration.',
+    summary: 'JUnit 4 tests verifying Tier 1 ChatGPT/Claude/DeepSeek (envelope biz_code, branches, FILE attachments, <think> strip, SEARCH citations, cache_version=0), Tier 2 reversed-scroller/KaTeX/Turndown rules, and 18s hydration.',
     content: transcriptExtractorTestKt,
   },
   {
@@ -369,7 +378,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionServiceTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying Operit Two-Tier Context Compaction ([CONTEXT COMPACTION — VERIFIED STATE] + verbatim last-6-turns tail), CookieJar.NO_COOKIES, and zero webTabDelegate invocation.',
+    summary: 'JUnit 4 tests verifying Operit/Cline/Roo context compaction, Smart Code Folding, fence-aware chunking, dynamic fences, prose-only constraints, bug resolution, normalized summary repair, 413 fallback, and CookieJar.NO_COOKIES.',
     content: compressionServiceTestKt,
   },
   {
@@ -377,7 +386,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'HandoffInjectorTest.kt',
     group: 'Tests',
     language: 'kotlin',
-    summary: 'JUnit 4 tests verifying quota-aware raw .md auto-suggest policy (<12k & non-strict), Brief-Only vs Raw .md prompts, and non-auto-submitting injection.',
+    summary: 'JUnit 4 tests verifying quota-aware raw .md auto-suggest policy, Brief-Only vs Raw .md prompts, iframe/inert/visibility guards, IME compositionend, Trusted-Types <p> fallback, pasteHandled drag-drop, markdown file filter, and zero auto-submit.',
     content: handoffInjectorTestKt,
   },
 ];

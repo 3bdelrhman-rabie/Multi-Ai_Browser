@@ -1,21 +1,36 @@
 {
-  "version": 5,
+  "version": 6,
   "profiles": [
     {
       "providerId": "chatgpt",
       "displayName": "ChatGPT",
       "hostPatterns": ["chatgpt.com", "chat.openai.com"],
-      "messageTurnSelector": "article[data-testid^='conversation-turn-'], [data-message-author-role]",
-      "userMessageSelector": "article[data-testid^='conversation-turn-'] .whitespace-pre-wrap, [data-message-author-role='user']",
-      "assistantMessageSelector": "article[data-testid^='conversation-turn-'] .markdown, [data-message-author-role='assistant']",
+      "messageTurnSelector": "article[data-testid^='conversation-turn-'], [data-turn-key], [data-message-author-role], [data-turn], [data-chatgpt-search-message-ids]",
+      "userMessageSelector": "article[data-testid^='conversation-turn-'] .whitespace-pre-wrap, [data-message-author-role='user'], [data-turn='user'], .bg-user-message",
+      "assistantMessageSelector": "article[data-testid^='conversation-turn-'] .markdown, [data-message-author-role='assistant'], [data-turn='assistant']",
       "codeBlockSelector": "pre code, pre",
-      "stripSelectors": ["button", ".sr-only", "[aria-hidden='true']", "[data-testid='copy-turn-action-button']", "[data-testid='copy-code-button']", ".code-header-actions", "footer", "[role='contentinfo']"],
+      "stripSelectors": [
+        "button",
+        ".sr-only",
+        "[aria-hidden='true']",
+        "[data-testid='copy-turn-action-button']",
+        "[data-testid='copy-code-button']",
+        "[data-testid='good-response-turn-action-button']",
+        "[data-testid='bad-response-turn-action-button']",
+        "[data-testid='voice-play-turn-action-button']",
+        "[role='separator']",
+        ".code-header-actions",
+        "footer",
+        "[role='contentinfo']"
+      ],
       "inputSelectors": [
         "#prompt-textarea",
         "div.ProseMirror[contenteditable='true']",
         "textarea[data-id]",
+        "textarea[name='prompt-textarea']",
         "textarea",
-        "div[contenteditable='true']"
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']"
       ],
       "fileInputSelector": "input[type='file']",
       "quotaTriggers": {
@@ -46,11 +61,21 @@
       "userMessageSelector": "[data-testid='user-message']",
       "assistantMessageSelector": ".font-claude-message, .font-claude-response",
       "codeBlockSelector": "pre code, pre",
-      "stripSelectors": ["button", "[aria-label='Copy']", ".code-block-header", "footer", "[role='contentinfo']"],
+      "stripSelectors": [
+        "button",
+        "[aria-label='Copy']",
+        ".code-block-header",
+        "[data-testid='message-actions']",
+        "[data-testid='action-bar']",
+        "footer",
+        "[role='contentinfo']"
+      ],
       "inputSelectors": [
         "div.ProseMirror[contenteditable='true']",
         "[data-testid='chat-input'] div[contenteditable='true']",
+        "[data-testid='chat-input'] [contenteditable]",
         "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']",
         "textarea"
       ],
       "fileInputSelector": "input[type='file']",
@@ -82,12 +107,23 @@
       "userMessageSelector": "user-query, .user-query-container",
       "assistantMessageSelector": "model-response, .model-response-container",
       "codeBlockSelector": "code-block pre code, pre code, pre",
-      "stripSelectors": ["button", ".code-block-decoration", "mat-icon", "footer", "[role='contentinfo']"],
+      "stripSelectors": [
+        "button",
+        ".code-block-decoration",
+        "mat-icon",
+        "message-actions",
+        "model-thoughts",
+        ".response-container-footer",
+        "footer",
+        "[role='contentinfo']"
+      ],
       "inputSelectors": [
+        "rich-textarea div.ql-editor[contenteditable='true']",
         "rich-textarea div[contenteditable='true']",
         "div.ql-editor[contenteditable='true']",
         "div[contenteditable='true'][role='textbox']",
         "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']",
         "textarea"
       ],
       "fileInputSelector": "input[type='file']",
@@ -118,12 +154,27 @@
       "userMessageSelector": ".fbb737a4, .ds-message--user",
       "assistantMessageSelector": ".ds-markdown, .ds-message--assistant",
       "codeBlockSelector": ".md-code-block pre, pre code, pre",
-      "stripSelectors": ["button", ".md-code-block-banner-wrap", "footer", "[role='contentinfo']"],
+      "stripSelectors": [
+        "button",
+        ".md-code-block-banner-wrap",
+        ".md-code-block-footer",
+        ".ds-think-content",
+        ".ds-thinking",
+        ".ds-think-header",
+        "[class*='think-content']",
+        ".ds-search-result",
+        ".ds-search-content",
+        ".ds-markdown-cite",
+        "[data-testid='message-actions']",
+        "footer",
+        "[role='contentinfo']"
+      ],
       "inputSelectors": [
         "textarea#chat-input",
         "textarea[placeholder]",
         "textarea",
-        "div[contenteditable='true']"
+        "div[contenteditable='true']",
+        "[contenteditable='plaintext-only']"
       ],
       "fileInputSelector": "input[type='file']",
       "quotaTriggers": {
@@ -148,3 +199,4 @@
     }
   ]
 }
+

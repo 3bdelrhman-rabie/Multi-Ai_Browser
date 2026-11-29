@@ -202,7 +202,9 @@ export function WebViewConfigPanel({
                 const poolStatus = isActive
                   ? 'Visible · In RAM'
                   : tab.isInitialized
-                    ? 'Retained · In RAM'
+                    ? tab.isPaused
+                      ? 'Paused · In RAM'
+                      : 'Retained · In RAM'
                     : tab.mountCount > 0
                       ? 'Evicted · RAM freed'
                       : 'Lazy';
@@ -211,6 +213,7 @@ export function WebViewConfigPanel({
                     key={tabId}
                     data-testid={`pool-row-${tabId}`}
                     data-pool-status={tab.isInitialized ? 'in_ram' : tab.mountCount > 0 ? 'evicted' : 'lazy'}
+                    data-paused={tab.isPaused ? 'true' : 'false'}
                     className={isActive ? 'bg-blue-50/50' : undefined}
                   >
                     <td className="py-2.5 pr-3 font-semibold text-slate-900 whitespace-nowrap">

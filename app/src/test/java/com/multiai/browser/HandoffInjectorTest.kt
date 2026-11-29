@@ -81,4 +81,85 @@ class HandoffInjectorTest {
         assertFalse(prompt.contains("https://claude.ai"))
         assertTrue(prompt.contains("HandoffInjector.kt"))
     }
+
+    @Test
+    fun scriptsSupportShadowDomBeforeInputPasteFallbackAndDragDropAttachment() {
+        val profile = ScraperProfile(
+            providerId = "chatgpt",
+            displayName = "ChatGPT",
+            hostPatterns = listOf("chatgpt.com"),
+            messageTurnSelector = "",
+            userMessageSelector = "",
+            assistantMessageSelector = "",
+            codeBlockSelector = "pre code",
+            stripSelectors = emptyList(),
+            inputSelectors = listOf("#prompt-textarea", "textarea")
+        )
+
+        val readyScript = HandoffInjector.buildReadyCheckScript(profile)
+        assertTrue(readyScript.contains("shadowRoot"))
+        assertTrue(readyScript.contains("isVisibleEditable"))
+
+        val injectScript = HandoffInjector.buildInjectPromptScript(profile, "Line 1\nLine 2")
+        assertTrue(injectScript.contains("beforeinput"))
+        assertTrue(injectScript.contains("ClipboardEvent"))
+        assertTrue(injectScript.contains("_valueTracker"))
+        assertTrue(injectScript.contains("collapse(false)"))
+
+        val attachScript = HandoffInjector.buildAttachMarkdownFileScript(profile, "brief.md", "# Test")
+        assertTrue(attachScript.contains("HTMLInputElement.prototype"))
+        assertTrue(attachScript.contains("dragenter"))
+        assertTrue(attachScript.contains("DragEvent"))
+    }
+
+    @Test
+    fun upgradedScriptsCoverIframeTraversalVisibilityGuardsImeTrustedParagraphsAndMarkdownFileFilter() {
+        assertTrue(HandoffInjector.isFileChooserCompatibleWithMarkdown(null))
+        assertTrue(HandoffInjector.isFileChooserCompatibleWithMarkdown(emptyArray()))
+        assertTrue(HandoffInjector.isFileChooserCompatibleWithMarkdown(arrayOf("*/*", "image/*")))
+        assertTrue(HandoffInjector.isFileChooserCompatibleWithMarkdown(arrayOf(".md, text/markdown")))
+        assertFalse(HandoffInjector.isFileChooserCompatibleWithMarkdown(arrayOf("image/*", "video/*")))
+
+        val parsed = HandoffInjector.parseAttachmentResult(
+            "{\"attached\":true,\"pasted\":true,\"pasteHandled\":false,\"inputMatched\":true,\"matchedInputCount\":1,\"dropped\":false}"
+        )
+        assertTrue(parsed.attached)
+        assertTrue(parsed.pasted)
+        assertFalse(parsed.pasteHandled)
+        assertTrue(parsed.inputMatched)
+        assertTrue(parsed.matchedInputCount == 1)
+
+        val profile = ScraperProfile(
+            providerId = "gemini",
+            displayName = "Gemini",
+            hostPatterns = listOf("gemini.google.com"),
+            messageTurnSelector = "",
+            userMessageSelector = "",
+            assistantMessageSelector = "",
+            codeBlockSelector = "pre code",
+            stripSelectors = emptyList(),
+            inputSelectors = listOf("rich-textarea div.ql-editor[contenteditable='true']")
+        )
+
+        val readyScript = HandoffInjector.buildReadyCheckScript(profile)
+        assertTrue(readyScript.contains("contentDocument"))
+        assertTrue(readyScript.contains("getComputedStyle"))
+        assertTrue(readyScript.contains("aria-disabled"))
+        assertTrue(readyScript.contains("inert"))
+
+        val injectScript = HandoffInjector.buildInjectPromptScript(profile, "Paragraph 1\n\nParagraph 2")
+        assertTrue(injectScript.contains("compositionend"))
+        assertTrue(injectScript.contains("didApplyPrompt"))
+        assertTrue(injectScript.contains("applyTrustedParagraphDom"))
+        assertTrue(injectScript.contains("ql-blank"))
+        assertTrue(injectScript.contains("composed: true"))
+        assertFalse(injectScript.contains("innerHTML"))
+        assertFalse(injectScript.contains(".submit("))
+
+        val attachScript = HandoffInjector.buildAttachMarkdownFileScript(profile, "handoff.md", "# Snapshot")
+        assertTrue(attachScript.contains("isCompatibleFileInput"))
+        assertTrue(attachScript.contains("pasteHandled"))
+        assertTrue(attachScript.contains("!pasteHandled && !inputMatched"))
+        assertTrue(attachScript.contains("matchedInputCount"))
+    }
 }

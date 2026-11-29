@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   AI_PRESETS,
   DEFAULT_ANDROID_WEBVIEW_UA,
+  DEFAULT_WEBVIEW_HEADERS,
   DESKTOP_CHROME_UA,
   FIVE_HOURS_MS,
   MAX_ACTIVE_WEBVIEWS,
@@ -13,10 +14,12 @@ import {
   attachFileToTab,
   clearTabCooldown,
   clearUnsentDraftBackup,
+  computeCookieSwapPlan,
   computeTabChatCharacterCount,
   containsWvFlag,
   createInitialBrowserState,
   createTopicWorkspace,
+  dedupeCookiePairs,
   dismissTabDraftBackup,
   evaluateOAuthCompatibility,
   findNextAvailableSameProviderSlot,
@@ -28,13 +31,19 @@ import {
   goBackTab,
   goForwardTab,
   injectSimulatedLongChatMessages,
+  isBlockedCleartextSubresource,
+  isBlockedThirdPartyTrackerHost,
+  isOAuthReturnToProviderDomain,
+  isSharedOAuthDomain,
   loadUnsentDraftBackup,
   markTabCooldown,
   navigateTab,
   parsePersistedBrowserSession,
   reloadTab,
   removeAccountTab,
+  resolveDownloadFileName,
   resolveEffectiveUserAgent,
+  resolveProviderCookieKey,
   restoreTabDraft,
   sanitizeUserAgentToChromeMobile,
   saveUnsentDraftBackup,
@@ -50,9 +59,11 @@ import {
   toggleTabMicVoiceMode,
   touchLruPoolForBackgroundTab,
   triggerGoogleOAuthFlow,
+  unwrapSafeGoogleRedirectUrl,
   updateTabDraft,
   updateTabLiveContextCharCount,
   updateWebViewConfig,
+  upgradeHttpToHttpsIfSafe,
 } from './browserEngine';
 import {
   DEFAULT_QUOTA_TRIGGERS,
@@ -66,8 +77,13 @@ import {
   extractTranscriptFromDomContainer,
   formatTranscriptMarkdown,
   matchQuotaPattern,
+  parseChatGptConversationJson,
+  parseClaudeConversationJson,
+  parseDeepSeekHistoryJson,
   parseScraperConfigJson,
   resolveScraperProfile,
+  splitMarkdownIntoSegments,
+  tryFetchSessionApiTranscript,
 } from './transcriptExtractor';
 import {
   DEFAULT_COMPRESSION_SETTINGS,
@@ -76,10 +92,16 @@ import {
   ZERO_INFO_LOSS_SYSTEM_PROMPT,
   buildCombinedChainInput,
   buildDeterministicHandoffBrief,
+  buildDeterministicHandoffBriefDetailed,
   buildHandoffFilename,
   compressTranscriptWithSettings,
+  estimateTokenCount,
+  hasFiveSectionHeadings,
   sanitizeCompressionSettings,
+  sanitizeTranscriptNoise,
   splitMarkdownIntoChunks,
+  validateAndRepairExternalSummary,
+  wrapWithSafeCodeFence,
 } from './compressionEngine';
 import {
   RAW_MD_AUTO_SUGGEST_CHAR_LIMIT,
@@ -87,6 +109,8 @@ import {
   buildRawFileProviderUri,
   buildTransferPrompt,
   injectPromptIntoDomContainer,
+  isCompatibleFileInput,
+  isFileChooserCompatibleWithMarkdown,
   isPromptInputReadyInDom,
   isStrictQuotaProvider,
   shouldDefaultAttachRawMd,
@@ -2517,3 +2541,2217 @@ test('daily-driver auto-rotation, saved briefs archive, draft guardian, live con
   const transcriptTestKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
   assert.ok(transcriptTestKt.includes('fastExit'));
 });
+
+test('Tier 1 parseChatGptConversationJson walks mapping/current_node, skips abandoned branches and thoughts, and preserves code fences', () => {
+  const payload = JSON.stringify({
+    title: 'Kotlin Coroutines Deep Dive',
+    current_node: 'node-a2',
+    mapping: {
+      root: { id: 'root', parent: null, message: null },
+      'node-u1': {
+        id: 'node-u1',
+        parent: 'root',
+        message: {
+          author: { role: 'user' },
+          content: { content_type: 'text', parts: ['Explain structured concurrency'] },
+        },
+      },
+      'node-a1-old': {
+        id: 'node-a1-old',
+        parent: 'node-u1',
+        message: {
+          author: { role: 'assistant' },
+          content: { content_type: 'text', parts: ['ABANDONED_REGENERATION'] },
+        },
+      },
+      'node-thought': {
+        id: 'node-thought',
+        parent: 'node-u1',
+        message: {
+          author: { role: 'assistant' },
+          content: { content_type: 'thoughts', parts: ['INTERNAL_CHAIN_OF_THOUGHT'] },
+        },
+      },
+      'node-a2': {
+        id: 'node-a2',
+        parent: 'node-thought',
+        message: {
+          author: { role: 'assistant' },
+          content: {
+            content_type: 'text',
+            parts: ['Use `coroutineScope`:\n```kotlin\ncoroutineScope {\n  launch { work() }\n}\n```'],
+          },
+        },
+      },
+    },
+  });
+
+  const record = parseChatGptConversationJson({
+    jsonText: payload,
+    fallbackUrl: 'https://chatgpt.com/c/abc-123',
+    providerLabelOverride: 'ChatGPT #1',
+    timestampMs: 1_700_000_000_000,
+  });
+
+  assert.ok(record);
+  assert.equal(record.extractionTier, 'session_api');
+  assert.equal(record.pageTitle, 'Kotlin Coroutines Deep Dive');
+  assert.equal(record.messageCount, 2);
+  assert.equal(record.codeBlockCount, 1);
+  assert.ok(record.markdownContent.includes('Explain structured concurrency'));
+  assert.ok(record.markdownContent.includes('```kotlin\ncoroutineScope {'));
+  assert.equal(record.markdownContent.includes('ABANDONED_REGENERATION'), false);
+  assert.equal(record.markdownContent.includes('INTERNAL_CHAIN_OF_THOUGHT'), false);
+});
+
+test('Tier 1 parseClaudeConversationJson and parseDeepSeekHistoryJson parse active branches and skip THINK blocks', () => {
+  const claudePayload = JSON.stringify({
+    name: 'Claude Branch Chat',
+    current_leaf_message_uuid: 'm3',
+    chat_messages: [
+      { uuid: 'm1', sender: 'human', text: 'First question' },
+      { uuid: 'm2-old', sender: 'assistant', parent_message_uuid: 'm1', text: 'ABANDONED_CLAUDE' },
+      {
+        uuid: 'm3',
+        sender: 'assistant',
+        parent_message_uuid: 'm1',
+        content: [{ type: 'text', text: 'Active **Claude** answer\n```ts\nconst ok = true;\n```' }],
+      },
+    ],
+  });
+
+  const claudeRecord = parseClaudeConversationJson({
+    jsonText: claudePayload,
+    fallbackUrl: 'https://claude.ai/chat/cid-1',
+    timestampMs: 1_700_000_000_001,
+  });
+  assert.ok(claudeRecord);
+  assert.equal(claudeRecord.extractionTier, 'session_api');
+  assert.equal(claudeRecord.messageCount, 2);
+  assert.equal(claudeRecord.codeBlockCount, 1);
+  assert.equal(claudeRecord.markdownContent.includes('ABANDONED_CLAUDE'), false);
+  assert.ok(claudeRecord.markdownContent.includes('Active **Claude** answer'));
+
+  const deepseekPayload = JSON.stringify({
+    data: {
+      biz_data: {
+        chat_session: { title: 'DeepSeek SQL' },
+        chat_messages: [
+          { role: 'USER', content: 'Write a SQL query' },
+          {
+            role: 'ASSISTANT',
+            fragments: [
+              { type: 'THINK', content: 'HIDDEN_THINKING_STEP' },
+              { type: 'RESPONSE', content: '```sql\nSELECT 1;\n```' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const deepseekRecord = parseDeepSeekHistoryJson({
+    jsonText: deepseekPayload,
+    fallbackUrl: 'https://chat.deepseek.com/a/chat/s/ds-9',
+    timestampMs: 1_700_000_000_002,
+  });
+  assert.ok(deepseekRecord);
+  assert.equal(deepseekRecord.extractionTier, 'session_api');
+  assert.equal(deepseekRecord.messageCount, 2);
+  assert.equal(deepseekRecord.codeBlockCount, 1);
+  assert.equal(deepseekRecord.markdownContent.includes('HIDDEN_THINKING_STEP'), false);
+  assert.ok(deepseekRecord.markdownContent.includes('```sql\nSELECT 1;\n```'));
+});
+
+test('Tier 1 tryFetchSessionApiTranscript fetches logged-in ChatGPT/Claude/DeepSeek sessions and silently returns null on 401/guest/Gemini', async () => {
+  const gptOk = await tryFetchSessionApiTranscript({
+    providerId: 'chatgpt',
+    sourceUrl: 'https://chatgpt.com/c/550e8400-e29b-41d4-a716-446655440000',
+    pageTitle: 'ChatGPT',
+    fetchFn: (async (url: string) => {
+      if (url.endsWith('/api/auth/session')) {
+        return new Response(JSON.stringify({ accessToken: 'tok-123' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          title: 'Fetched ChatGPT',
+          current_node: 'u1',
+          mapping: {
+            u1: {
+              id: 'u1',
+              parent: null,
+              message: { author: { role: 'user' }, content: { content_type: 'text', parts: ['Hello API'] } },
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.ok(gptOk);
+  assert.equal(gptOk.extractionTier, 'session_api');
+  assert.ok(gptOk.markdownContent.includes('Hello API'));
+
+  const gptGuest = await tryFetchSessionApiTranscript({
+    providerId: 'chatgpt',
+    sourceUrl: 'https://chatgpt.com/uc/guest-session-id',
+    pageTitle: 'ChatGPT Guest',
+    fetchFn: (async () => {
+      throw new Error('Should not fetch guest /uc/ routes');
+    }) as typeof fetch,
+  });
+  assert.equal(gptGuest, null);
+
+  const claudeUnauthorized = await tryFetchSessionApiTranscript({
+    providerId: 'claude',
+    sourceUrl: 'https://claude.ai/chat/1111-2222',
+    pageTitle: 'Claude',
+    fetchFn: (async () => new Response('Unauthorized', { status: 401 })) as typeof fetch,
+  });
+  assert.equal(claudeUnauthorized, null);
+
+  const geminiSkipped = await tryFetchSessionApiTranscript({
+    providerId: 'gemini',
+    sourceUrl: 'https://gemini.google.com/app/abcdef',
+    pageTitle: 'Gemini',
+    fetchFn: (async () => {
+      throw new Error('Should not fetch Gemini');
+    }) as typeof fetch,
+  });
+  assert.equal(geminiSkipped, null);
+
+  const deepSeekOk = await tryFetchSessionApiTranscript({
+    providerId: 'deepseek',
+    sourceUrl: 'https://chat.deepseek.com/a/chat/s/session-xyz',
+    pageTitle: 'DeepSeek',
+    fetchFn: (async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            biz_data: {
+              chat_messages: [{ role: 'USER', content: 'Hi DeepSeek' }],
+            },
+          },
+        }),
+        { status: 200 }
+      )) as typeof fetch,
+  });
+  assert.ok(deepSeekOk);
+  assert.equal(deepSeekOk.extractionTier, 'session_api');
+  assert.ok(deepSeekOk.markdownContent.includes('Hi DeepSeek'));
+});
+
+test('Tier 2 AST Markdown converter converts GFM tables, blockquotes, nested lists, inline formatting, and pre-strip code badges', () => {
+  type NodeSpec = {
+    nodeType: 1 | 3;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: NodeSpec[];
+    parent?: NodeSpec;
+    el?: Element;
+  };
+  const allPreorder: NodeSpec[] = [];
+  const t = (text: string): NodeSpec => ({ nodeType: 3, text, childNodes: [] });
+  const h = (
+    tagName: string,
+    attrs: Record<string, string> = {},
+    children: Array<NodeSpec | string> = []
+  ): NodeSpec => {
+    const childNodes = children.map((c) => (typeof c === 'string' ? t(c) : c));
+    const node: NodeSpec = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs: { ...attrs },
+      childNodes,
+    };
+    childNodes.forEach((c) => {
+      c.parent = node;
+    });
+    return node;
+  };
+  const indexTree = (n: NodeSpec) => {
+    if (n.nodeType === 1) allPreorder.push(n);
+    n.childNodes.forEach((c) => {
+      c.parent = n;
+      indexTree(c);
+    });
+  };
+  const getText = (n: NodeSpec): string =>
+    n.nodeType === 3 ? (n.text ?? '') : n.childNodes.map(getText).join('');
+  const matchesCompound = (node: NodeSpec, compound: string): boolean => {
+    const tokens = compound.trim().match(/([a-zA-Z0-9-]+)|(\.[a-zA-Z0-9_-]+)|(\[[^\]]+\])/g);
+    if (!tokens || tokens.length === 0) return false;
+    const tag = (node.tagName ?? '').toLowerCase();
+    const attrs = node.attrs ?? {};
+    return tokens.every((tok) => {
+      if (tok.startsWith('.')) return (attrs.class ?? '').split(/\s+/).includes(tok.slice(1));
+      if (tok.startsWith('[')) {
+        const prefix = tok.match(/^\[([a-zA-Z0-9_-]+)\^=['"]([^'"]+)['"]\]$/);
+        if (prefix) return (attrs[prefix[1]] ?? '').startsWith(prefix[2]);
+        const eq = tok.match(/^\[([a-zA-Z0-9_-]+)=['"]([^'"]+)['"]\]$/);
+        if (eq) return attrs[eq[1]] === eq[2];
+        const bare = tok.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+        if (bare) return bare[1] in attrs;
+        return false;
+      }
+      return tag === tok.toLowerCase();
+    });
+  };
+  const matchesSelector = (node: NodeSpec, selList: string): boolean =>
+    selList
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .some((s) => matchesCompound(node, s));
+  const wrap = (raw: NodeSpec): Element => {
+    if (raw.el) return raw.el;
+    const element = {
+      get nodeType() { return raw.nodeType; },
+      get tagName() { return raw.tagName ?? ''; },
+      get className() { return raw.attrs?.class ?? ''; },
+      get nodeValue() { return raw.text ?? ''; },
+      get textContent() { return getText(raw); },
+      get childNodes() { return raw.childNodes.map(wrap); },
+      get children() { return raw.childNodes.filter((c) => c.nodeType === 1).map(wrap); },
+      get parentElement() { return raw.parent ? wrap(raw.parent) : null; },
+      hasAttribute(name: string) { return Boolean(raw.attrs && name in raw.attrs); },
+      getAttribute(name: string) { return raw.attrs?.[name] ?? null; },
+      setAttribute(name: string, val: string) {
+        if (!raw.attrs) raw.attrs = {};
+        raw.attrs[name] = val;
+      },
+      matches(selector: string) { return matchesSelector(raw, selector); },
+      closest(selector: string) {
+        let cur: NodeSpec | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelector(cur, selector)) return wrap(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains(other: Element) {
+        let cur: NodeSpec | undefined = (other as unknown as { __raw: NodeSpec }).__raw;
+        while (cur) {
+          if (cur === raw) return true;
+          cur = cur.parent;
+        }
+        return false;
+      },
+      compareDocumentPosition(other: Element) {
+        const i1 = allPreorder.indexOf(raw);
+        const i2 = allPreorder.indexOf((other as unknown as { __raw: NodeSpec }).__raw);
+        return i1 < i2 ? 4 : i1 > i2 ? 2 : 0;
+      },
+      querySelector(selector: string) { return element.querySelectorAll(selector)[0] ?? null; },
+      querySelectorAll(selector: string) {
+        const out: Element[] = [];
+        const walk = (cur: NodeSpec) => {
+          for (const child of cur.childNodes) {
+            if (child.nodeType === 1) {
+              if (matchesSelector(child, selector)) out.push(wrap(child));
+              walk(child);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode(deep?: boolean): Element {
+        const cloneRaw = (n: NodeSpec): NodeSpec => {
+          const copy: NodeSpec = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cloneRaw) : [],
+          };
+          copy.childNodes.forEach((c) => { c.parent = copy; });
+          return copy;
+        };
+        return wrap(cloneRaw(raw));
+      },
+      remove() {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = element as unknown as Element;
+    return raw.el;
+  };
+
+  const richRoot = h('div', {}, [
+    h(
+      'article',
+      { 'data-testid': 'conversation-turn-1', 'data-message-author-role': 'user' },
+      [h('p', {}, ['Summarize this table'])]
+    ),
+    h(
+      'article',
+      { 'data-testid': 'conversation-turn-2', 'data-message-author-role': 'assistant' },
+      [
+        h('p', {}, [
+          'Use ',
+          h('strong', {}, ['TypeScript']),
+          ' and ',
+          h('em', {}, ['strict']),
+          ' types via ',
+          h('a', { href: 'https://example.com/docs' }, ['the docs']),
+          '.',
+        ]),
+        h('blockquote', {}, [h('p', {}, ['Always verify invariants.'])]),
+        h('table', {}, [
+          h('tr', {}, [h('th', {}, ['Tier']), h('th', {}, ['Latency'])]),
+          h('tr', {}, [h('td', {}, ['Session API']), h('td', {}, ['<400ms'])]),
+        ]),
+        h('ul', {}, [
+          h('li', {}, [
+            'Outer item',
+            h('ul', {}, [h('li', {}, ['Nested item'])]),
+          ]),
+        ]),
+        h('pre', {}, [
+          h('div', { class: 'md-code-block-infostring' }, ['rust']),
+          h('code', {}, ['fn main() {}']),
+        ]),
+      ]
+    ),
+  ]);
+  indexTree(richRoot);
+
+  const bundledProfilesJson = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'),
+    'utf-8'
+  );
+  const profile = resolveScraperProfile(
+    parseScraperConfigJson(bundledProfilesJson),
+    'chatgpt'
+  );
+  const record = extractTranscriptFromDomContainer({
+    container: wrap(richRoot) as unknown as HTMLElement,
+    profile,
+    sourceUrl: 'https://chatgpt.com/c/rich-test',
+    pageTitle: 'Rich AST Test',
+    timestampMs: 1_700_000_000_010,
+  });
+
+  assert.equal(record.extractionTier, 'dom_hydrated');
+  assert.equal(record.messageCount, 2);
+  assert.equal(record.codeBlockCount, 1);
+  assert.ok(record.markdownContent.includes('**TypeScript**'));
+  assert.ok(record.markdownContent.includes('*strict*'));
+  assert.ok(record.markdownContent.includes('[the docs](https://example.com/docs)'));
+  assert.ok(record.markdownContent.includes('> Always verify invariants.'));
+  assert.ok(record.markdownContent.includes('| Tier | Latency |'));
+  assert.ok(record.markdownContent.includes('| --- | --- |'));
+  assert.ok(record.markdownContent.includes('| Session API | <400ms |'));
+  assert.ok(record.markdownContent.includes('- Outer item'));
+  assert.ok(record.markdownContent.includes('  - Nested item'));
+  assert.ok(record.markdownContent.includes('```rust\nfn main() {}\n```'));
+
+  const segments = splitMarkdownIntoSegments('Intro\n```python\nprint(1)\n```\nOutro');
+  assert.equal(segments.length, 3);
+  assert.equal(segments[1].type, 'code');
+  assert.equal(segments[1].language, 'python');
+});
+
+test('Tier 2 SingleFile hydration script flags and Android Kotlin/JSON/JUnit files are synchronized', () => {
+  const hydrationScript = buildScrollUpHydrationScript(18_000);
+  assert.ok(hydrationScript.includes('promoteLazyResources: true'));
+  assert.ok(hydrationScript.includes('resizeObserverNudge: true'));
+
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+
+  const scraperJson = JSON.parse(readApp('app/src/main/assets/scraper_profiles.json'));
+  assert.equal(scraperJson.version, 6);
+
+  const extractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  assert.ok(extractorKt.includes('parseChatGptConversationJson'));
+  assert.ok(extractorKt.includes('parseClaudeConversationJson'));
+  assert.ok(extractorKt.includes('parseDeepSeekHistoryJson'));
+  assert.ok(extractorKt.includes('buildSessionApiFetchScript'));
+  assert.ok(extractorKt.includes('promoteLazyResources'));
+  assert.ok(extractorKt.includes('walkTable'));
+
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  assert.ok(vmKt.includes('buildSessionApiFetchScript'));
+  assert.ok(vmKt.includes('buildSessionApiStatusScript'));
+
+  const testKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  assert.ok(testKt.includes('parseChatGptConversationJson'));
+  assert.ok(testKt.includes('parseClaudeConversationJson'));
+  assert.ok(testKt.includes('parseDeepSeekHistoryJson'));
+});
+
+test('Part 2: LRU WebView pool pauses background tabs without reload and evicts 3rd idle WebView cleanly', () => {
+  let state = createInitialBrowserState();
+  const chatGptId = state.tabOrder.find((id) => state.tabs[id].presetId === 'chatgpt')!;
+  const claudeId = state.tabOrder.find((id) => state.tabs[id].presetId === 'claude')!;
+  const geminiId = state.tabOrder.find((id) => state.tabs[id].presetId === 'gemini')!;
+
+  // Initial active tab is ChatGPT #1: visible, not paused
+  assert.equal(state.activeTabId, chatGptId);
+  assert.equal(state.tabs[chatGptId].isInitialized, true);
+  assert.equal(state.tabs[chatGptId].isPaused, false);
+  assert.equal(state.tabs[chatGptId].reloadCount, 0);
+
+  // Switch to Claude #1 -> ChatGPT #1 stays initialized in 2-slot LRU pool but becomes paused (no reload)
+  state = selectBrowserTab(state, claudeId);
+  assert.equal(state.activeTabId, claudeId);
+  assert.equal(state.tabs[claudeId].isInitialized, true);
+  assert.equal(state.tabs[claudeId].isPaused, false);
+  assert.equal(state.tabs[chatGptId].isInitialized, true);
+  assert.equal(state.tabs[chatGptId].isPaused, true);
+  assert.equal(state.tabs[chatGptId].reloadCount, 0);
+  assert.deepEqual(state.lruActiveTabIds, [chatGptId, claudeId]);
+
+  // Switch back to ChatGPT #1 -> resumes instantly without reload, pauses Claude #1
+  state = selectBrowserTab(state, chatGptId);
+  assert.equal(state.tabs[chatGptId].isPaused, false);
+  assert.equal(state.tabs[chatGptId].reloadCount, 0);
+  assert.equal(state.tabs[claudeId].isPaused, true);
+
+  // Switch to Claude #1, then Gemini #1 -> ChatGPT #1 is evicted from 2-slot pool
+  state = selectBrowserTab(state, claudeId);
+  state = selectBrowserTab(state, geminiId);
+  assert.equal(MAX_ACTIVE_WEBVIEWS, 2);
+  assert.equal(state.tabs[geminiId].isInitialized, true);
+  assert.equal(state.tabs[geminiId].isPaused, false);
+  assert.equal(state.tabs[claudeId].isInitialized, true);
+  assert.equal(state.tabs[claudeId].isPaused, true);
+  assert.equal(state.tabs[chatGptId].isInitialized, false);
+  assert.equal(state.tabs[chatGptId].isPaused, false);
+  assert.equal(state.tabs[chatGptId].scrollY, 0);
+  assert.equal(state.evictedCount, 1);
+});
+
+test('Part 2: isSharedOAuthDomain and computeCookieSwapPlan preserve shared OAuth cookies across providers and scope same-provider swaps', () => {
+  assert.equal(isSharedOAuthDomain('accounts.google.com'), true);
+  assert.equal(isSharedOAuthDomain('https://google.com/'), true);
+  assert.equal(isSharedOAuthDomain('appleid.apple.com'), true);
+  assert.equal(isSharedOAuthDomain('auth.auth0.com'), true);
+  assert.equal(isSharedOAuthDomain('chatgpt.com'), false);
+  assert.equal(isSharedOAuthDomain('claude.ai'), false);
+
+  // Cross-provider switch (ChatGPT #1 -> Claude #1): never clears or overwrites OAuth/provider cookies
+  const crossPlan = computeCookieSwapPlan({
+    previousTabId: 'chatgpt_1',
+    previousDomains: ['chatgpt.com', '.chatgpt.com', 'accounts.google.com', 'appleid.apple.com'],
+    targetTabId: 'claude_1',
+    targetDomains: ['claude.ai', '.claude.ai', 'accounts.google.com', 'auth0.com'],
+  });
+  assert.equal(crossPlan.isSameProviderSwap, false);
+  assert.deepEqual(crossPlan.domainsToClear, []);
+  assert.deepEqual(crossPlan.domainsToRestore, []);
+  assert.equal(crossPlan.shouldFlushBeforeLoad, true);
+  assert.ok(crossPlan.preservedOAuthDomains.includes('accounts.google.com'));
+  assert.ok(crossPlan.preservedOAuthDomains.includes('appleid.apple.com'));
+  assert.ok(crossPlan.preservedOAuthDomains.includes('auth0.com'));
+
+  // Same-provider account switch (ChatGPT #1 -> ChatGPT #2): swaps ONLY chatgpt.com domains, preserves Google/Apple/Auth0
+  const sameProviderPlan = computeCookieSwapPlan({
+    previousTabId: 'chatgpt_1',
+    previousDomains: ['chatgpt.com', '.chatgpt.com', 'accounts.google.com', 'appleid.apple.com'],
+    targetTabId: 'chatgpt_2',
+    targetDomains: ['chatgpt.com', '.chatgpt.com', 'accounts.google.com', 'appleid.apple.com', 'auth.auth0.com'],
+  });
+  assert.equal(sameProviderPlan.isSameProviderSwap, true);
+  assert.deepEqual(sameProviderPlan.domainsToClear, ['chatgpt.com', '.chatgpt.com']);
+  assert.deepEqual(sameProviderPlan.domainsToRestore, ['chatgpt.com', '.chatgpt.com']);
+  assert.equal(sameProviderPlan.shouldFlushBeforeLoad, true);
+  assert.ok(sameProviderPlan.preservedOAuthDomains.includes('accounts.google.com'));
+});
+
+test('Part 2: isOAuthReturnToProviderDomain safely identifies when OAuth popup can auto-close', () => {
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://accounts.google.com/o/oauth2/auth', 'https://chatgpt.com'),
+    false
+  );
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://appleid.apple.com/auth/authorize', 'https://chatgpt.com'),
+    false
+  );
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://openai.auth0.com/u/login', 'https://chatgpt.com'),
+    false
+  );
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://chatgpt.com/api/auth/callback/google?code=123', 'https://chatgpt.com'),
+    false
+  );
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://chatgpt.com/', 'https://chatgpt.com'),
+    true
+  );
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://claude.ai/new', 'https://claude.ai'),
+    true
+  );
+  assert.equal(
+    isOAuthReturnToProviderDomain('https://chat.deepseek.com/', 'https://chat.deepseek.com'),
+    true
+  );
+});
+
+test('Part 2: NativeAlpha/Hermit WebView isolation, JUnit tests, and CI build invariants stay synchronized', () => {
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+
+  const sessionMgrKt = readApp('app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt');
+  assert.ok(sessionMgrKt.includes('SHARED_OAUTH_DOMAINS'));
+  assert.ok(sessionMgrKt.includes('isSharedOAuthDomain'));
+  assert.ok(sessionMgrKt.includes('computeCookieSwapPlan'));
+  assert.ok(sessionMgrKt.includes('appleid.apple.com'));
+  assert.ok(sessionMgrKt.includes('auth0.com'));
+  assert.ok(sessionMgrKt.includes('cookieManager.flush()'));
+
+  const webViewPoolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  assert.ok(webViewPoolKt.includes('syncTabVisibilityAndLifecycle'));
+  assert.ok(webViewPoolKt.includes('teardownWebView'));
+  assert.ok(webViewPoolKt.includes('configureCookies'));
+  assert.ok(webViewPoolKt.includes('createPopupWebView'));
+  assert.ok(webViewPoolKt.includes('closeOAuthPopupSafely'));
+  assert.ok(webViewPoolKt.includes('isOAuthReturnToProviderDomain'));
+  assert.ok(webViewPoolKt.includes('setAcceptThirdPartyCookies'));
+
+  const persistentHostKt = readApp('app/src/main/java/com/multiai/browser/ui/components/PersistentWebViewHost.kt');
+  assert.ok(persistentHostKt.includes('syncTabVisibilityAndLifecycle'));
+
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  assert.ok(vmKt.includes('dismissPopupWebView'));
+  assert.ok(vmKt.includes('teardownPopupWebView'));
+  assert.ok(webViewPoolKt.includes('stopLoading()'));
+
+  const sessionTestKt = readApp('app/src/test/java/com/multiai/browser/SessionIsolationManagerTest.kt');
+  assert.ok(sessionTestKt.includes('isSharedOAuthDomain'));
+  assert.ok(sessionTestKt.includes('computeCookieSwapPlan'));
+  assert.ok(sessionTestKt.includes('isOAuthReturnToProviderDomain'));
+
+  // Preserve GitHub Actions CI & Compose build fixes
+  const libsToml = readApp('gradle/libs.versions.toml');
+  assert.ok(libsToml.includes('org.jetbrains.kotlin.plugin.compose'));
+  const gradleWrapper = readApp('gradle/wrapper/gradle-wrapper.properties');
+  assert.ok(gradleWrapper.includes('gradle-8.9-bin.zip'));
+  const browserBarsKt = readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt');
+  assert.ok(browserBarsKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  const appBuildGradle = readApp('app/build.gradle.kts');
+  assert.ok(appBuildGradle.includes('isReturnDefaultValues = true'));
+  assert.ok(appBuildGradle.includes('org.json:json:20240303'));
+});
+
+test('Part 3: Roo noise scrubbing strips <think>/[Thinking Process]/base64 while preserving fenced code blocks', () => {
+  const base64Payload = 'A'.repeat(120);
+  const noisy = [
+    `## User\n\nInspect data:image/png;base64,${base64Payload}`,
+    `## DeepSeek #1\n\n<think>Hidden reasoning scratchpad.</think>\n\n[Thinking Process]\nInternal steps.`,
+    `## User\n\nKeep code:\n\`\`\`kotlin\nfun keepLiteral() = "<think>inside_code</think>"\n\`\`\``,
+  ].join('\n---\n');
+
+  const scrubbed = sanitizeTranscriptNoise(noisy);
+  assert.equal(scrubbed.includes('Hidden reasoning scratchpad'), false);
+  assert.equal(scrubbed.includes('Internal steps.'), false);
+  assert.ok(scrubbed.includes('[base64 data omitted]'));
+  assert.ok(scrubbed.includes('fun keepLiteral() = "<think>inside_code</think>"'));
+  assert.ok(estimateTokenCount(scrubbed) > 5);
+});
+
+test('Part 3: Cline code deduplication supersedes stale revisions, avoids tail duplication, and maintains >=90% retention', () => {
+  const transcript = [
+    '## User\n\nWrite WebViewPool.kt selectTab.',
+    '## Claude #1\n\nInitial draft:\n\n```kotlin\nfun selectTab(id: String) {\n  println("old_buggy_version")\n}\n```',
+    '## User\n\nStep 2.',
+    '## Claude #1\n\nStep 2 reply.',
+    '## User\n\nStep 3.',
+    '## Claude #1\n\nStep 3 reply.',
+    '## User\n\nStep 4.',
+    '## Claude #1\n\nStep 4 reply.',
+    '## User\n\nFix selectTab now.',
+    '## Claude #1\n\nUpdated implementation:\n\n```kotlin\nfun selectTab(id: String) {\n  println("latest_verified_version")\n}\n```',
+  ].join('\n---\n');
+
+  const detailed = buildDeterministicHandoffBriefDetailed({
+    markdown: transcript,
+    providerLabel: 'Claude #1',
+    sourceUrl: 'https://claude.ai/chat/1',
+    chunkCount: 1,
+    modelName: 'operit-local-offline',
+  });
+
+  assert.ok(detailed.supersededCodeBlockCount >= 1);
+  assert.equal(detailed.briefText.includes('old_buggy_version'), false);
+  assert.ok(detailed.briefText.includes('latest_verified_version'));
+  assert.equal(detailed.briefText.match(/latest_verified_version/g)?.length, 1);
+  assert.ok(detailed.retentionScorePercent >= 90);
+});
+
+test('Part 3: User corrections stay pinned, resolved bugs retire from Section 4, and multi-hop canonical rollup avoids metadata bloat', () => {
+  const hop1 = buildDeterministicHandoffBrief({
+    markdown: [
+      '## User\n\nError: CookieJar drops Google cookies on reload.',
+      '## ChatGPT\n\nInvestigating CookieManager.',
+      '## User\n\nDon\'t use pauseTimers globally; instead use per-instance onPause.',
+      '## ChatGPT\n\nFixed CookieJar drops Google cookies by flushing synchronously.',
+      '## User\n\nError: Blob download filename stays generic.',
+      '## ChatGPT\n\nStill reproducing blob download filename issue.',
+    ].join('\n---\n'),
+    providerLabel: 'ChatGPT #1',
+    sourceUrl: 'https://chatgpt.com/c/1',
+    chunkCount: 1,
+    modelName: 'operit-local-offline',
+    chainId: 'chain_p3',
+    hopNumber: 1,
+  });
+
+  assert.ok(hop1.includes('User Correction (Do Not Regress)'));
+  assert.ok(hop1.includes("Don't use pauseTimers globally"));
+  assert.ok(hop1.includes('Resolved (prior Turn 1)'));
+  assert.ok(hop1.includes('Open issue (Turn 5)'));
+
+  const hop2 = buildDeterministicHandoffBrief({
+    markdown: '## User\n\nContinue SessionIsolationManagerTest.kt.',
+    providerLabel: 'ChatGPT #2',
+    sourceUrl: 'https://chatgpt.com/c/2',
+    chunkCount: 1,
+    modelName: 'operit-local-offline',
+    previousHandoffBrief: hop1,
+    chainId: 'chain_p3',
+    hopNumber: 2,
+  });
+
+  assert.equal(hop2.includes('Hop #1 source:'), false);
+  assert.ok(hop2.includes('Hop #2 source:'));
+  assert.ok(hop2.includes("Don't use pauseTimers globally"));
+});
+
+test('Part 3: Roo validation repairs omitted tail, rejects malformed/bloated output, and external_api falls back cleanly', async () => {
+  const sampleTranscript = [
+    '## User\n\nInspect CompressionService.kt.',
+    '## Claude #1\n\nReviewed.',
+  ].join('\n---\n');
+
+  assert.equal(
+    validateAndRepairExternalSummary({
+      candidateBrief: 'Too short',
+      cleanTranscript: sampleTranscript,
+      combinedInput: sampleTranscript,
+      providerLabel: 'Claude #1',
+      targetBudgetChars: 18_000,
+    }),
+    null
+  );
+
+  const validFiveSections = HANDOFF_SECTION_HEADERS.map((h) => `${h}\n- Details for CompressionService.kt`).join('\n\n');
+  const repaired = validateAndRepairExternalSummary({
+    candidateBrief: validFiveSections,
+    cleanTranscript: sampleTranscript,
+    combinedInput: sampleTranscript,
+    providerLabel: 'Claude #1',
+    targetBudgetChars: 18_000,
+  });
+  assert.ok(repaired);
+  assert.ok(hasFiveSectionHeadings(repaired));
+  assert.ok(repaired.includes('### Verbatim Tail Window'));
+
+  // External API failure falls back to local-fallback cleanly with budget & >=90% retention
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('Rate limited', { status: 429 })) as typeof fetch;
+  try {
+    const longTranscript = Array.from({ length: 10 }, (_, i) =>
+      `## User\n\nStep ${i + 1}: update CompressionService.kt\n\n---\n\n## ChatGPT\n\n` +
+      `Analysis segment ${i + 1}. `.repeat(30)
+    ).join('\n---\n');
+
+    const res = await compressTranscriptWithSettings({
+      markdown: longTranscript,
+      providerLabel: 'ChatGPT #1',
+      sourceUrl: 'https://chatgpt.com/c/fallback',
+      settings: sanitizeCompressionSettings({
+        summarizationMode: 'external_api',
+        providerFormat: 'openai_compatible',
+        baseUrl: 'https://example.invalid/v1',
+        apiKey: 'test-key',
+        modelName: 'gpt-4o-mini',
+        targetBudgetChars: 4_500,
+      }),
+    });
+
+    assert.equal(res.compressionMode, 'local-fallback');
+    assert.ok(hasFiveSectionHeadings(res.handoffBriefText));
+    assert.ok(res.handoffBriefText.includes('CompressionService.kt'));
+    assert.ok(res.handoffBriefText.length <= 6_000);
+    assert.ok(res.retentionScorePercent >= 90);
+    assert.ok(res.estimatedInputTokens > res.estimatedOutputTokens);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Part 3: Kotlin CompressionService, CompressionSettingsRepository, SettingsScreen, JUnit tests, and CI build invariants stay synchronized', () => {
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+
+  const compServiceKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  assert.ok(compServiceKt.includes('deduplicateCodeBlocks'));
+  assert.ok(compServiceKt.includes('sanitizeTranscriptNoise'));
+  assert.ok(compServiceKt.includes('estimateTokenCount'));
+  assert.ok(compServiceKt.includes('validateAndRepairExternalSummary'));
+  assert.ok(compServiceKt.includes('compressViaExternalApiWithFallback'));
+  assert.ok(compServiceKt.includes('"local-fallback"'));
+  assert.ok(compServiceKt.includes('User Correction (Do Not Regress)'));
+
+  const repoKt = readApp('app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt');
+  assert.ok(repoKt.includes('targetBudgetChars'));
+  assert.ok(repoKt.includes('DEFAULT_TARGET_BUDGET_CHARS = 18_000'));
+
+  const settingsKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
+  assert.ok(settingsKt.includes('Target Handoff Budget (characters)'));
+
+  const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+  assert.ok(compTestKt.includes('clineStyleDeduplicationSupersedesStaleCodeAndAvoidsTailDuplication'));
+  assert.ok(compTestKt.includes('tracksUserCorrectionsAndRetiresResolvedBugs'));
+  assert.ok(compTestKt.includes('externalApiUnreachableFallsBackGracefullyToLocalFallbackAndEnforcesBudget'));
+
+  // Preserve GitHub Actions CI & Compose build fixes
+  const libsToml = readApp('gradle/libs.versions.toml');
+  assert.ok(libsToml.includes('org.jetbrains.kotlin.plugin.compose'));
+  const gradleWrapper = readApp('gradle/wrapper/gradle-wrapper.properties');
+  assert.ok(gradleWrapper.includes('gradle-8.9-bin.zip'));
+  const browserBarsKt = readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt');
+  assert.ok(browserBarsKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  const appBuildGradle = readApp('app/build.gradle.kts');
+  assert.ok(appBuildGradle.includes('isReturnDefaultValues = true'));
+  assert.ok(appBuildGradle.includes('org.json:json:20240303'));
+});
+
+test('Upgraded Tier 1 ChatGPT parser handles Canvas replay, citations/PUA markers, dil fallback, continuations, and attachments', () => {
+  const payload = {
+    title: 'Canvas & Citations',
+    current_node: 'n_cont',
+    mapping: {
+      root: { id: 'root', parent: null, message: null },
+      n_sys: {
+        id: 'n_sys',
+        parent: 'root',
+        message: {
+          author: { role: 'system' },
+          content: { content_type: 'text', parts: ['Hidden system'] },
+        },
+      },
+      n_user: {
+        id: 'n_user',
+        parent: 'n_sys',
+        message: {
+          author: { role: 'user' },
+          metadata: { attachments: [{ name: 'design.md', mime_type: 'text/markdown' }] },
+          content: { content_type: 'text', parts: ['Draft the module'] },
+        },
+      },
+      n_preamble: {
+        id: 'n_preamble',
+        parent: 'n_user',
+        message: {
+          author: { role: 'assistant' },
+          metadata: { is_thinking_preamble_message: true },
+          content: { content_type: 'text', parts: ['Preamble text'] },
+        },
+      },
+      n_create_call: {
+        id: 'n_create_call',
+        parent: 'n_preamble',
+        message: {
+          author: { role: 'assistant' },
+          recipient: 'canmore.create_textdoc',
+          content: {
+            content_type: 'code',
+            text: JSON.stringify({
+              name: 'worker.ts',
+              type: 'code/typescript',
+              content: 'export const step = 1;',
+            }),
+          },
+        },
+      },
+      n_create_res: {
+        id: 'n_create_res',
+        parent: 'n_create_call',
+        message: {
+          author: { role: 'tool', name: 'canmore.create_textdoc' },
+          metadata: {
+            canvas: {
+              textdoc_id: 'doc_w',
+              textdoc_type: 'code/typescript',
+              title: 'worker.ts',
+              version: 1,
+            },
+          },
+          content: { content_type: 'text', parts: ['Created'] },
+        },
+      },
+      n_upd_call: {
+        id: 'n_upd_call',
+        parent: 'n_create_res',
+        message: {
+          author: { role: 'assistant' },
+          recipient: 'canmore.update_textdoc',
+          content: {
+            content_type: 'code',
+            text: JSON.stringify({
+              updates: [{ pattern: 'step = 1;', replacement: 'step = 2;', multiple: false }],
+            }),
+          },
+        },
+      },
+      n_upd_res: {
+        id: 'n_upd_res',
+        parent: 'n_upd_call',
+        message: {
+          author: { role: 'tool', name: 'canmore.update_textdoc' },
+          metadata: {
+            canvas: {
+              textdoc_id: 'doc_w',
+              textdoc_type: 'code/typescript',
+              title: 'worker.ts',
+              from_version: 1,
+              version: 2,
+            },
+          },
+          content: { content_type: 'text', parts: ['Updated'] },
+        },
+      },
+      n_main: {
+        id: 'n_main',
+        parent: 'n_upd_res',
+        message: {
+          author: { role: 'assistant' },
+          recipient: 'all',
+          metadata: {
+            model_dil_v2: {
+              fallbackMarkdown:
+                ':::writing{subject="Summary"}\nReady <escape>***now***</escape> [c1] \uE200url\uE202MDN\uE202https://developer.mozilla.org\uE201 \uE200entity\uE202["lib","TypeScript"]\uE201 \uE200cite\uE202turn0search1\uE201 [chart1]\n:::',
+            },
+            content_references: [
+              {
+                matched_text: '[c1]',
+                type: 'webpage',
+                items: [{ title: 'Docs', url: 'https://typescriptlang.org', attribution: 'TS' }],
+              },
+              {
+                matched_text: '[chart1]',
+                type: 'client_defined_widget',
+                data: {
+                  widget_type: 'charts_widget_v2',
+                  content: {
+                    xKey: 'step',
+                    series: [{ dataKey: 'ms', label: 'Latency', valueSuffix: 'ms' }],
+                    data: [{ step: 'Tier1', ms: 120 }],
+                  },
+                },
+              },
+              {
+                type: 'sources_footnote',
+                sources: [{ title: 'Spec', url: 'https://example.com/spec' }],
+              },
+            ],
+          },
+          content: { content_type: 'text', parts: ['ignored body'] },
+        },
+      },
+      n_cont: {
+        id: 'n_cont',
+        parent: 'n_main',
+        message: {
+          author: { role: 'assistant' },
+          recipient: 'all',
+          content: { content_type: 'text', parts: [' Appended cleanly.'] },
+        },
+      },
+    },
+  };
+
+  const parsed = parseChatGptConversationJson({
+    jsonText: JSON.stringify(payload),
+    timestampMs: 1_700_000_000_020,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.markdownContent.includes('Hidden system'), false);
+  assert.equal(parsed.markdownContent.includes('Preamble text'), false);
+  assert.ok(parsed.markdownContent.includes('- Attachment: design.md'));
+  assert.ok(parsed.markdownContent.includes('**Canvas Created: worker.ts**'));
+  assert.ok(parsed.markdownContent.includes('**Canvas Updated: worker.ts**'));
+  assert.ok(parsed.markdownContent.includes('export const step = 2;'));
+  assert.ok(parsed.markdownContent.includes('**Summary**'));
+  assert.ok(parsed.markdownContent.includes('Ready ***now***'));
+  assert.ok(parsed.markdownContent.includes('[TS](<https://typescriptlang.org>)'));
+  assert.ok(parsed.markdownContent.includes('[MDN](<https://developer.mozilla.org>)'));
+  assert.ok(parsed.markdownContent.includes('TypeScript'));
+  assert.ok(parsed.markdownContent.includes('| step | Latency |'));
+  assert.ok(parsed.markdownContent.includes('| Tier1 | 120ms |'));
+  assert.ok(parsed.markdownContent.includes('Appended cleanly.'));
+  assert.ok(parsed.markdownContent.includes('**Sources:**'));
+  assert.ok(parsed.markdownContent.includes('[Spec](<https://example.com/spec>)'));
+  assert.equal(/\uE200|\uE201|\uE202/.test(parsed.markdownContent), false);
+});
+
+test('Upgraded Tier 1 DeepSeek branch walk, Claude <antml:thinking> strip, and /g + /share URLs work', async () => {
+  const dsBranch = parseDeepSeekHistoryJson({
+    jsonText: JSON.stringify({
+      data: {
+        biz_data: {
+          chat_session: { title: 'DeepSeek Branch', current_message_id: 3 },
+          chat_messages: [
+            { message_id: 1, parent_id: null, role: 'USER', fragments: [{ type: 'REQUEST', content: 'Q1' }] },
+            { message_id: 2, parent_id: 1, role: 'ASSISTANT', fragments: [{ type: 'RESPONSE', content: 'Abandoned A1' }] },
+            {
+              message_id: 3,
+              parent_id: 1,
+              role: 'ASSISTANT',
+              fragments: [
+                { type: 'THINK', content: 'Private chain' },
+                { type: 'SEARCH', content: 'Search snippet' },
+                { type: 'RESPONSE', content: 'Selected A2' },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+  });
+  assert.ok(dsBranch);
+  assert.equal(dsBranch.markdownContent.includes('Abandoned A1'), false);
+  assert.equal(dsBranch.markdownContent.includes('Private chain'), false);
+  assert.equal(dsBranch.markdownContent.includes('Search snippet'), false);
+  assert.ok(dsBranch.markdownContent.includes('Selected A2'));
+
+  const claudeParsed = parseClaudeConversationJson({
+    jsonText: JSON.stringify({
+      name: 'Claude Attachments',
+      current_leaf_message_uuid: 'm2',
+      chat_messages: [
+        {
+          uuid: 'm1',
+          sender: 'human',
+          content: [{ type: 'text', text: 'Check logs' }],
+          attachments: [{ file_name: 'crash.log' }],
+        },
+        {
+          uuid: 'm2',
+          sender: 'assistant',
+          parent_message_uuid: 'm1',
+          content: [{ type: 'text', text: '<antml:thinking>secret</antml:thinking>Fixed the race.' }],
+        },
+      ],
+    }),
+  });
+  assert.ok(claudeParsed);
+  assert.ok(claudeParsed.markdownContent.includes('- Attachment: crash.log'));
+  assert.equal(claudeParsed.markdownContent.includes('secret'), false);
+  assert.ok(claudeParsed.markdownContent.includes('Fixed the race.'));
+
+  const capturedCalls: Array<{ url: string; headers?: Record<string, string> }> = [];
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    capturedCalls.push({ url, headers: (init?.headers ?? {}) as Record<string, string> });
+    if (url.endsWith('/api/auth/session')) {
+      return new Response(JSON.stringify({ accessToken: 'tok-xyz' }), { status: 200 });
+    }
+    if (url.includes('/backend-api/conversation/conv-g1') || url.includes('/backend-api/share/share-99')) {
+      return new Response(
+        JSON.stringify({
+          title: 'Gizmo Share Chat',
+          current_node: 'u1',
+          mapping: {
+            u1: {
+              id: 'u1',
+              parent: null,
+              message: { author: { role: 'user' }, content: { content_type: 'text', parts: ['Hello URL'] } },
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  const gizmoRec = await tryFetchSessionApiTranscript({
+    providerId: 'chatgpt',
+    sourceUrl: 'https://chatgpt.com/g/g-p-123/c/conv-g1',
+    pageTitle: 'Gizmo',
+    fetchFn: mockFetch,
+  });
+  assert.ok(gizmoRec?.markdownContent.includes('Hello URL'));
+  const shareRec = await tryFetchSessionApiTranscript({
+    providerId: 'chatgpt',
+    sourceUrl: 'https://chatgpt.com/share/e/share-99',
+    pageTitle: 'Share',
+    fetchFn: mockFetch,
+  });
+  assert.ok(shareRec?.markdownContent.includes('Hello URL'));
+  assert.ok(
+    capturedCalls.some(
+      (c) =>
+        c.url.includes('/backend-api/share/share-99') &&
+        c.headers?.['X-Authorization'] === 'Bearer tok-xyz'
+    )
+  );
+});
+
+test('Upgraded Tier 2 DOM extractor handles KaTeX math, [data-turn-key], .bg-user-message, hidden ancestors, and dynamic fences', () => {
+  type NodeSpec = {
+    nodeType: number;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: NodeSpec[];
+    parent?: NodeSpec;
+    el?: Element;
+  };
+  const h = (tagName: string, attrs: Record<string, string> = {}, children: Array<NodeSpec | string> = []): NodeSpec => {
+    const node: NodeSpec = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs: { ...attrs },
+      childNodes: children.map((c) =>
+        typeof c === 'string' ? { nodeType: 3, text: c, childNodes: [] } : c
+      ),
+    };
+    node.childNodes.forEach((c) => { c.parent = node; });
+    return node;
+  };
+  const allPreorder: NodeSpec[] = [];
+  const indexTree = (n: NodeSpec) => {
+    allPreorder.push(n);
+    n.childNodes.forEach(indexTree);
+  };
+  const getText = (n: NodeSpec): string =>
+    n.nodeType === 3 ? (n.text ?? '') : n.childNodes.map(getText).join('');
+  const matchesSelector = (raw: NodeSpec, selector: string): boolean => {
+    if (raw.nodeType !== 1) return false;
+    return selector.split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+      let rem = part;
+      const tagM = rem.match(/^([a-zA-Z0-9_-]+)/);
+      if (tagM) {
+        if ((raw.tagName ?? '').toLowerCase() !== tagM[1].toLowerCase()) return false;
+        rem = rem.slice(tagM[0].length);
+      }
+      const attrRe = /\[([^\]=^$*]+)(?:([*^$]?=)['"]?([^'"\]]*)['"]?)?\]/g;
+      let m: RegExpExecArray | null;
+      while ((m = attrRe.exec(rem)) !== null) {
+        const val = raw.attrs?.[m[1]];
+        if (!m[2]) { if (val === undefined) return false; }
+        else if (m[2] === '=') { if (val !== m[3]) return false; }
+        else if (m[2] === '^=') { if (!val?.startsWith(m[3])) return false; }
+      }
+      rem = rem.replace(attrRe, '');
+      const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+      let cm: RegExpExecArray | null;
+      const classes = (raw.attrs?.class ?? '').split(/\s+/).filter(Boolean);
+      while ((cm = clsRe.exec(rem)) !== null) {
+        if (!classes.includes(cm[1])) return false;
+      }
+      return true;
+    });
+  };
+  const wrap = (raw: NodeSpec): Element => {
+    if (raw.el) return raw.el;
+    const element = {
+      get nodeType() { return raw.nodeType; },
+      get tagName() { return raw.tagName ?? ''; },
+      get className() { return raw.attrs?.class ?? ''; },
+      get nodeValue() { return raw.text ?? ''; },
+      get textContent() { return getText(raw); },
+      get childNodes() { return raw.childNodes.map(wrap); },
+      get children() { return raw.childNodes.filter((c) => c.nodeType === 1).map(wrap); },
+      get parentElement() { return raw.parent ? wrap(raw.parent) : null; },
+      hasAttribute(name: string) { return Boolean(raw.attrs && name in raw.attrs); },
+      getAttribute(name: string) { return raw.attrs?.[name] ?? null; },
+      setAttribute(name: string, val: string) { (raw.attrs ??= {})[name] = val; },
+      matches(selector: string) { return matchesSelector(raw, selector); },
+      closest(selector: string) {
+        let cur: NodeSpec | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelector(cur, selector)) return wrap(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains(other: Element) {
+        let cur: NodeSpec | undefined = (other as unknown as { __raw: NodeSpec }).__raw;
+        while (cur) { if (cur === raw) return true; cur = cur.parent; }
+        return false;
+      },
+      compareDocumentPosition(other: Element) {
+        const i1 = allPreorder.indexOf(raw);
+        const i2 = allPreorder.indexOf((other as unknown as { __raw: NodeSpec }).__raw);
+        return i1 < i2 ? 4 : i1 > i2 ? 2 : 0;
+      },
+      querySelector(selector: string) { return element.querySelectorAll(selector)[0] ?? null; },
+      querySelectorAll(selector: string) {
+        const out: Element[] = [];
+        const walk = (cur: NodeSpec) => {
+          for (const child of cur.childNodes) {
+            if (child.nodeType === 1) {
+              if (matchesSelector(child, selector)) out.push(wrap(child));
+              walk(child);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode(deep?: boolean): Element {
+        const cloneRaw = (n: NodeSpec): NodeSpec => {
+          const copy: NodeSpec = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cloneRaw) : [],
+          };
+          copy.childNodes.forEach((c) => { c.parent = copy; });
+          return copy;
+        };
+        return wrap(cloneRaw(raw));
+      },
+      remove() {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = element as unknown as Element;
+    return raw.el;
+  };
+
+  const domTree = h('div', {}, [
+    h('div', { 'data-turn-key': 'tk-1' }, [
+      h('h5', { class: 'sr-only' }, ['You said:']),
+      h('div', { class: 'bg-user-message' }, ['Show quadratic formula']),
+    ]),
+    h('div', { 'data-turn-key': 'tk-2', 'data-turn': 'assistant' }, [
+      h('div', { class: 'markdown' }, [
+        h('p', {}, [
+          'Inline ',
+          h('span', { class: 'katex' }, [
+            h('span', { class: 'katex-mathml' }, [
+              h('annotation', { encoding: 'application/x-tex' }, ['x^2 + y^2 = z^2']),
+            ]),
+          ]),
+          ' and \uE200cite\uE201.',
+        ]),
+        h('div', { hidden: '' }, ['Should not appear']),
+        h('pre', {}, [
+          h('code', { class: 'language-markdown' }, ['Outer:\n```ts\nconst a = 1;\n```']),
+        ]),
+      ]),
+    ]),
+  ]);
+  indexTree(domTree);
+
+  const bundledProfilesJson = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'),
+    'utf-8'
+  );
+  const profile = resolveScraperProfile(parseScraperConfigJson(bundledProfilesJson), 'chatgpt');
+  const record = extractTranscriptFromDomContainer({
+    container: wrap(domTree) as unknown as HTMLElement,
+    profile,
+    sourceUrl: 'https://chatgpt.com/c/dom-upgrade',
+    pageTitle: 'DOM Upgrade',
+    timestampMs: 1_700_000_000_030,
+  });
+
+  assert.equal(record.messageCount, 2);
+  assert.equal(record.markdownContent.includes('You said:'), false);
+  assert.equal(record.markdownContent.includes('Should not appear'), false);
+  assert.equal(/\uE200|\uE201/.test(record.markdownContent), false);
+  assert.ok(record.markdownContent.includes('Show quadratic formula'));
+  assert.ok(record.markdownContent.includes('$x^2 + y^2 = z^2$'));
+  assert.ok(record.markdownContent.includes('````markdown'));
+  assert.ok(record.markdownContent.includes('\n````'));
+
+  const hydrJson = buildScrollUpHydrationScript(18_000);
+  assert.ok(hydrJson.includes('reversedScrollerSupport: true'));
+  assert.ok(hydrJson.includes('virtualizedSnapshotCapture: true'));
+
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const extractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  const testKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  assert.ok(extractorKt.includes('createScrollPosition'));
+  assert.ok(extractorKt.includes('cleanChatGptContentReferences'));
+  assert.ok(testKt.includes('chatGptTier1HandlesCanvasReplayCitationsDilFallbackAndContinuations'));
+  assert.ok(testKt.includes('tier2ScriptsAndDynamicFencesHandleReversedScrollersVirtualizedTurnsAndKatex'));
+});
+
+test('Subsystem 2 SessionIsolationManager, WebViewPool, PersistentWebViewHost, and MainActivity upgrades stay synchronized', () => {
+  const chatGptDomains = ['chatgpt.com', 'chat.openai.com', 'accounts.google.com'];
+  const geminiDomains = ['gemini.google.com', 'google.com', 'accounts.google.com'];
+
+  // Switching chatgpt-1 -> gemini-1 -> chatgpt-2 still detects chatgpt-1 as live cookie owner
+  const swapPlan = computeCookieSwapPlan({
+    previousTabId: 'gemini-1',
+    previousDomains: geminiDomains,
+    targetTabId: 'chatgpt-2',
+    targetDomains: chatGptDomains,
+    lastSlotIdForTargetProvider: 'chatgpt-1',
+  });
+  assert.equal(swapPlan.isSameProviderSwap, true);
+  assert.deepEqual(swapPlan.domainsToClear, ['chatgpt.com', 'chat.openai.com']);
+  assert.deepEqual(swapPlan.domainsToRestore, ['chatgpt.com', 'chat.openai.com']);
+  assert.ok(swapPlan.preservedOAuthDomains.includes('accounts.google.com'));
+
+  // Returning to chatgpt-1 from gemini-1 performs zero clear/restore
+  const noOpReturn = computeCookieSwapPlan({
+    previousTabId: 'gemini-1',
+    previousDomains: geminiDomains,
+    targetTabId: 'chatgpt-1',
+    targetDomains: chatGptDomains,
+    lastSlotIdForTargetProvider: 'chatgpt-1',
+  });
+  assert.equal(noOpReturn.isSameProviderSwap, false);
+  assert.deepEqual(noOpReturn.domainsToClear, []);
+
+  assert.equal(isSharedOAuthDomain('login.microsoftonline.com'), true);
+  assert.equal(isSharedOAuthDomain('oauth.googleusercontent.com'), true);
+  assert.equal(resolveProviderCookieKey(['chat.openai.com', 'accounts.google.com']), 'chatgpt.com');
+  assert.deepEqual(
+    dedupeCookiePairs('cf_clearance=old; session=abc; cf_clearance=new; broken'),
+    ['cf_clearance=new', 'session=abc']
+  );
+
+  // NativeAlpha-derived helpers synced in TS engine
+  assert.equal(DEFAULT_WEBVIEW_HEADERS['X-Requested-With'], '');
+  assert.equal(
+    sanitizeUserAgentToChromeMobile(
+      'Mozilla/5.0\r\n (Linux; Android 15; Pixel 9; wv)\u0000 AppleWebKit/537.36 Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+      true
+    ),
+    'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36'
+  );
+  assert.equal(
+    resolveDownloadFileName(
+      'https://chatgpt.com/backend-api/files/dl',
+      "attachment; filename=\"fallback.md\"; filename*=UTF-8''%E6%97%A5%E6%9C%AC%E8%AA%9E%20brief.md",
+      'text/markdown'
+    ),
+    '日本語 brief.md'
+  );
+  assert.equal(
+    resolveDownloadFileName(
+      'https://claude.ai/api/export',
+      'attachment; filename="../dir/..\\evil.md\u0000"',
+      'text/markdown'
+    ),
+    'evil.md'
+  );
+
+  // WebApps Sandboxed Browser-derived helpers synced in TS engine
+  assert.equal(
+    upgradeHttpToHttpsIfSafe('http://chatgpt.com/c/123', 'https://chatgpt.com/'),
+    'https://chatgpt.com/c/123'
+  );
+  assert.equal(
+    upgradeHttpToHttpsIfSafe('http://chatgpt.com/c/123', 'https://chatgpt.com/c/123'),
+    null
+  );
+  assert.equal(upgradeHttpToHttpsIfSafe('http://127.0.0.1:11434/v1/chat', null), null);
+  assert.equal(isBlockedCleartextSubresource('http://cdn.example.com/pixel.js'), true);
+  assert.equal(isBlockedCleartextSubresource('http://localhost:11434/api'), false);
+  assert.equal(isBlockedThirdPartyTrackerHost('www.google-analytics.com'), true);
+  assert.equal(isBlockedThirdPartyTrackerHost('cdn.oaistatic.com'), false);
+  assert.equal(isBlockedThirdPartyTrackerHost('challenges.cloudflare.com'), false);
+  assert.equal(isBlockedThirdPartyTrackerHost('accounts.google.com'), false);
+  assert.equal(
+    unwrapSafeGoogleRedirectUrl('https://www.google.com/url?q=https%3A%2F%2Fclaude.ai%2Fdocs&sa=D'),
+    'https://claude.ai/docs'
+  );
+  assert.equal(
+    unwrapSafeGoogleRedirectUrl(
+      'https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fchatgpt.com%2Fcallback'
+    ),
+    null
+  );
+
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+
+  const sessionKt = readApp('app/src/main/java/com/multiai/browser/webview/SessionIsolationManager.kt');
+  const poolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  const uaKt = readApp('app/src/main/java/com/multiai/browser/webview/UserAgentSanitizer.kt');
+  const hostKt = readApp('app/src/main/java/com/multiai/browser/ui/components/PersistentWebViewHost.kt');
+  const activityKt = readApp('app/src/main/java/com/multiai/browser/MainActivity.kt');
+  const manifestXml = readApp('app/src/main/AndroidManifest.xml');
+  const sessionTestKt = readApp('app/src/test/java/com/multiai/browser/SessionIsolationManagerTest.kt');
+
+  assert.ok(sessionKt.includes('getProviderCookieOwner'));
+  assert.ok(sessionKt.includes('buildClearWebStorageScript'));
+  assert.ok(sessionKt.includes('sessionEntries'));
+  assert.ok(sessionKt.includes('__multiai_ws_v2'));
+  assert.ok(sessionKt.includes('scrubDomains'));
+  assert.ok(poolKt.includes('teardownPopupWebView'));
+  assert.ok(poolKt.includes('setRendererPriorityPolicy'));
+  assert.ok(poolKt.includes('offscreenPreRaster = true'));
+  assert.ok(poolKt.includes('DEFAULT_WEBVIEW_HEADERS'));
+  assert.ok(poolKt.includes('FORCE_DARK_STRATEGY'));
+  assert.ok(poolKt.includes('isForceDarkAllowed'));
+  assert.ok(poolKt.includes('PAUSE_MEDIA_SCRIPT'));
+  assert.ok(poolKt.includes('getDefaultVideoPoster'));
+  assert.ok(poolKt.includes('resolveDownloadFileName'));
+  assert.ok(poolKt.includes('request.isForMainFrame && fallbackUrl != null'));
+  assert.ok(poolKt.includes('setAcceptFileSchemeCookies(false)'));
+  assert.ok(poolKt.includes('saveFormData = false'));
+  assert.ok(poolKt.includes('shouldInterceptRequest'));
+  assert.ok(poolKt.includes('onReceivedSslError'));
+  assert.ok(poolKt.includes('upgradeHttpToHttpsIfSafe'));
+  assert.ok(poolKt.includes('unwrapSafeGoogleRedirectUrl'));
+  assert.ok(poolKt.includes('clearFormData()'));
+  assert.ok(uaKt.includes('stripControlCharacters'));
+  assert.ok(hostKt.includes('visibilityChanged'));
+  assert.ok(hostKt.includes('isFocusableInTouchMode'));
+  assert.ok(hostKt.includes('canAcceptFocus'));
+  assert.ok(activityKt.includes('parseFileChooserResult'));
+  assert.ok(activityKt.includes('buildSystemFileChooserIntent'));
+  assert.ok(activityKt.includes('onConfigurationChanged'));
+  assert.ok(manifestXml.includes('smallestScreenSize|keyboard|keyboardHidden|uiMode'));
+  assert.ok(manifestXml.includes('android:allowBackup="false"'));
+  assert.ok(manifestXml.includes('android.webkit.WebView.MetricsOptOut'));
+  assert.ok(sessionTestKt.includes('intermediateCrossProviderSwitchStillTriggersSameProviderCookieSwap'));
+  assert.ok(sessionTestKt.includes('nativeAlphaHardeningsCoverHeadersRfc5987FilenamesAndSessionStorageV2'));
+  assert.ok(sessionTestKt.includes('webAppsSandboxingGuardsHttpsUpgradeTrackerBlockingAndRedirectUnwrap'));
+
+  // Verify CI/Gradle guardrails remain intact
+  assert.ok(readApp('gradle/libs.versions.toml').includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.ok(readApp('gradle/wrapper/gradle-wrapper.properties').includes('gradle-8.9-bin.zip'));
+  assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(readApp('app/build.gradle.kts').includes('isReturnDefaultValues = true'));
+});
+
+test('Turndown HTML-to-Markdown edge-case rules preserve whitespace, inline code ticks, nested lists, images, links, blockquotes, and rich tables', () => {
+  type NodeSpec = {
+    nodeType: number;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: NodeSpec[];
+    parent?: NodeSpec;
+    el?: Element;
+  };
+  const h = (tagName: string, attrs: Record<string, string> = {}, children: Array<NodeSpec | string> = []): NodeSpec => {
+    const node: NodeSpec = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs: { ...attrs },
+      childNodes: children.map((c) =>
+        typeof c === 'string' ? { nodeType: 3, text: c, childNodes: [] } : c
+      ),
+    };
+    node.childNodes.forEach((c) => { c.parent = node; });
+    return node;
+  };
+  const allPreorder: NodeSpec[] = [];
+  const indexTree = (n: NodeSpec) => {
+    allPreorder.push(n);
+    n.childNodes.forEach(indexTree);
+  };
+  const getText = (n: NodeSpec): string =>
+    n.nodeType === 3 ? (n.text ?? '') : n.childNodes.map(getText).join('');
+  const matchesSelector = (raw: NodeSpec, selector: string): boolean => {
+    if (raw.nodeType !== 1) return false;
+    return selector.split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+      let rem = part;
+      const tagM = rem.match(/^([a-zA-Z0-9_-]+)/);
+      if (tagM) {
+        if ((raw.tagName ?? '').toLowerCase() !== tagM[1].toLowerCase()) return false;
+        rem = rem.slice(tagM[0].length);
+      }
+      const attrRe = /\[([^\]=^$*]+)(?:([*^$]?=)['"]?([^'"\]]*)['"]?)?\]/g;
+      let m: RegExpExecArray | null;
+      while ((m = attrRe.exec(rem)) !== null) {
+        const val = raw.attrs?.[m[1]];
+        if (!m[2]) { if (val === undefined) return false; }
+        else if (m[2] === '=') { if (val !== m[3]) return false; }
+        else if (m[2] === '^=') { if (!val?.startsWith(m[3])) return false; }
+      }
+      rem = rem.replace(attrRe, '');
+      const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+      let cm: RegExpExecArray | null;
+      const classes = (raw.attrs?.class ?? '').split(/\s+/).filter(Boolean);
+      while ((cm = clsRe.exec(rem)) !== null) {
+        if (!classes.includes(cm[1])) return false;
+      }
+      return true;
+    });
+  };
+  const wrap = (raw: NodeSpec): Element => {
+    if (raw.el) return raw.el;
+    const element = {
+      get nodeType() { return raw.nodeType; },
+      get tagName() { return raw.tagName ?? ''; },
+      get className() { return raw.attrs?.class ?? ''; },
+      get nodeValue() { return raw.text ?? ''; },
+      get textContent() { return getText(raw); },
+      get childNodes() { return raw.childNodes.map(wrap); },
+      get children() { return raw.childNodes.filter((c) => c.nodeType === 1).map(wrap); },
+      get parentElement() { return raw.parent ? wrap(raw.parent) : null; },
+      hasAttribute(name: string) { return Boolean(raw.attrs && name in raw.attrs); },
+      getAttribute(name: string) { return raw.attrs?.[name] ?? null; },
+      setAttribute(name: string, val: string) { (raw.attrs ??= {})[name] = val; },
+      matches(selector: string) { return matchesSelector(raw, selector); },
+      closest(selector: string) {
+        let cur: NodeSpec | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matchesSelector(cur, selector)) return wrap(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains(other: Element) {
+        let cur: NodeSpec | undefined = (other as unknown as { __raw: NodeSpec }).__raw;
+        while (cur) { if (cur === raw) return true; cur = cur.parent; }
+        return false;
+      },
+      compareDocumentPosition(other: Element) {
+        const i1 = allPreorder.indexOf(raw);
+        const i2 = allPreorder.indexOf((other as unknown as { __raw: NodeSpec }).__raw);
+        return i1 < i2 ? 4 : i1 > i2 ? 2 : 0;
+      },
+      querySelector(selector: string) { return element.querySelectorAll(selector)[0] ?? null; },
+      querySelectorAll(selector: string) {
+        const out: Element[] = [];
+        const walk = (cur: NodeSpec) => {
+          for (const child of cur.childNodes) {
+            if (child.nodeType === 1) {
+              if (matchesSelector(child, selector)) out.push(wrap(child));
+              walk(child);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode(deep?: boolean): Element {
+        const cloneRaw = (n: NodeSpec): NodeSpec => {
+          const copy: NodeSpec = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(cloneRaw) : [],
+          };
+          copy.childNodes.forEach((c) => { c.parent = copy; });
+          return copy;
+        };
+        return wrap(cloneRaw(raw));
+      },
+      remove() {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = element as unknown as Element;
+    return raw.el;
+  };
+
+  const domTree = h('div', {}, [
+    h('div', { 'data-turn-key': 'td-1' }, [
+      h('div', { class: 'bg-user-message' }, [
+        h('div', { class: 'whitespace-pre-wrap' }, ['First line\n  Indented line']),
+      ]),
+    ]),
+    h('div', { 'data-turn-key': 'td-2', 'data-turn': 'assistant' }, [
+      h('div', { class: 'markdown' }, [
+        h('p', {}, [
+          '\n   foo',
+          h('em', {}, [' bar ']),
+          'baz ',
+          h('strong', {}, ['  qux  ']),
+          '!',
+        ]),
+        h('p', {}, [
+          'Inline backticks: ',
+          h('code', {}, ['`single`']),
+          ', ',
+          h('code', {}, ['` and ``']),
+          ', and ',
+          h('code', {}, ['``both``']),
+          '.',
+        ]),
+        h('p', {}, [
+          'See ',
+          h('a', { href: 'https://en.wikipedia.org/wiki/Foo_(bar)', title: 'Wiki Entry' }, [' link text ']),
+          ' and ',
+          h('img', { src: 'https://cdn.example.com/a b.png', alt: 'My [diagram]', title: 'Arch' }),
+          '.',
+        ]),
+        h('blockquote', {}, [
+          h('p', {}, ['Quote para 1']),
+          h('p', {}, ['Quote para 2']),
+        ]),
+        h('ol', { start: '5' }, [
+          h('li', {}, [
+            h('p', {}, ['Fifth item']),
+            h('p', {}, ['Continuation detail']),
+          ]),
+          h('li', {}, [
+            'Sixth item',
+            h('ol', {}, [h('li', {}, ['Nested numbered'])]),
+          ]),
+        ]),
+        h('table', {}, [
+          h('tr', {}, [h('th', {}, ['Symbol']), h('th', {}, ['Reference'])]),
+          h('tr', {}, [
+            h('td', {}, [h('code', {}, ['a|b'])]),
+            h('td', {}, [h('a', { href: 'https://example.com/x_(y)' }, ['Docs'])]),
+          ]),
+        ]),
+        h('pre', {}, [
+          h('code', { class: 'language-c++' }, ['int main() {\n\n  return 0;\n}\n']),
+        ]),
+      ]),
+    ]),
+  ]);
+  indexTree(domTree);
+
+  const bundledProfilesJson = fs.readFileSync(
+    path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'),
+    'utf-8'
+  );
+  const profile = resolveScraperProfile(parseScraperConfigJson(bundledProfilesJson), 'chatgpt');
+  const record = extractTranscriptFromDomContainer({
+    container: wrap(domTree) as unknown as HTMLElement,
+    profile,
+    sourceUrl: 'https://chatgpt.com/c/turndown-audit',
+    pageTitle: 'Turndown Audit',
+    timestampMs: 1_700_000_000_040,
+  });
+
+  // Preserve whitespace-pre-wrap user multiline prompt indentation
+  assert.ok(record.markdownContent.includes('First line\n  Indented line'));
+  // Flanking whitespace hoisted cleanly around delimiters without collapsing or doubling
+  assert.ok(record.markdownContent.includes('foo *bar* baz **qux** !'));
+  // Exact shortest-unused backtick delimiter + extra space padding
+  assert.ok(record.markdownContent.includes('`` `single` ``'));
+  assert.ok(record.markdownContent.includes('``` ` and `` ```'));
+  assert.ok(record.markdownContent.includes('` ``both`` `'));
+  // Link parenthesis escaping + title + image alt bracket escaping + space URL <...>
+  assert.ok(record.markdownContent.includes('See [link text](https://en.wikipedia.org/wiki/Foo_\\(bar\\) "Wiki Entry")'));
+  assert.ok(record.markdownContent.includes('![My \\[diagram\\]](<https://cdn.example.com/a b.png> "Arch")'));
+  // Multi-paragraph blockquote
+  assert.ok(record.markdownContent.includes('> Quote para 1\n>\n> Quote para 2'));
+  // <ol start="5"> + multi-paragraph <li> continuation + CommonMark nested <ol> indent (3 spaces for "6. ")
+  assert.ok(record.markdownContent.includes('5. Fifth item\n\n   Continuation detail'));
+  assert.ok(record.markdownContent.includes('6. Sixth item\n   1. Nested numbered'));
+  // Rich table cell formatting (preserves inline code + escaped pipe + link)
+  assert.ok(record.markdownContent.includes('| `a\\|b` | [Docs](https://example.com/x_\\(y\\)) |'));
+  // Preserves language-c++ and internal blank lines inside <pre>
+  assert.ok(record.markdownContent.includes('```c++\nint main() {\n\n  return 0;\n}\n```'));
+
+  // Verify Kotlin extractor & test suite mirror every new Turndown helper
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const extractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  const testKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  assert.ok(extractorKt.includes('formatTurndownInlineCode'));
+  assert.ok(extractorKt.includes('escapeTurndownLinkDest'));
+  assert.ok(extractorKt.includes('wrapInlineDelimiter'));
+  assert.ok(extractorKt.includes('extractCellInlineMarkdown'));
+  assert.ok(testKt.includes('tier2ExtractionScriptAppliesTurndownWhitespaceFlankingInlineCodeListsImagesAndTables'));
+});
+
+test('Subsystem 3 upgrade: fence-aware chunking, dynamic fences, Smart Code Folding, prose-only constraints, verbose log scrub & multi-hop stability', () => {
+  // 1. Dynamic safe code fence when body contains triple backticks
+  const wrapped = wrapWithSafeCodeFence('markdown', 'Example:\n```json\n{"a":1}\n```');
+  assert.ok(wrapped.startsWith('````markdown\n'));
+  assert.ok(wrapped.endsWith('\n````'));
+
+  // 2. Fence-aware chunk splitting closes and re-opens fences around oversized code blocks
+  const longCode = Array.from({ length: 35 }, (_, i) =>
+    `export function helper${i}(v: string): string { return \`row_${i}_\${v.trim()}\`; }`
+  ).join('\n');
+  const oversizedTurn = `## ChatGPT\n\nCode output:\n\n\`\`\`ts\n${longCode}\n\`\`\``;
+  const chunks = splitMarkdownIntoChunks(oversizedTurn, 700);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks[0].trimEnd().endsWith('```'));
+  assert.ok(chunks[1].startsWith('```ts'));
+
+  // 3. Noise sanitizer removes ANSI escape sequences & collapses >60-line raw log blocks outside code
+  const ansiAndLogs = [
+    '## User',
+    '',
+    '\u001b[32mPASS\u001b[0m Must keep CookieManager partitioned.',
+    ...Array.from({ length: 75 }, (_, i) => `TRACE frame=${i} buffer ok`),
+  ].join('\n');
+  const scrubbed = sanitizeTranscriptNoise(ansiAndLogs);
+  assert.equal(scrubbed.includes('\u001b[32m'), false);
+  assert.ok(scrubbed.includes('verbose log lines omitted'));
+  assert.ok(scrubbed.includes('Must keep CookieManager partitioned.'));
+
+  // 4. Smart Code Folding & prose-only Section 2 extraction (no interface leakage from fenced blocks)
+  const manyCodeTurns: string[] = [
+    '## User\n\nBuild AuthPool.ts. Must keep CookieManager partitioned.',
+  ];
+  for (let i = 1; i <= 4; i += 1) {
+    manyCodeTurns.push(
+      `## ChatGPT\n\nImplemented step ${i}:\n\n\`\`\`ts\n// file: Module${i}.ts\nexport interface Config${i} { ok: boolean }\nexport class Worker${i} {\n  run(): void {}\n}\n\`\`\``
+    );
+    manyCodeTurns.push(`## User\n\nProceed to module ${i + 1}.`);
+  }
+  manyCodeTurns.push(
+    '## ChatGPT\n\n````markdown\n```json\n{"ok":true}\n```\n````'
+  );
+  const compactBrief = buildDeterministicHandoffBrief({
+    markdown: manyCodeTurns.join('\n---\n'),
+    providerLabel: 'ChatGPT #1',
+    sourceUrl: 'https://chatgpt.com/c/fold',
+    chunkCount: 1,
+    modelName: 'operit-local-offline',
+    targetBudgetChars: 4_000,
+    verbatimTailTurns: 2,
+  });
+  assert.equal(compactBrief.includes('- Constraint/Schema: export interface Config1'), false);
+  assert.ok(compactBrief.includes('Must keep CookieManager partitioned.'));
+  assert.ok(compactBrief.includes('````markdown'));
+  assert.ok(compactBrief.includes('### Verbatim Tail Window (Last 2 Turns — 100% Untouched)'));
+
+  // 5. Multi-hop rollup prevents nested Turn sub-bullets from leaking upward across Hop 2 -> Hop 3
+  const hop2 = buildDeterministicHandoffBrief({
+    markdown: '## User\n\nHop 2 task.',
+    providerLabel: 'Claude #1',
+    sourceUrl: 'https://claude.ai/c/2',
+    chunkCount: 1,
+    modelName: 'operit-local-offline',
+    previousHandoffBrief: compactBrief,
+    hopNumber: 2,
+    verbatimTailTurns: 2,
+  });
+  const hop3 = buildDeterministicHandoffBrief({
+    markdown: '## User\n\nHop 3 task.',
+    providerLabel: 'Gemini #1',
+    sourceUrl: 'https://gemini.google.com/app/3',
+    chunkCount: 1,
+    modelName: 'operit-local-offline',
+    previousHandoffBrief: hop2,
+    hopNumber: 3,
+    verbatimTailTurns: 2,
+  });
+  assert.equal(hop3.includes('\n- Turn 1:'), false);
+  assert.equal(hop3.includes('Hop #1 source:'), false);
+  assert.equal(hop3.includes('Hop #2 source:'), false);
+  assert.ok(hop3.includes('Hop #3 source:'));
+
+  // 6. Configurable verbatimTailTurns sanitizes into [2..12]
+  assert.equal(sanitizeCompressionSettings({ verbatimTailTurns: 99 }).verbatimTailTurns, 12);
+  assert.equal(sanitizeCompressionSettings({ verbatimTailTurns: 1 }).verbatimTailTurns, 2);
+
+  // 7. Heading normalization + <think> scrub + bloat rejection in validateAndRepairExternalSummary
+  const repaired = validateAndRepairExternalSummary({
+    candidateBrief: [
+      '<think>internal scratchpad</think>',
+      '### 1. Core Objective',
+      'Build multi-account AI browser.',
+      '### 2. Locked Decisions',
+      'Keep cookies partitioned.',
+      '### 3. Exact Technical State',
+      'compressionEngine.ts verified.',
+      '### 4. Unresolved Bugs',
+      'None.',
+      '### 5. Immediate Next Action',
+      'Finish verification.',
+    ].join('\n'),
+    cleanTranscript: '## User\n\nBuild app.\n\n---\n\n## Claude\n\nDone.',
+    combinedInput: '## User\n\nBuild app.\n\n---\n\n## Claude\n\nDone.',
+    providerLabel: 'Claude #1',
+    targetBudgetChars: 12_000,
+    verbatimTailTurns: 2,
+  });
+  assert.ok(repaired);
+  assert.equal(repaired.includes('internal scratchpad'), false);
+  assert.ok(hasFiveSectionHeadings(repaired));
+  assert.ok(repaired.includes('### Verbatim Tail Window (Last 2 Turns — 100% Untouched)'));
+});
+
+test('Subsystem 3 upgrade: reasoning model max_completion_tokens, empty/429 retry, 413 overflow compaction recovery, and Kotlin sync', async () => {
+  const sampleMd = [
+    '## User\n\nSummarize SessionIsolationManager.kt changes.',
+    '## ChatGPT\n\nUpdated CookieManager partitioning.',
+  ].join('\n---\n');
+
+  const validSummary = [
+    '## 1. Core Objective & Current Goal',
+    'Maintain cookie isolation.',
+    '## 2. Locked Decisions & Constraints',
+    'No shared cookies across slots.',
+    '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+    'SessionIsolationManager.kt',
+    '## 4. Unresolved Bugs / Edge Cases',
+    'None.',
+    '## 5. Immediate Next Action',
+    'Continue session.',
+  ].join('\n\n');
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // A: o3-mini uses max_completion_tokens & omits temperature; retries on empty response
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    let attemptCount = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      attemptCount += 1;
+      capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      if (attemptCount === 1) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: '   ' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: validSummary } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const reasoningRes = await compressTranscriptWithSettings({
+      markdown: sampleMd,
+      providerLabel: 'ChatGPT #1',
+      sourceUrl: 'https://chatgpt.com/c/o3',
+      settings: sanitizeCompressionSettings({
+        summarizationMode: 'external_api',
+        providerFormat: 'openai_compatible',
+        baseUrl: 'https://api.example.test/v1',
+        apiKey: 'sk-test',
+        modelName: 'o3-mini',
+        targetBudgetChars: 8_000,
+      }),
+    });
+    assert.equal(reasoningRes.compressionMode, 'live-api');
+    assert.equal(attemptCount, 2);
+    assert.equal(capturedBodies[0].max_tokens, undefined);
+    assert.equal(capturedBodies[0].temperature, undefined);
+    assert.ok(typeof capturedBodies[0].max_completion_tokens === 'number');
+
+    // B: 413 Context Overflow triggers pre-compaction/split retry and succeeds cleanly
+    const longInput = Array.from({ length: 12 }, (_, i) =>
+      `## User\n\nTask ${i}: inspect WebViewPool.kt.\n\n---\n\n## Claude\n\nDetails ${i}: ` + 'x'.repeat(300)
+    ).join('\n---\n');
+    let overflowCalls = 0;
+    globalThis.fetch = (async () => {
+      overflowCalls += 1;
+      if (overflowCalls === 1) {
+        return new Response('Payload Too Large: maximum context length exceeded', { status: 413 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: validSummary } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const overflowRecovered = await compressTranscriptWithSettings({
+      markdown: longInput,
+      providerLabel: 'Claude #1',
+      sourceUrl: 'https://claude.ai/c/413',
+      settings: sanitizeCompressionSettings({
+        summarizationMode: 'external_api',
+        providerFormat: 'openai_compatible',
+        baseUrl: 'https://api.example.test/v1',
+        apiKey: 'sk-test',
+        modelName: 'gpt-4o-mini',
+        chunkSizeChars: 12_000,
+        targetBudgetChars: 8_000,
+      }),
+    });
+    assert.equal(overflowRecovered.compressionMode, 'live-api');
+    assert.ok(overflowCalls >= 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Verify Kotlin source files stay synced & CI guardrails untouched
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const compServiceKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  const repoKt = readApp('app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt');
+  const settingsKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
+  const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+
+  assert.ok(compServiceKt.includes('wrapWithSafeCodeFence'));
+  assert.ok(compServiceKt.includes('splitOversizedBlockFenceAware'));
+  assert.ok(compServiceKt.includes('extractFoldedCodeSignature'));
+  assert.ok(compServiceKt.includes('ContextOverflowException'));
+  assert.ok(compServiceKt.includes('usesMaxCompletionTokens'));
+  assert.ok(compServiceKt.includes('normalizeSectionHeadings'));
+  assert.ok(repoKt.includes('verbatimTailTurns'));
+  assert.ok(settingsKt.includes('Verbatim Tail Window (turns)'));
+  assert.ok(compTestKt.includes('fenceAwareChunkingClosesAndReopensLargeCodeBlocksWithoutBreakingMarkdown'));
+  assert.ok(compTestKt.includes('smartCodeFoldingProseConstraintsAndDynamicFenceSelectionStayClean'));
+
+  assert.ok(readApp('gradle/libs.versions.toml').includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.ok(readApp('gradle/wrapper/gradle-wrapper.properties').includes('gradle-8.9-bin.zip'));
+  assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(readApp('app/build.gradle.kts').includes('isReturnDefaultValues = true'));
+});
+
+test('Subsystem 4 hardening: file-chooser filter, iframe/visibility guards, IME compositionend, Trusted <p> DOM, and pasteHandled sync with Kotlin', () => {
+  assert.equal(isFileChooserCompatibleWithMarkdown(null), true);
+  assert.equal(isFileChooserCompatibleWithMarkdown([]), true);
+  assert.equal(isFileChooserCompatibleWithMarkdown(['*/*', 'image/*']), true);
+  assert.equal(isFileChooserCompatibleWithMarkdown(['.md, text/markdown']), true);
+  assert.equal(isFileChooserCompatibleWithMarkdown(['image/*', 'audio/*']), false);
+
+  const jsonPath = path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json');
+  const config = parseScraperConfigJson(fs.readFileSync(jsonPath, 'utf-8'));
+  const geminiProfile = resolveScraperProfile(config, 'gemini');
+  assert.ok(geminiProfile.inputSelectors.includes("rich-textarea div.ql-editor[contenteditable='true']"));
+
+  // Iframe traversal + inert/aria-disabled skipping + Trusted-Types-safe <p> DOM build
+  const events: Array<{ type: string; composed?: boolean }> = [];
+  const createdNodes: Array<{ tag: string; children: unknown[] }> = [];
+  const classRemoved: string[] = [];
+
+  const frameDoc = {
+    defaultView: {
+      Event: class FakeEvent {
+        type: string;
+        composed?: boolean;
+        constructor(type: string, init?: { composed?: boolean }) {
+          this.type = type;
+          this.composed = init?.composed;
+        }
+      },
+      InputEvent: class FakeInputEvent {
+        type: string;
+        composed?: boolean;
+        constructor(type: string, init?: { composed?: boolean }) {
+          this.type = type;
+          this.composed = init?.composed;
+        }
+      },
+      KeyboardEvent: class FakeKeyboardEvent {
+        type: string;
+        composed?: boolean;
+        constructor(type: string, init?: { composed?: boolean }) {
+          this.type = type;
+          this.composed = init?.composed;
+        }
+      },
+      CompositionEvent: class FakeCompositionEvent {
+        type: string;
+        composed?: boolean;
+        constructor(type: string, init?: { composed?: boolean }) {
+          this.type = type;
+          this.composed = init?.composed;
+        }
+      },
+      getSelection: () => ({
+        removeAllRanges() {},
+        addRange() {},
+      }),
+    },
+    createRange: () => ({
+      selectNodeContents() {},
+      collapse() {},
+    }),
+    execCommand: () => false,
+    createElement(tag: string) {
+      const node = {
+        tagName: tag.toUpperCase(),
+        children: [] as unknown[],
+        appendChild(child: unknown) {
+          this.children.push(child);
+          return child;
+        },
+      };
+      if (tag === 'p') createdNodes.push({ tag, children: node.children });
+      return node;
+    },
+    createTextNode(text: string) {
+      return { nodeType: 3, textContent: text };
+    },
+    querySelectorAll: () => [],
+  } as unknown as Document;
+
+  const qlChildren: unknown[] = [{ existing: true }];
+  const fakeQuillEditor = {
+    tagName: 'DIV',
+    disabled: false,
+    ownerDocument: frameDoc,
+    classList: {
+      remove(cls: string) {
+        classRemoved.push(cls);
+      },
+    },
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    closest: () => null,
+    getBoundingClientRect: () => ({ width: 320, height: 80 }),
+    get firstChild() {
+      return qlChildren[0] ?? null;
+    },
+    removeChild(child: unknown) {
+      const idx = qlChildren.indexOf(child);
+      if (idx >= 0) qlChildren.splice(idx, 1);
+    },
+    appendChild(child: unknown) {
+      qlChildren.push(child);
+      return child;
+    },
+    focus() {},
+    scrollIntoView() {},
+    dispatchEvent(evt: Event & { composed?: boolean }) {
+      events.push({ type: evt.type, composed: evt.composed });
+      return true;
+    },
+  };
+
+  const disabledHiddenTarget = {
+    tagName: 'DIV',
+    disabled: false,
+    getAttribute: (name: string) => (name === 'aria-disabled' ? 'true' : null),
+    hasAttribute: () => true,
+  };
+
+  const fakeIframe = {
+    tagName: 'IFRAME',
+    contentDocument: {
+      querySelectorAll(sel: string) {
+        if (sel === "rich-textarea div.ql-editor[contenteditable='true']") {
+          return [disabledHiddenTarget, fakeQuillEditor];
+        }
+        return [];
+      },
+    },
+  };
+
+  const rootContainer = {
+    ownerDocument: frameDoc,
+    querySelectorAll(sel: string) {
+      if (sel === '*') return [fakeIframe];
+      return [];
+    },
+  } as unknown as Element;
+
+  assert.equal(isPromptInputReadyInDom(rootContainer, geminiProfile), true);
+  const injectRes = injectPromptIntoDomContainer({
+    container: rootContainer,
+    profile: geminiProfile,
+    promptText: 'Line 1\n\nLine 2',
+  });
+  assert.equal(injectRes.injected, true);
+  assert.equal(injectRes.contentLength, 'Line 1\n\nLine 2'.length);
+  assert.ok(classRemoved.includes('ql-blank'));
+  assert.equal(createdNodes.length, 3);
+  assert.ok(events.some((e) => e.type === 'compositionend' && e.composed === true));
+  assert.ok(events.some((e) => e.type === 'input' && e.composed === true));
+  assert.ok(events.some((e) => e.type === 'change' && e.composed === true));
+  assert.ok(events.some((e) => e.type === 'keyup' && e.composed === true));
+
+  // Compatible file-input filtering + !pasteHandled drag-drop fallback
+  const imageOnlyInput = {
+    disabled: false,
+    getAttribute: (name: string) => (name === 'accept' ? 'image/*,video/*' : null),
+    dispatchEvent() {
+      throw new Error('Should not attach .md to image/* input');
+    },
+  } as unknown as Element;
+  assert.equal(isCompatibleFileInput(imageOnlyInput), false);
+
+  const dropEvents: string[] = [];
+  const dropContainer = {
+    ownerDocument: null,
+    querySelector: () => null,
+    querySelectorAll(sel: string) {
+      if (sel.includes("input[type='file']")) return [imageOnlyInput];
+      if (sel.includes('dropzone')) {
+        return [
+          {
+            dispatchEvent(evt: Event) {
+              dropEvents.push(evt.type);
+              return true;
+            },
+          },
+        ];
+      }
+      return [];
+    },
+  } as unknown as Element;
+
+  const attachRes = attachMarkdownFileToDomContainer({
+    container: dropContainer,
+    profile: geminiProfile,
+    fileName: 'handoff.md',
+    fileContent: '# Handoff',
+  });
+  assert.equal(attachRes.inputMatched, false);
+  assert.equal(attachRes.matchedInputCount, 0);
+  assert.equal(attachRes.dropped, true);
+  assert.deepEqual(dropEvents, ['dragenter', 'dragover', 'drop']);
+
+  // Verify Kotlin Subsystem 4 files + CI guardrails stay synced
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const injectorKt = readApp('app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt');
+  const webViewPoolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  const injectorTestKt = readApp('app/src/test/java/com/multiai/browser/HandoffInjectorTest.kt');
+  const projectFilesTs = readApp('src/data/androidProjectFiles.ts');
+
+  assert.ok(injectorKt.includes('isFileChooserCompatibleWithMarkdown'));
+  assert.ok(injectorKt.includes('applyTrustedParagraphDom'));
+  assert.ok(injectorKt.includes('didApplyPrompt'));
+  assert.ok(injectorKt.includes('compositionend'));
+  assert.ok(injectorKt.includes('isCompatibleFileInput'));
+  assert.ok(!injectorKt.includes('.submit('));
+  assert.ok(webViewPoolKt.includes('destroyedTabIds.contains(tabId)'));
+  assert.ok(webViewPoolKt.includes('resolveEditableTarget'));
+  assert.ok(vmKt.includes('HandoffInjector.isFileChooserCompatibleWithMarkdown'));
+  assert.ok(vmKt.includes('HandoffInjector.parseAttachmentResult'));
+  assert.ok(injectorTestKt.includes('upgradedScriptsCoverIframeTraversalVisibilityGuardsImeTrustedParagraphsAndMarkdownFileFilter'));
+  assert.ok(projectFilesTs.includes('Trusted-Types <p> fallback'));
+  assert.ok(readApp('gradle/libs.versions.toml').includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.ok(readApp('gradle/wrapper/gradle-wrapper.properties').includes('gradle-8.9-bin.zip'));
+  assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(readApp('app/build.gradle.kts').includes('isReturnDefaultValues = true'));
+});
+
+test('DeepSeek Exporter Tier 1 & Tier 2 parity: envelope validation, FILE fragments, <think> strip, SEARCH citations, cache_version=0, and Kotlin sync', async () => {
+  const errRes = parseDeepSeekHistoryJson({
+    jsonText: JSON.stringify({
+      code: 0,
+      data: { biz_code: 401, biz_msg: 'Unauthorized', biz_data: null },
+    }),
+  });
+  assert.equal(errRes, null);
+
+  const missingParentPayload = JSON.stringify({
+    code: 0,
+    data: {
+      biz_code: 0,
+      biz_data: {
+        chat_session: { title: 'Untitled Chat', current_message_id: 4 },
+        chat_messages: [
+          // message_id 1 intentionally omitted to verify missing-parent stop guard
+          {
+            message_id: 2,
+            parent_id: 1,
+            role: 'USER',
+            fragments: [{ type: 'FILE', file_name: 'crash_trace.txt' }],
+          },
+          {
+            message_id: 3,
+            parent_id: 2,
+            role: 'ASSISTANT',
+            fragments: [{ type: 'RESPONSE', content: 'UNSELECTED_REGENERATION' }],
+          },
+          {
+            message_id: 4,
+            parent_id: 2,
+            role: 'ASSISTANT',
+            fragments: [
+              {
+                type: 'SEARCH',
+                content: 'Found 3 web pages',
+                results: [
+                  {
+                    cite_index: 1,
+                    title: 'Android CookieManager',
+                    site_name: 'Android Developers',
+                    url: 'https://developer.android.com/reference/android/webkit/CookieManager',
+                  },
+                ],
+              },
+              { type: 'THINK', content: 'SECRET_COT' },
+              {
+                type: 'RESPONSE',
+                content: '<think>INLINE_R1_THINK</think>Use `CookieManager.getInstance()` [citation:1].',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const parsed = parseDeepSeekHistoryJson({
+    jsonText: missingParentPayload,
+    fallbackTitle: 'Cookie Debug',
+    fallbackUrl: 'https://chat.deepseek.com/a/chat/s/ds-tree',
+    timestampMs: 1_700_000_000_050,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.pageTitle, 'Cookie Debug');
+  assert.equal(parsed.messageCount, 2);
+  assert.ok(parsed.markdownContent.includes('- Attachment: crash_trace.txt'));
+  assert.equal(parsed.markdownContent.includes('UNSELECTED_REGENERATION'), false);
+  assert.equal(parsed.markdownContent.includes('Found 3 web pages'), false);
+  assert.equal(parsed.markdownContent.includes('SECRET_COT'), false);
+  assert.equal(parsed.markdownContent.includes('INLINE_R1_THINK'), false);
+  assert.equal(parsed.markdownContent.includes('[citation:1]'), false);
+  assert.ok(
+    parsed.markdownContent.includes(
+      '([Android Developers](<https://developer.android.com/reference/android/webkit/CookieManager>))'
+    )
+  );
+  assert.ok(parsed.markdownContent.includes('**Sources:**'));
+  assert.ok(
+    parsed.markdownContent.includes(
+      '- [Android Developers](<https://developer.android.com/reference/android/webkit/CookieManager>)'
+    )
+  );
+
+  // tryFetchSessionApiTranscript passes cache_version=0 and Accept: application/json
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+  const fetched = await tryFetchSessionApiTranscript({
+    providerId: 'deepseek',
+    sourceUrl: 'https://chat.deepseek.com/a/chat/s/abc-123',
+    pageTitle: 'DeepSeek',
+    fetchFn: (async (url: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(url);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            biz_code: 0,
+            biz_data: {
+              chat_session: { title: 'Live Fetch', current_message_id: 'u1' },
+              chat_messages: [
+                {
+                  message_id: 'u1',
+                  parent_id: null,
+                  role: 'USER',
+                  fragments: [{ type: 'REQUEST', content: 'Explain OAuth isolation' }],
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.ok(fetched);
+  assert.ok(capturedUrl.includes('cache_version=0'));
+  assert.equal(capturedHeaders.Accept, 'application/json');
+
+  // Verify DeepSeek Kotlin + scraper_profiles.json + Test + projectFiles sync
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const extractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  const profilesJson = readApp('app/src/main/assets/scraper_profiles.json');
+  const extractorTestKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  assert.ok(extractorKt.includes('DEEPSEEK_THINK_TAG_REGEX'));
+  assert.ok(extractorKt.includes('DEEPSEEK_CITATION_REGEX'));
+  assert.ok(extractorKt.includes('cache_version=0'));
+  assert.ok(extractorKt.includes('biz_code'));
+  assert.ok(profilesJson.includes('.ds-thinking'));
+  assert.ok(profilesJson.includes('.ds-markdown-cite'));
+  assert.ok(extractorTestKt.includes('deepSeekTier1HandlesEnvelopeValidationBranchesFilesThinkTagsAndSearchCitations'));
+});
+
+

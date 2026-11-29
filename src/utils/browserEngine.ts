@@ -90,6 +90,10 @@ export const DEFAULT_WEBVIEW_CONFIG: WebViewConfig = {
   darkModeForWebsites: true,
 };
 
+export const DEFAULT_WEBVIEW_HEADERS = {
+  'X-Requested-With': '',
+} as const;
+
 export interface CodeBlockSnippet {
   language: string;
   code: string;
@@ -137,6 +141,7 @@ export interface TabSession {
   nextHopNumber: number;
   previousHandoffBrief: string | null;
   isInitialized: boolean;
+  isPaused: boolean;
   mountCount: number;
   reloadCount: number;
   history: string[];
@@ -203,15 +208,22 @@ export function containsWvFlag(userAgent: string): boolean {
   return WV_DETECT_REGEX.test(userAgent);
 }
 
+const CONTROL_CHARS_REGEX = /[\u0000\r\n]/g;
+
+function stripControlChars(value: string): string {
+  return value.replace(CONTROL_CHARS_REGEX, '').trim();
+}
+
 export function sanitizeUserAgentToChromeMobile(
   rawUa: string,
   stripWvFlag: boolean
 ): string {
+  const cleanUa = stripControlChars(rawUa);
   if (!stripWvFlag) {
-    return rawUa.trim();
+    return cleanUa;
   }
 
-  return rawUa
+  return cleanUa
     .replace(WV_SEGMENT_REGEX, '')
     .replace(WV_LEADING_REGEX, '(')
     .replace(WV_SOLO_REGEX, '(Linux; Android 15; Pixel 9)')
@@ -229,6 +241,142 @@ export function resolveEffectiveUserAgent(
     return DESKTOP_CHROME_UA;
   }
   return sanitizeUserAgentToChromeMobile(rawUa, config.stripWvFlag);
+}
+
+function sanitizeDownloadFilename(raw: string): string {
+  const noControl = stripControlChars(raw);
+  const parts = noControl.split(/[/\\]/);
+  const leaf = (parts[parts.length - 1] ?? '').trim();
+  return leaf.replace(/^\.+/, '').trim();
+}
+
+export function resolveDownloadFileName(
+  url: string,
+  contentDisposition?: string | null,
+  mimeType?: string | null
+): string {
+  if (contentDisposition && contentDisposition.trim().length > 0) {
+    const extMatch = contentDisposition.match(/filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;\r\n]+)/i);
+    const rawExt = extMatch?.[1]?.trim().replace(/^["']|["']$/g, '');
+    if (rawExt) {
+      let decoded = rawExt;
+      try {
+        decoded = decodeURIComponent(rawExt);
+      } catch {
+        decoded = rawExt;
+      }
+      const sanitized = sanitizeDownloadFilename(decoded);
+      if (sanitized.length > 0) return sanitized;
+    }
+
+    const plainMatch = contentDisposition.match(/(?:^|[;\s])filename\s*=\s*(?:"([^"\r\n]+)"|([^;\r\n]+))/i);
+    const rawPlain = (plainMatch?.[1] || plainMatch?.[2] || '').trim();
+    if (rawPlain) {
+      let decoded = rawPlain;
+      try {
+        decoded = decodeURIComponent(rawPlain);
+      } catch {
+        decoded = rawPlain;
+      }
+      const sanitized = sanitizeDownloadFilename(decoded);
+      if (sanitized.length > 0) return sanitized;
+    }
+  }
+
+  try {
+    const parsed = new URL(url);
+    const seg = parsed.pathname.split('/').filter(Boolean).pop() ?? '';
+    const cleaned = sanitizeDownloadFilename(decodeURIComponent(seg));
+    if (cleaned.length > 0) return cleaned;
+  } catch {
+    // ignore URL parse error
+  }
+  if (mimeType?.includes('markdown')) return 'download.md';
+  return 'download.bin';
+}
+
+export const BLOCKED_TRACKER_DOMAINS = [
+  'google-analytics.com',
+  'analytics.google.com',
+  'googletagmanager.com',
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'connect.facebook.net',
+  'hotjar.com',
+  'clarity.ms',
+  'fullstory.com',
+  'mouseflow.com',
+  'scorecardresearch.com',
+  'quantserve.com',
+] as const;
+
+export function isLoopbackHost(host?: string | null): boolean {
+  const clean = host?.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return false;
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1' || clean === '10.0.2.2';
+}
+
+export function isBlockedCleartextSubresource(url?: string | null): boolean {
+  if (!url || !url.trim()) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol.toLowerCase() !== 'http:') return false;
+    return !isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isBlockedThirdPartyTrackerHost(hostOrUrl?: string | null): boolean {
+  if (!hostOrUrl || !hostOrUrl.trim()) return false;
+  let host = hostOrUrl.trim().toLowerCase();
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  host = host.replace(/^www\./, '');
+  if (!host) return false;
+  return BLOCKED_TRACKER_DOMAINS.some((tracker) => host === tracker || host.endsWith(`.${tracker}`));
+}
+
+export function upgradeHttpToHttpsIfSafe(
+  rawUrl: string,
+  currentPageUrl?: string | null
+): string | null {
+  try {
+    const trimmed = rawUrl.trim();
+    const parsed = new URL(trimmed);
+    if (parsed.protocol.toLowerCase() !== 'http:') return null;
+    if (!parsed.hostname || isLoopbackHost(parsed.hostname)) return null;
+    const upgraded = `https://${trimmed.slice(7)}`;
+    if (currentPageUrl && currentPageUrl.toLowerCase() === upgraded.toLowerCase()) {
+      return null;
+    }
+    return upgraded;
+  } catch {
+    return null;
+  }
+}
+
+export function unwrapSafeGoogleRedirectUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host !== 'google.com' || parsed.pathname.toLowerCase() !== '/url') return null;
+    const candidate = (parsed.searchParams.get('q') ?? parsed.searchParams.get('url') ?? '').trim();
+    if (!candidate) return null;
+    const target = new URL(candidate);
+    if (target.protocol.toLowerCase() === 'https:' && target.hostname) {
+      return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function evaluateOAuthCompatibility(
@@ -264,6 +412,190 @@ export function evaluateOAuthCompatibility(
   };
 }
 
+export const SHARED_OAUTH_DOMAINS = [
+  'accounts.google.com',
+  'google.com',
+  '.google.com',
+  'appleid.apple.com',
+  'auth0.com',
+  'login.microsoftonline.com',
+] as const;
+
+function cleanOAuthHost(domain: string): string {
+  return domain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split('/')[0]
+    .split(':')[0];
+}
+
+export function isSharedOAuthDomain(domain: string): boolean {
+  const clean = cleanOAuthHost(domain);
+  return (
+    clean === 'google.com' ||
+    clean === '.google.com' ||
+    clean === 'accounts.google.com' ||
+    clean === 'myaccount.google.com' ||
+    clean === 'oauth.googleusercontent.com' ||
+    clean === 'apis.google.com' ||
+    clean === 'appleid.apple.com' ||
+    clean === '.appleid.apple.com' ||
+    clean === 'auth0.com' ||
+    clean === '.auth0.com' ||
+    clean.endsWith('.auth0.com') ||
+    clean === 'login.microsoftonline.com' ||
+    clean === 'login.live.com'
+  );
+}
+
+export function resolveProviderCookieKey(domains: string[]): string | null {
+  const primary = domains.find((d) => !isSharedOAuthDomain(d));
+  if (!primary) return null;
+  const host = cleanOAuthHost(primary).replace(/^\./, '');
+  if (host === 'chat.openai.com' || host === 'chatgpt.com' || host.endsWith('.chatgpt.com')) {
+    return 'chatgpt.com';
+  }
+  if (host.includes('gemini.google.com') || host.includes('aistudio.google.com')) {
+    return 'gemini.google.com';
+  }
+  return host;
+}
+
+export function dedupeCookiePairs(cookieHeader: string): string[] {
+  const deduped = new Map<string, string>();
+  for (const segment of cookieHeader.split(';')) {
+    const trimmed = segment.trim();
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx > 0) {
+      const name = trimmed.slice(0, eqIdx).trim();
+      if (name.length > 0) {
+        deduped.set(name, `${name}=${trimmed.slice(eqIdx + 1)}`);
+      }
+    }
+  }
+  return Array.from(deduped.values());
+}
+
+export interface CookieSwapPlan {
+  isSameProviderSwap: boolean;
+  domainsToClear: string[];
+  domainsToRestore: string[];
+  preservedOAuthDomains: string[];
+  shouldFlushBeforeLoad: boolean;
+}
+
+export function computeCookieSwapPlan(params: {
+  previousTabId: string | null;
+  previousDomains: string[];
+  targetTabId: string;
+  targetDomains: string[];
+  lastSlotIdForTargetProvider?: string | null;
+}): CookieSwapPlan {
+  const {
+    previousTabId,
+    previousDomains,
+    targetTabId,
+    targetDomains,
+    lastSlotIdForTargetProvider = null,
+  } = params;
+  const prevPrimary = previousDomains.filter((d) => !isSharedOAuthDomain(d));
+  const nextPrimary = targetDomains.filter((d) => !isSharedOAuthDomain(d));
+  const sameDomain =
+    prevPrimary.length > 0 &&
+    nextPrimary.length > 0 &&
+    nextPrimary.some((d) =>
+      prevPrimary.some((p) => cleanOAuthHost(p) === cleanOAuthHost(d))
+    );
+  const effectivePreviousSameProviderId =
+    lastSlotIdForTargetProvider && lastSlotIdForTargetProvider.trim().length > 0
+      ? lastSlotIdForTargetProvider
+      : previousTabId && sameDomain
+        ? previousTabId
+        : null;
+  const isSameProviderSwap =
+    Boolean(effectivePreviousSameProviderId) && effectivePreviousSameProviderId !== targetTabId;
+
+  if (!isSameProviderSwap) {
+    return {
+      isSameProviderSwap: false,
+      domainsToClear: [],
+      domainsToRestore: [],
+      preservedOAuthDomains: [...SHARED_OAUTH_DOMAINS],
+      shouldFlushBeforeLoad: true,
+    };
+  }
+
+  const isGoogleSwap =
+    targetDomains.some((d) =>
+      ['gemini.google.com', 'aistudio.google.com'].some((g) =>
+        cleanOAuthHost(d).includes(g)
+      )
+    ) &&
+    (Boolean(lastSlotIdForTargetProvider) ||
+      previousDomains.some((d) =>
+        ['gemini.google.com', 'aistudio.google.com'].some((g) =>
+          cleanOAuthHost(d).includes(g)
+        )
+      ));
+
+  const scopedDomains = isGoogleSwap
+    ? targetDomains.filter((d) => {
+        const h = cleanOAuthHost(d);
+        return (
+          h !== 'appleid.apple.com' &&
+          h !== 'auth0.com' &&
+          !h.endsWith('.auth0.com') &&
+          h !== 'login.microsoftonline.com' &&
+          h !== 'login.live.com'
+        );
+      })
+    : targetDomains.filter((d) => !isSharedOAuthDomain(d));
+
+  return {
+    isSameProviderSwap: true,
+    domainsToClear: scopedDomains,
+    domainsToRestore: scopedDomains,
+    preservedOAuthDomains: isGoogleSwap
+      ? ['appleid.apple.com', 'auth0.com', 'login.microsoftonline.com']
+      : [...SHARED_OAUTH_DOMAINS],
+    shouldFlushBeforeLoad: true,
+  };
+}
+
+export function isOAuthReturnToProviderDomain(
+  popupUrl: string,
+  providerHomeUrl: string
+): boolean {
+  try {
+    const parsed = new URL(popupUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (isSharedOAuthDomain(host)) return false;
+    const providerHost = new URL(providerHomeUrl).hostname
+      .toLowerCase()
+      .replace(/^www\./, '');
+    const matchesProvider =
+      host === providerHost ||
+      host.endsWith(`.${providerHost}`) ||
+      (providerHost === 'chatgpt.com' &&
+        (host === 'chat.openai.com' || host.endsWith('.chatgpt.com')));
+    if (!matchesProvider) return false;
+    const path = parsed.pathname.toLowerCase();
+    const query = parsed.search.toLowerCase();
+    const isIntermediateAuthStep =
+      path.includes('/oauth') ||
+      path.includes('/authorize') ||
+      path.includes('/api/auth/callback') ||
+      path.includes('/auth/login') ||
+      path.endsWith('/login') ||
+      (query.includes('code=') && path.includes('/callback'));
+    return !isIntermediateAuthStep;
+  } catch {
+    return false;
+  }
+}
+
 export function createTabSession(
   tabId: string,
   preset: AiPreset,
@@ -283,6 +615,7 @@ export function createTabSession(
     nextHopNumber: 1,
     previousHandoffBrief: null,
     isInitialized: initialized,
+    isPaused: false,
     mountCount: initialized ? 1 : 0,
     reloadCount: 0,
     history: [preset.homeUrl],
@@ -373,8 +706,14 @@ function applyLruActivation(
     nextTabs[targetTabId] = {
       ...target,
       isInitialized: true,
+      isPaused: Boolean(protectedTabId && protectedTabId !== targetTabId),
       mountCount: target.mountCount + 1,
       restorableDraftText: recoveredDraft ?? target.restorableDraftText ?? null,
+    };
+  } else if (!protectedTabId || protectedTabId === targetTabId) {
+    nextTabs[targetTabId] = {
+      ...target,
+      isPaused: false,
     };
   }
 
@@ -396,10 +735,22 @@ function applyLruActivation(
       nextTabs[victimId] = {
         ...victimTab,
         isInitialized: false,
+        isPaused: false,
         scrollY: 0,
       };
       evictedCount += 1;
       evictedNotice = `RAM Guard: evicted ${victimTab.customLabel} WebView (URL & cookies saved)`;
+    }
+  }
+
+  const foregroundTabId = protectedTabId && nextTabs[protectedTabId] ? protectedTabId : targetTabId;
+  for (const activeId of nextLru) {
+    const slot = nextTabs[activeId];
+    if (slot && slot.isInitialized) {
+      nextTabs[activeId] = {
+        ...slot,
+        isPaused: activeId !== foregroundTabId,
+      };
     }
   }
 
@@ -457,6 +808,7 @@ export function parsePersistedBrowserSession(rawJson: string): BrowserState | nu
         tabId,
         presetId: preset.id,
         isInitialized: tabId === parsed.activeTabId,
+        isPaused: false,
         mountCount: tabId === parsed.activeTabId ? 1 : 0,
         reloadCount: 0,
         history:

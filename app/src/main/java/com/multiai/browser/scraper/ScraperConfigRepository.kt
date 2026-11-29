@@ -48,6 +48,7 @@ data class ScraperProfile(
             "rich-textarea div[contenteditable='true']",
             "textarea",
             "div[contenteditable='true']",
+            "[contenteditable='plaintext-only']",
             "[role='textbox']"
         )
     }

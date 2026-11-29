@@ -454,7 +454,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeTabId = nextActiveId
             )
         }
-        ensureTabInitialized(nextActiveId)
+        viewModelScope.launch {
+            ensureTabInitializedAsync(nextActiveId)
+        }
         schedulePersistSession()
         _snackbarEvents.tryEmit("Closed ${removed.customLabel}")
     }
@@ -1082,7 +1084,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         fileContent = rawMdContent
                     )
                     val attachEval = webViewPool.evaluateJavascriptAsync(targetTabId, attachScript)
-                    fileAttachedViaDom = attachEval?.contains("\"attached\":true") == true
+                    fileAttachedViaDom = HandoffInjector.parseAttachmentResult(attachEval).attached
                 }
             }
 
@@ -1162,7 +1164,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     fileContent = rawMdContent
                 )
                 val attachResult = webViewPool.evaluateJavascriptAsync(activeTab.tabId, attachScript)
-                if (attachResult?.contains("\"attached\":true") == true) {
+                if (HandoffInjector.parseAttachmentResult(attachResult).attached) {
                     _snackbarEvents.tryEmit("Attached ${banner.rawFileName} via DataTransfer paste/file input.")
                     return@launch
                 }
@@ -1305,6 +1307,49 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         profile: com.multiai.browser.scraper.ScraperProfile,
         timestampMs: Long
     ) = withContext(Dispatchers.Main) {
+        // Tier 1: Fast read-only same-origin session-API fetch (ChatGPT, Claude, DeepSeek)
+        val tier1StartRaw = webViewPool.evaluateJavascriptAsync(
+            tabId,
+            TranscriptExtractor.buildSessionApiFetchScript(providerId)
+        )
+        val tier1StartObj = tier1StartRaw?.let { parseEvalJsonObject(it) }
+        val tier1Supported = tier1StartObj?.optBoolean("supported", false) == true &&
+            tier1StartObj.optBoolean("started", false)
+        if (tier1Supported) {
+            val statusScript = TranscriptExtractor.buildSessionApiStatusScript()
+            val tier1Payload = withTimeoutOrNull(3_800L) {
+                while (true) {
+                    delay(50L)
+                    val statusRaw = webViewPool.evaluateJavascriptAsync(tabId, statusScript)
+                    val statusObj = statusRaw?.let { parseEvalJsonObject(it) }
+                    val done = statusObj?.optBoolean("done", true) ?: true
+                    if (done) {
+                        val ok = statusObj?.optBoolean("ok", false) == true
+                        val payload = statusObj?.optString("payload").orEmpty()
+                        return@withTimeoutOrNull if (ok && payload.isNotBlank()) payload else null
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE")
+                null
+            }
+            if (!tier1Payload.isNullOrBlank()) {
+                val parsedTier1 = withContext(Dispatchers.Default) {
+                    TranscriptExtractor.parseEvaluateJavascriptResult(
+                        rawEvalResult = tier1Payload,
+                        providerId = providerId,
+                        providerLabel = providerLabel,
+                        fallbackUrl = fallbackUrl,
+                        fallbackTitle = fallbackTitle,
+                        timestampMs = timestampMs
+                    )
+                }
+                if (parsedTier1.messages.isNotEmpty()) {
+                    return@withContext parsedTier1
+                }
+            }
+        }
+
+        // Tier 2: SingleFile-style deep lazy-load hydration + chatgpt-exporter DOM-to-Markdown
         val startEval = webViewPool.evaluateJavascriptAsync(
             tabId,
             TranscriptExtractor.buildScrollUpHydrationScript(18_000L)
@@ -1565,8 +1610,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun dismissPopupWebView() {
         val current = _popupWebView.value
         _popupWebView.value = null
-        current?.stopLoading()
-        current?.destroy()
+        if (current != null) {
+            webViewPool.teardownPopupWebView(current)
+        }
     }
 
     private suspend fun ensureTabInitializedAsync(tabId: String) {
@@ -1908,10 +1954,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         fileChooserParams: WebChromeClient.FileChooserParams?
     ): Boolean {
         val banner = _uiState.value.activeHandoffBanner
-        if (banner != null) {
+        val acceptsMarkdown = HandoffInjector.isFileChooserCompatibleWithMarkdown(
+            fileChooserParams?.acceptTypes
+        )
+        if (banner != null && acceptsMarkdown) {
             if (_uiState.value.autoAttachRawMdOnFileChooser) {
                 val rawUri = getShareableRawMdUri(banner.event.rawTranscriptPath)
                 if (rawUri != null) {
+                    _uiState.update { it.copy(autoAttachRawMdOnFileChooser = false) }
                     filePathCallback?.onReceiveValue(arrayOf(rawUri))
                     _snackbarEvents.tryEmit("Auto-attached ${banner.rawFileName} via FileProvider")
                     return true

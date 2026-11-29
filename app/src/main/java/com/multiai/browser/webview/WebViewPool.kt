@@ -7,6 +7,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -17,11 +19,13 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -34,6 +38,10 @@ import com.multiai.browser.scraper.ScraperConfigRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 interface WebViewEventListener {
     fun onTabUpdated(
@@ -88,14 +96,26 @@ class WebViewPool(
     private val tabPresets = LinkedHashMap<String, AiPreset>()
     private val tabDesktopModes = LinkedHashMap<String, Boolean>()
     private val tabLastKnownUrls = LinkedHashMap<String, String>()
+    private val pausedTabIds = mutableSetOf<String>()
+    private val destroyedTabIds = mutableSetOf<String>()
+    private val pendingWebStorageRestoreTabs = mutableSetOf<String>()
+    private val activePopups = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
+    private val closedPopups = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
+    private val blockedHostsByTab = ConcurrentHashMap<String, MutableSet<String>>()
     val sessionIsolationManager = SessionIsolationManager(appContext)
     private var activeSlotId: String? = null
     private var darkModeEnabled: Boolean = true
 
     init {
-        CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            flush()
+        runCatching {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                @Suppress("DEPRECATION")
+                CookieManager.setAcceptFileSchemeCookies(false)
+            }
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                flush()
+            }
         }
     }
 
@@ -110,6 +130,7 @@ class WebViewPool(
         if (instances.isEmpty()) {
             sessionIsolationManager.tryConfigureProcessDataDirectorySuffix("multiai_pool")
         }
+        destroyedTabIds.remove(tabId)
         if (switchCookieIsolation) {
             activateSlotIsolationAsync(tabId, preset)
         }
@@ -123,6 +144,7 @@ class WebViewPool(
         if (existing != null) {
             configureCookies(existing)
             touchLru(tabId)
+            syncTabVisibilityAndLifecycle(protectedTabId ?: tabId)
             return@withContext existing
         }
 
@@ -136,6 +158,7 @@ class WebViewPool(
         )
         instances[tabId] = created
         touchLru(tabId)
+        syncTabVisibilityAndLifecycle(protectedTabId ?: tabId)
         created
     }
 
@@ -150,6 +173,7 @@ class WebViewPool(
         if (instances.isEmpty()) {
             sessionIsolationManager.tryConfigureProcessDataDirectorySuffix("multiai_pool")
         }
+        destroyedTabIds.remove(tabId)
         if (switchCookieIsolation) {
             activateSlotIsolation(tabId, preset)
         }
@@ -163,6 +187,7 @@ class WebViewPool(
         if (existing != null) {
             configureCookies(existing)
             touchLru(tabId)
+            syncTabVisibilityAndLifecycle(protectedTabId ?: tabId)
             return existing
         }
 
@@ -176,7 +201,76 @@ class WebViewPool(
         )
         instances[tabId] = created
         touchLru(tabId)
+        syncTabVisibilityAndLifecycle(protectedTabId ?: tabId)
         return created
+    }
+
+    /**
+     * Hermit / NativeAlpha lifecycle pattern:
+     * Pauses background WebViews retained inside the 2-slot LRU pool via per-instance [WebView.onPause]
+     * (without calling process-global pauseTimers), stopping idle CPU/battery drain while keeping
+     * the live DOM & scroll position intact with zero page reload on return via [WebView.onResume].
+     */
+    fun syncTabVisibilityAndLifecycle(activeTabId: String) {
+        instances.forEach { (tabId, webView) ->
+            if (tabId == activeTabId) {
+                if (pausedTabIds.remove(tabId)) {
+                    webView.onResume()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    webView.setRendererPriorityPolicy(
+                        WebView.RENDERER_PRIORITY_IMPORTANT,
+                        true
+                    )
+                }
+            } else {
+                if (pausedTabIds.add(tabId)) {
+                    pauseWebViewWithMedia(webView)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    webView.setRendererPriorityPolicy(
+                        WebView.RENDERER_PRIORITY_WAIVED,
+                        true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun pauseWebViewWithMedia(webView: WebView) {
+        runCatching { webView.evaluateJavascript(PAUSE_MEDIA_SCRIPT, null) }
+        webView.onPause()
+    }
+
+    fun isTabPaused(tabId: String): Boolean = pausedTabIds.contains(tabId)
+
+    fun isTabDestroyed(tabId: String): Boolean = destroyedTabIds.contains(tabId)
+
+    fun evictBackgroundTabsOnLowMemory() {
+        val keepId = activeSlotId
+        val victims = lruOrder.filter { it != keepId }
+        victims.forEach { victimId ->
+            val victimView = instances.remove(victimId)
+            lruOrder.remove(victimId)
+            val victimPreset = tabPresets[victimId]
+            val savedUrl = victimView?.url?.takeIf { it.isNotBlank() }
+                ?: tabLastKnownUrls[victimId]
+                ?: victimPreset?.homeUrl.orEmpty()
+            if (savedUrl.isNotBlank()) {
+                tabLastKnownUrls[victimId] = savedUrl
+            }
+            if (victimPreset != null) {
+                sessionIsolationManager.snapshotSlotCookies(
+                    tabId = victimId,
+                    domains = SessionIsolationManager.domainsForPreset(victimPreset.homeUrl)
+                )
+            }
+            if (victimView != null) {
+                teardownWebView(victimId, victimView)
+            }
+            listener.onWebViewEvicted(victimId, savedUrl)
+        }
+        CookieManager.getInstance().flush()
     }
 
     private fun touchLru(tabId: String) {
@@ -198,6 +292,9 @@ class WebViewPool(
             val savedUrl = victimView?.url?.takeIf { it.isNotBlank() }
                 ?: tabLastKnownUrls[victimId]
                 ?: victimPreset?.homeUrl.orEmpty()
+            if (savedUrl.isNotBlank()) {
+                tabLastKnownUrls[victimId] = savedUrl
+            }
 
             if (victimPreset != null) {
                 sessionIsolationManager.snapshotSlotCookies(
@@ -208,16 +305,36 @@ class WebViewPool(
             }
 
             if (victimView != null) {
-                victimView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
-                victimView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
-                victimView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
-                (victimView.parent as? ViewGroup)?.removeView(victimView)
-                victimView.stopLoading()
-                victimView.destroy()
+                teardownWebView(victimId, victimView)
             }
 
             listener.onWebViewEvicted(victimId, savedUrl)
         }
+    }
+
+    private fun teardownWebView(tabId: String, webView: WebView) {
+        destroyedTabIds.add(tabId)
+        pausedTabIds.remove(tabId)
+        pendingWebStorageRestoreTabs.remove(tabId)
+        webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
+        webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
+        webView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
+        teardownStandaloneWebView(webView)
+    }
+
+    private fun teardownStandaloneWebView(webView: WebView) {
+        webView.stopLoading()
+        webView.onPause()
+        runCatching {
+            webView.clearFormData()
+            webView.clearHistory()
+        }
+        webView.webChromeClient = null
+        webView.webViewClient = WebViewClient()
+        webView.setDownloadListener(null)
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.removeAllViews()
+        webView.destroy()
     }
 
     suspend fun activateSlotIsolationAsync(targetTabId: String, targetPreset: AiPreset) {
@@ -226,6 +343,33 @@ class WebViewPool(
         val prevDomains = prevPreset?.let { SessionIsolationManager.domainsForPreset(it.homeUrl) }
             ?: emptyList()
         val nextDomains = SessionIsolationManager.domainsForPreset(targetPreset.homeUrl)
+        val prevProviderOwnerId = sessionIsolationManager.getProviderCookieOwner(nextDomains)
+        val swapPlan = SessionIsolationManager.computeCookieSwapPlan(
+            previousTabId = prevId,
+            previousDomains = prevDomains,
+            targetTabId = targetTabId,
+            targetDomains = nextDomains,
+            lastSlotIdForTargetProvider = prevProviderOwnerId
+        )
+
+        val snapshotTargetForStorage = when {
+            swapPlan.isSameProviderSwap && prevProviderOwnerId != null && instances[prevProviderOwnerId] != null ->
+                prevProviderOwnerId
+            swapPlan.isSameProviderSwap && prevId != null && instances[prevId] != null ->
+                prevId
+            else -> null
+        }
+
+        if (snapshotTargetForStorage != null) {
+            val rawStorage = evaluateJavascriptAsync(
+                snapshotTargetForStorage,
+                SessionIsolationManager.buildSnapshotWebStorageScript()
+            )
+            saveSnapshotWebStoragePayload(snapshotTargetForStorage, rawStorage)
+        }
+        if (swapPlan.isSameProviderSwap) {
+            pendingWebStorageRestoreTabs.add(targetTabId)
+        }
 
         sessionIsolationManager.switchActiveAccountSlotAsync(
             previousTabId = prevId,
@@ -242,6 +386,29 @@ class WebViewPool(
         val prevDomains = prevPreset?.let { SessionIsolationManager.domainsForPreset(it.homeUrl) }
             ?: emptyList()
         val nextDomains = SessionIsolationManager.domainsForPreset(targetPreset.homeUrl)
+        val prevProviderOwnerId = sessionIsolationManager.getProviderCookieOwner(nextDomains)
+        val swapPlan = SessionIsolationManager.computeCookieSwapPlan(
+            previousTabId = prevId,
+            previousDomains = prevDomains,
+            targetTabId = targetTabId,
+            targetDomains = nextDomains,
+            lastSlotIdForTargetProvider = prevProviderOwnerId
+        )
+
+        if (swapPlan.isSameProviderSwap) {
+            val storageSourceId = if (prevProviderOwnerId != null && instances[prevProviderOwnerId] != null) {
+                prevProviderOwnerId
+            } else {
+                prevId
+            }
+            val prevWv = storageSourceId?.let { instances[it] }
+            if (storageSourceId != null && prevWv != null) {
+                prevWv.evaluateJavascript(SessionIsolationManager.buildSnapshotWebStorageScript()) { raw ->
+                    saveSnapshotWebStoragePayload(storageSourceId, raw)
+                }
+            }
+            pendingWebStorageRestoreTabs.add(targetTabId)
+        }
 
         sessionIsolationManager.switchActiveAccountSlot(
             previousTabId = prevId,
@@ -250,6 +417,46 @@ class WebViewPool(
             targetDomains = nextDomains
         )
         activeSlotId = targetTabId
+    }
+
+    private fun saveSnapshotWebStoragePayload(tabId: String, rawEvalResult: String?) {
+        if (rawEvalResult.isNullOrBlank() || rawEvalResult == "null") return
+        val unwrapped = try {
+            val trimmed = rawEvalResult.trim()
+            if (trimmed.startsWith("\"")) {
+                org.json.JSONTokener(trimmed).nextValue() as? String
+            } else {
+                trimmed
+            }
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val obj = try { JSONObject(unwrapped) } catch (_: Exception) { return }
+        val origin = obj.optString("origin")
+        if (origin.isBlank()) return
+        val entriesObj = obj.optJSONObject("entries")
+        val sessionObj = obj.optJSONObject("sessionEntries")
+        if (entriesObj == null && sessionObj == null) return
+        val payload = JSONObject().apply {
+            put("__multiai_ws_v2", true)
+            put("entries", entriesObj ?: JSONObject())
+            put("sessionEntries", sessionObj ?: JSONObject())
+        }
+        sessionIsolationManager.saveSlotWebStorage(tabId, origin, payload.toString())
+    }
+
+    private fun applyPendingWebStorageRestore(tabId: String, webView: WebView, currentUrl: String) {
+        if (!pendingWebStorageRestoreTabs.remove(tabId)) return
+        val origin = extractOrigin(currentUrl) ?: return
+        val host = extractHostFromUrl(currentUrl)
+        if (host != null && SessionIsolationManager.isSharedOAuthDomain(host)) return
+        val entriesJson = sessionIsolationManager.loadSlotWebStorage(tabId, origin)
+        val restoreScript = if (entriesJson != null) {
+            SessionIsolationManager.buildRestoreWebStorageScript(entriesJson)
+        } else {
+            SessionIsolationManager.buildClearWebStorageScript()
+        }
+        webView.evaluateJavascript(restoreScript, null)
     }
 
     fun setDesktopMode(tabId: String, desktopMode: Boolean) {
@@ -262,6 +469,7 @@ class WebViewPool(
             useWideViewPort = true
             loadWithOverviewMode = true
         }
+        configureCookies(webView)
         webView.reload()
     }
 
@@ -270,6 +478,11 @@ class WebViewPool(
         AppCompatDelegate.setDefaultNightMode(
             if (enabled) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
         )
+        syncDarkModeSettings()
+    }
+
+    fun syncDarkModeSettings() {
+        val enabled = darkModeEnabled
         val themeScript = buildDarkModeInjectionScript(enabled)
         instances.values.forEach { webView ->
             webView.post {
@@ -280,10 +493,10 @@ class WebViewPool(
     }
 
     private fun applyDarkModeSettings(webView: WebView, enabled: Boolean) {
-        AppCompatDelegate.setDefaultNightMode(
-            if (enabled) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-        )
         webView.setBackgroundColor(if (enabled) DARK_SURFACE_COLOR else Color.WHITE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            webView.isForceDarkAllowed = enabled
+        }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, enabled)
         }
@@ -292,6 +505,17 @@ class WebViewPool(
             WebSettingsCompat.setForceDark(
                 webView.settings,
                 if (enabled) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+            )
+        }
+        @Suppress("DEPRECATION")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
+            WebSettingsCompat.setForceDarkStrategy(
+                webView.settings,
+                if (enabled) {
+                    WebSettingsCompat.DARK_STRATEGY_PREFER_WEB_THEME_OVER_USER_AGENT_DARKENING
+                } else {
+                    WebSettingsCompat.DARK_STRATEGY_WEB_THEME_DARKENING_ONLY
+                }
             )
         }
     }
@@ -319,7 +543,9 @@ class WebViewPool(
     }
 
     fun reload(tabId: String) {
-        instances[tabId]?.reload()
+        val wv = instances[tabId] ?: return
+        configureCookies(wv)
+        wv.reload()
     }
 
     fun stopLoading(tabId: String) {
@@ -331,29 +557,31 @@ class WebViewPool(
         tabLastKnownUrls[tabId] = preset.homeUrl
         val wv = getOrCreate(tabId, preset, preset.homeUrl, isDesktop)
         configureCookies(wv)
-        wv.loadUrl(preset.homeUrl)
+        wv.loadUrl(preset.homeUrl, DEFAULT_WEBVIEW_HEADERS)
     }
 
     fun loadUrl(tabId: String, url: String) {
         tabLastKnownUrls[tabId] = url
         val wv = instances[tabId] ?: return
         configureCookies(wv)
-        wv.loadUrl(url)
+        wv.loadUrl(url, DEFAULT_WEBVIEW_HEADERS)
     }
 
+    fun getBlockedTrackerHosts(tabId: String): Set<String> =
+        blockedHostsByTab[tabId]?.toSet() ?: emptySet()
+
     fun destroyTab(tabId: String) {
+        if (activeSlotId == tabId) {
+            activeSlotId = null
+        }
         sessionIsolationManager.clearSlotJar(tabId)
+        blockedHostsByTab.remove(tabId)
         tabPresets.remove(tabId)
         tabDesktopModes.remove(tabId)
         tabLastKnownUrls.remove(tabId)
         lruOrder.remove(tabId)
         val webView = instances.remove(tabId) ?: return
-        webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
-        webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
-        webView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
-        (webView.parent as? ViewGroup)?.removeView(webView)
-        webView.stopLoading()
-        webView.destroy()
+        teardownWebView(tabId, webView)
     }
 
     fun evaluateJavascript(
@@ -362,7 +590,7 @@ class WebViewPool(
         onResult: (String?) -> Unit
     ) {
         val webView = instances[tabId]
-        if (webView == null) {
+        if (webView == null || destroyedTabIds.contains(tabId)) {
             onResult(null)
             return
         }
@@ -372,7 +600,7 @@ class WebViewPool(
     suspend fun evaluateJavascriptAsync(tabId: String, script: String): String? =
         kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             val webView = instances[tabId]
-            if (webView == null) {
+            if (webView == null || destroyedTabIds.contains(tabId)) {
                 if (continuation.isActive) {
                     continuation.resumeWith(Result.success(null))
                 }
@@ -380,9 +608,25 @@ class WebViewPool(
             }
             webView.post {
                 if (!continuation.isActive) return@post
-                webView.evaluateJavascript(script) { result ->
+                if (destroyedTabIds.contains(tabId) || instances[tabId] !== webView) {
+                    continuation.resumeWith(Result.success(null))
+                    return@post
+                }
+                if (tabId == activeSlotId && pausedTabIds.remove(tabId)) {
+                    runCatching {
+                        webView.resumeTimers()
+                        webView.onResume()
+                    }
+                }
+                runCatching {
+                    webView.evaluateJavascript(script) { result ->
+                        if (continuation.isActive) {
+                            continuation.resumeWith(Result.success(result))
+                        }
+                    }
+                }.onFailure {
                     if (continuation.isActive) {
-                        continuation.resumeWith(Result.success(result))
+                        continuation.resumeWith(Result.success(null))
                     }
                 }
             }
@@ -396,9 +640,17 @@ class WebViewPool(
     }
 
     fun onHostResume() {
-        instances.values.forEach { webView ->
-            webView.onResume()
+        val activeId = activeSlotId
+        instances.forEach { (tabId, webView) ->
             webView.resumeTimers()
+            applyDarkModeSettings(webView, darkModeEnabled)
+            if (activeId == null || tabId == activeId) {
+                pausedTabIds.remove(tabId)
+                webView.onResume()
+            } else {
+                pausedTabIds.add(tabId)
+                pauseWebViewWithMedia(webView)
+            }
         }
     }
 
@@ -410,27 +662,32 @@ class WebViewPool(
                 sessionIsolationManager.snapshotSlotCookies(slotId, domains)
             }
         }
-        CookieManager.getInstance().flush()
-        instances.values.forEach { webView ->
-            webView.onPause()
+        runCatching { CookieManager.getInstance().flush() }
+        instances.forEach { (tabId, webView) ->
+            pausedTabIds.add(tabId)
+            pauseWebViewWithMedia(webView)
         }
     }
 
     fun destroyAll() {
         onHostPause()
-        instances.values.forEach { webView ->
-            webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
-            webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
-            webView.removeJavascriptInterface(DRAFT_BRIDGE_NAME)
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.stopLoading()
-            webView.destroy()
+        activePopups.toList().forEach { popup ->
+            closedPopups.add(popup)
+            teardownStandaloneWebView(popup)
+        }
+        activePopups.clear()
+        closedPopups.clear()
+        instances.entries.toList().forEach { (tabId, webView) ->
+            teardownWebView(tabId, webView)
         }
         instances.clear()
         lruOrder.clear()
+        pausedTabIds.clear()
         tabPresets.clear()
         tabDesktopModes.clear()
         tabLastKnownUrls.clear()
+        blockedHostsByTab.clear()
+        activeSlotId = null
     }
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
@@ -467,7 +724,7 @@ class WebViewPool(
         attachDownloadListener(webView)
         attachClients(webView, tabId, preset)
 
-        webView.loadUrl(initialUrl)
+        webView.loadUrl(initialUrl, DEFAULT_WEBVIEW_HEADERS)
         return webView
     }
 
@@ -482,19 +739,34 @@ class WebViewPool(
 
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         webView.isVerticalScrollBarEnabled = true
+        webView.isHorizontalScrollBarEnabled = false
         webView.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         webView.isNestedScrollingEnabled = true
 
+        @Suppress("DEPRECATION")
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
             loadWithOverviewMode = true
             useWideViewPort = true
-            allowFileAccess = true
+            allowFileAccess = false
             allowContentAccess = true
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
+            saveFormData = false
+            setGeolocationEnabled(false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                offscreenPreRaster = true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                safeBrowsingEnabled = true
+            }
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
@@ -504,17 +776,23 @@ class WebViewPool(
     }
 
     private fun configureCookies(webView: WebView) {
-        CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            setAcceptThirdPartyCookies(webView, true)
-            flush()
+        runCatching {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                @Suppress("DEPRECATION")
+                CookieManager.setAcceptFileSchemeCookies(false)
+            }
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(webView, true)
+                flush()
+            }
         }
     }
 
     private fun attachDownloadListener(webView: WebView) {
         webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             if (url.isNullOrBlank()) return@setDownloadListener
-            val guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+            val guessedName = resolveDownloadFileName(url, contentDisposition, mimetype)
 
             when {
                 url.startsWith("data:", ignoreCase = true) -> {
@@ -525,7 +803,7 @@ class WebViewPool(
                     webView.evaluateJavascript(fetchBlobScript, null)
                 }
                 else -> {
-                    enqueueHttpDownload(url, userAgent, contentDisposition, mimetype, guessedName)
+                    enqueueHttpDownload(url, userAgent, mimetype, guessedName)
                 }
             }
         }
@@ -534,14 +812,14 @@ class WebViewPool(
     private fun enqueueHttpDownload(
         url: String,
         userAgent: String?,
-        contentDisposition: String?,
         mimetype: String?,
         fileName: String
     ) {
         try {
+            val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return
             val request = DownloadManager.Request(Uri.parse(url)).apply {
                 if (!mimetype.isNullOrBlank()) setMimeType(mimetype)
-                val cookies = CookieManager.getInstance().getCookie(url)
+                val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
                 if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
                 if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
                 setTitle(fileName)
@@ -549,7 +827,6 @@ class WebViewPool(
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
             }
-            val dm = appContext.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             dm.enqueue(request)
             listener.onFileDownloaded(fileName)
         } catch (_: Exception) {
@@ -611,14 +888,111 @@ class WebViewPool(
                 request: WebResourceRequest?
             ): Boolean {
                 val uri = request?.url ?: return false
-                val scheme = uri.scheme?.lowercase() ?: return false
+                val rawUrl = uri.toString()
+                val scheme = uri.scheme?.lowercase()
 
-                if (scheme == "http" || scheme == "https") {
+                if (request.isForMainFrame) {
+                    val unwrappedUrl = unwrapSafeGoogleRedirectUrl(rawUrl)
+                    if (unwrappedUrl != null && !unwrappedUrl.equals(rawUrl, ignoreCase = true)) {
+                        view?.loadUrl(unwrappedUrl, DEFAULT_WEBVIEW_HEADERS)
+                        return true
+                    }
+                }
+
+                if (scheme == "http") {
+                    if (isLoopbackHost(uri.host)) {
+                        return false
+                    }
+                    if (request.isForMainFrame) {
+                        val upgraded = upgradeHttpToHttpsIfSafe(rawUrl, view?.url)
+                        if (upgraded != null) {
+                            view?.loadUrl(upgraded, DEFAULT_WEBVIEW_HEADERS)
+                            return true
+                        }
+                    }
+                    // Prevent cleartext HTTP downgrades and recursive HTTPS -> HTTP loops
+                    return true
+                }
+
+                if (scheme == "https") {
+                    if (view != null && request.isForMainFrame) {
+                        applyDarkModeSettings(view, darkModeEnabled)
+                    }
                     return false
+                }
+                if (isBlockedDangerousScheme(scheme)) {
+                    return true
+                }
+
+                if (scheme == "tel") {
+                    return try {
+                        val dialIntent = Intent(Intent.ACTION_DIAL, uri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appContext.startActivity(dialIntent)
+                        true
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+
+                if (scheme == "mailto") {
+                    return try {
+                        val sendToIntent = Intent(Intent.ACTION_SENDTO, uri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        if (appContext.packageManager.resolveActivity(sendToIntent, 0) != null) {
+                            appContext.startActivity(sendToIntent)
+                        } else {
+                            appContext.startActivity(
+                                Intent(Intent.ACTION_VIEW, uri).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                        true
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+
+                if (scheme == "market") {
+                    return try {
+                        val marketIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        appContext.startActivity(marketIntent)
+                        true
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+
+                if (scheme == "intent") {
+                    try {
+                        val intent = Intent.parseUri(rawUrl, Intent.URI_INTENT_SCHEME).apply {
+                            selector = null
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                            flags = (flags and Intent.FLAG_GRANT_READ_URI_PERMISSION.inv()) or
+                                Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        if (appContext.packageManager.resolveActivity(intent, 0) != null) {
+                            appContext.startActivity(intent)
+                            return true
+                        }
+                    } catch (_: Exception) {
+                        // Fall through to safe HTTPS fallback
+                    }
+                    val fallbackUrl = extractSafeIntentFallbackUrl(rawUrl)
+                    if (request.isForMainFrame && fallbackUrl != null) {
+                        view?.loadUrl(fallbackUrl, DEFAULT_WEBVIEW_HEADERS)
+                    }
+                    return true
                 }
 
                 return try {
                     val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     appContext.startActivity(intent)
@@ -628,12 +1002,55 @@ class WebViewPool(
                 }
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val req = request ?: return null
+                if (!req.isForMainFrame) {
+                    val subUrl = req.url?.toString()
+                    val subHost = req.url?.host?.lowercase()?.removePrefix("www.")
+                    if (isBlockedCleartextSubresource(subUrl) ||
+                        isBlockedThirdPartyTrackerHost(subHost)
+                    ) {
+                        if (!subHost.isNullOrBlank()) {
+                            blockedHostsByTab
+                                .computeIfAbsent(tabId) { ConcurrentHashMap.newKeySet() }
+                                .add(subHost)
+                        }
+                        return emptyBlockedWebResourceResponse()
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                handler?.cancel()
+                if (destroyedTabIds.contains(tabId)) return
+                val failingUrl = error?.url
+                    ?: view?.url
+                    ?: tabLastKnownUrls[tabId]
+                    ?: preset.homeUrl
+                listener.onMainFrameError(
+                    tabId = tabId,
+                    failingUrl = failingUrl,
+                    errorCode = error?.primaryError ?: -1,
+                    description = "Untrusted SSL certificate blocked for your security"
+                )
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (destroyedTabIds.contains(tabId)) return
                 val wv = view ?: return
                 val resolvedUrl = url ?: wv.url.orEmpty()
                 if (resolvedUrl.isNotBlank()) {
                     tabLastKnownUrls[tabId] = resolvedUrl
                 }
+                applyPendingWebStorageRestore(tabId, wv, resolvedUrl)
                 wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 listener.onMainFrameRecovered(tabId)
                 listener.onTabUpdated(
@@ -652,6 +1069,7 @@ class WebViewPool(
                 request: WebResourceRequest?,
                 error: WebResourceError?
             ) {
+                if (destroyedTabIds.contains(tabId)) return
                 if (request?.isForMainFrame == true) {
                     val desc = error?.description?.toString().orEmpty()
                     if (desc.contains("ERR_ABORTED", ignoreCase = true)) return
@@ -669,15 +1087,25 @@ class WebViewPool(
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (destroyedTabIds.contains(tabId)) return
                 val wv = view ?: return
                 val resolvedUrl = url ?: wv.url.orEmpty()
                 if (resolvedUrl.isNotBlank()) {
                     tabLastKnownUrls[tabId] = resolvedUrl
                 }
+                applyPendingWebStorageRestore(tabId, wv, resolvedUrl)
                 sessionIsolationManager.snapshotSlotCookies(
                     tabId = tabId,
                     domains = SessionIsolationManager.domainsForPreset(preset.homeUrl)
                 )
+                val finishedHost = extractHostFromUrl(resolvedUrl)
+                if (finishedHost != null && !SessionIsolationManager.isSharedOAuthDomain(finishedHost)) {
+                    wv.evaluateJavascript(SessionIsolationManager.buildSnapshotWebStorageScript()) { raw ->
+                        if (!destroyedTabIds.contains(tabId)) {
+                            saveSnapshotWebStoragePayload(tabId, raw)
+                        }
+                    }
+                }
                 CookieManager.getInstance().flush()
                 listener.onTabUpdated(
                     tabId = tabId,
@@ -758,13 +1186,24 @@ class WebViewPool(
                 listener.onOpenOAuthPopup(popupWebView)
                 return true
             }
+
+            override fun getDefaultVideoPoster(): Bitmap {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.TRANSPARENT)
+                }
+            }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createPopupWebView(tabId: String, preset: AiPreset): WebView {
         val popup = WebView(appContext)
+        activePopups.add(popup)
         configureWebSettings(popup, appContext, isDesktopMode = tabDesktopModes[tabId] ?: false)
+        popup.settings.setSupportMultipleWindows(false)
+        instances[tabId]?.settings?.userAgentString?.takeIf { it.isNotBlank() }?.let { parentUa ->
+            popup.settings.userAgentString = parentUa
+        }
         configureCookies(popup)
 
         popup.webViewClient = object : WebViewClient() {
@@ -772,24 +1211,94 @@ class WebViewPool(
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                val scheme = request?.url?.scheme?.lowercase() ?: return false
-                return scheme != "http" && scheme != "https"
+                val uri = request?.url ?: return false
+                val rawUrl = uri.toString()
+                val scheme = uri.scheme?.lowercase()
+                if (scheme == "http") {
+                    if (isLoopbackHost(uri.host)) return false
+                    if (request.isForMainFrame) {
+                        val upgraded = upgradeHttpToHttpsIfSafe(rawUrl, view?.url)
+                        if (upgraded != null) {
+                            view?.loadUrl(upgraded, DEFAULT_WEBVIEW_HEADERS)
+                        }
+                    }
+                    return true
+                }
+                if (scheme == "https") return false
+                if (isBlockedDangerousScheme(scheme)) return true
+                if (scheme == "intent") {
+                    val fallbackUrl = extractSafeIntentFallbackUrl(rawUrl)
+                    if (request.isForMainFrame && fallbackUrl != null) {
+                        view?.loadUrl(fallbackUrl, DEFAULT_WEBVIEW_HEADERS)
+                    }
+                    return true
+                }
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val req = request ?: return null
+                if (!req.isForMainFrame) {
+                    val subUrl = req.url?.toString()
+                    val subHost = req.url?.host?.lowercase()?.removePrefix("www.")
+                    if (isBlockedCleartextSubresource(subUrl) ||
+                        isBlockedThirdPartyTrackerHost(subHost)
+                    ) {
+                        return emptyBlockedWebResourceResponse()
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                handler?.cancel()
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                val wv = view ?: return
+                if (closedPopups.contains(wv)) return
+                wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                view?.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
+                val wv = view ?: return
+                if (closedPopups.contains(wv)) return
+                wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 sessionIsolationManager.snapshotSlotCookies(
                     tabId = tabId,
                     domains = SessionIsolationManager.domainsForPreset(preset.homeUrl)
                 )
                 CookieManager.getInstance().flush()
+
+                if (isOAuthReturnToProviderDomain(url, preset.homeUrl)) {
+                    wv.postDelayed({
+                        if (!closedPopups.contains(wv) &&
+                            isOAuthReturnToProviderDomain(wv.url ?: url, preset.homeUrl)
+                        ) {
+                            closeOAuthPopupSafely(wv)
+                        }
+                    }, 220L)
+                }
             }
         }
 
         popup.webChromeClient = object : WebChromeClient() {
             override fun onCloseWindow(window: WebView?) {
                 if (window != null) {
-                    listener.onCloseOAuthPopup(window)
+                    closeOAuthPopupSafely(window)
+                }
+            }
+
+            override fun getDefaultVideoPoster(): Bitmap {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(Color.TRANSPARENT)
                 }
             }
         }
@@ -797,11 +1306,266 @@ class WebViewPool(
         return popup
     }
 
+    private fun closeOAuthPopupSafely(popup: WebView) {
+        if (!closedPopups.add(popup)) return
+        activePopups.remove(popup)
+        CookieManager.getInstance().flush()
+        listener.onCloseOAuthPopup(popup)
+    }
+
+    fun teardownPopupWebView(popup: WebView) {
+        closedPopups.add(popup)
+        activePopups.remove(popup)
+        CookieManager.getInstance().flush()
+        teardownStandaloneWebView(popup)
+    }
+
     companion object {
         const val MAX_ACTIVE_WEBVIEWS = 2
         private const val BLOB_BRIDGE_NAME = "AndroidBlobBridge"
         private const val DRAFT_BRIDGE_NAME = "MultiAiDraftBridge"
         private val DARK_SURFACE_COLOR = Color.parseColor("#121212")
+
+        val DEFAULT_WEBVIEW_HEADERS: Map<String, String> = mapOf("X-Requested-With" to "")
+
+        private const val PAUSE_MEDIA_SCRIPT =
+            "(function(){try{document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();}catch(_){}});}catch(_){}})();"
+
+        fun resolveDownloadFileName(
+            url: String,
+            contentDisposition: String?,
+            mimeType: String?
+        ): String {
+            if (!contentDisposition.isNullOrBlank()) {
+                val extMatch = Regex(
+                    """filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;\r\n]+)""",
+                    RegexOption.IGNORE_CASE
+                ).find(contentDisposition)
+                val rawExt = extMatch?.groupValues?.getOrNull(1)?.trim()?.trim('"', '\'')
+                if (!rawExt.isNullOrBlank()) {
+                    val decoded = try {
+                        java.net.URLDecoder.decode(rawExt, "UTF-8")
+                    } catch (_: Exception) {
+                        rawExt
+                    }
+                    val sanitized = sanitizeDownloadFilename(decoded)
+                    if (sanitized.isNotBlank()) return sanitized
+                }
+
+                val plainMatch = Regex(
+                    """(?:^|[;\s])filename\s*=\s*(?:"([^"\r\n]+)"|([^;\r\n]+))""",
+                    RegexOption.IGNORE_CASE
+                ).find(contentDisposition)
+                val rawPlain = (plainMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    ?: plainMatch?.groupValues?.getOrNull(2))?.trim()
+                if (!rawPlain.isNullOrBlank()) {
+                    val decoded = try {
+                        java.net.URLDecoder.decode(rawPlain, "UTF-8")
+                    } catch (_: Exception) {
+                        rawPlain
+                    }
+                    val sanitized = sanitizeDownloadFilename(decoded)
+                    if (sanitized.isNotBlank()) return sanitized
+                }
+            }
+            val guessed = try {
+                URLUtil.guessFileName(url, contentDisposition, mimeType)
+            } catch (_: Exception) {
+                ""
+            }
+            return sanitizeDownloadFilename(guessed).ifBlank { "download.bin" }
+        }
+
+        private fun sanitizeDownloadFilename(raw: String): String {
+            val noControl = raw.replace(Regex("[\\u0000\\r\\n]"), "").trim()
+            val leaf = noControl.substringAfterLast('/').substringAfterLast('\\').trim()
+            return leaf.replace(Regex("^\\.+"), "").trim()
+        }
+
+        val BLOCKED_TRACKER_DOMAINS: Set<String> = setOf(
+            "google-analytics.com",
+            "analytics.google.com",
+            "googletagmanager.com",
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "connect.facebook.net",
+            "hotjar.com",
+            "clarity.ms",
+            "fullstory.com",
+            "mouseflow.com",
+            "scorecardresearch.com",
+            "quantserve.com"
+        )
+
+        private fun emptyBlockedWebResourceResponse(): WebResourceResponse =
+            WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+
+        fun isLoopbackHost(host: String?): Boolean {
+            val clean = host?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return false
+            return clean == "localhost" ||
+                clean == "127.0.0.1" ||
+                clean == "::1" ||
+                clean == "10.0.2.2"
+        }
+
+        fun isBlockedCleartextSubresource(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            val parsed = try {
+                java.net.URI(url)
+            } catch (_: Exception) {
+                return false
+            }
+            if (parsed.scheme?.lowercase() != "http") return false
+            return !isLoopbackHost(parsed.host)
+        }
+
+        fun isBlockedThirdPartyTrackerHost(hostOrUrl: String?): Boolean {
+            if (hostOrUrl.isNullOrBlank()) return false
+            val clean = if (hostOrUrl.contains("://")) {
+                extractHostFromUrl(hostOrUrl)
+            } else {
+                hostOrUrl.trim().lowercase().removePrefix("www.")
+            } ?: return false
+            if (clean.isBlank()) return false
+            return BLOCKED_TRACKER_DOMAINS.any { tracker ->
+                clean == tracker || clean.endsWith(".$tracker")
+            }
+        }
+
+        fun upgradeHttpToHttpsIfSafe(rawUrl: String, currentPageUrl: String? = null): String? {
+            val parsed = try {
+                java.net.URI(rawUrl.trim())
+            } catch (_: Exception) {
+                return null
+            }
+            if (parsed.scheme?.lowercase() != "http") return null
+            if (parsed.host.isNullOrBlank() || isLoopbackHost(parsed.host)) return null
+            val upgraded = "https://" + rawUrl.trim().substring(7)
+            if (!currentPageUrl.isNullOrBlank() && currentPageUrl.equals(upgraded, ignoreCase = true)) {
+                return null
+            }
+            return upgraded
+        }
+
+        fun unwrapSafeGoogleRedirectUrl(rawUrl: String): String? {
+            val parsed = try {
+                java.net.URI(rawUrl.trim())
+            } catch (_: Exception) {
+                return null
+            }
+            val host = parsed.host?.lowercase()?.removePrefix("www.") ?: return null
+            val path = parsed.path?.lowercase().orEmpty()
+            if (host != "google.com" || path != "/url") return null
+            val rawQuery = parsed.rawQuery ?: return null
+            for (pair in rawQuery.split('&')) {
+                val eqIdx = pair.indexOf('=')
+                if (eqIdx <= 0) continue
+                val key = pair.substring(0, eqIdx).lowercase()
+                if (key != "q" && key != "url") continue
+                val decoded = try {
+                    java.net.URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8").trim()
+                } catch (_: Exception) {
+                    continue
+                }
+                val targetUri = try {
+                    java.net.URI(decoded)
+                } catch (_: Exception) {
+                    continue
+                }
+                if (targetUri.scheme?.lowercase() == "https" && !targetUri.host.isNullOrBlank()) {
+                    return decoded
+                }
+            }
+            return null
+        }
+
+        fun isAllowedWebScheme(scheme: String?): Boolean {
+            val s = scheme?.trim()?.lowercase() ?: return false
+            return s == "http" || s == "https"
+        }
+
+        fun isBlockedDangerousScheme(scheme: String?): Boolean {
+            val s = scheme?.trim()?.lowercase() ?: return true
+            return s == "javascript" ||
+                s == "file" ||
+                s == "content" ||
+                s == "data" ||
+                s == "vbscript" ||
+                s == "about"
+        }
+
+        fun extractSafeIntentFallbackUrl(intentUrl: String): String? {
+            if (!intentUrl.startsWith("intent://", ignoreCase = true)) return null
+            val match = Regex("(?:^|;)S\\.browser_fallback_url=([^;]+)").find(intentUrl) ?: return null
+            val decoded = try {
+                java.net.URLDecoder.decode(match.groupValues[1], "UTF-8").trim()
+            } catch (_: Exception) {
+                return null
+            }
+            val parsed = try {
+                java.net.URI(decoded)
+            } catch (_: Exception) {
+                return null
+            }
+            return if (isAllowedWebScheme(parsed.scheme)) decoded else null
+        }
+
+        fun extractOrigin(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            return try {
+                val uri = java.net.URI(url)
+                val scheme = uri.scheme?.lowercase() ?: return null
+                val host = uri.host?.lowercase() ?: return null
+                val port = uri.port
+                if (port > 0) "$scheme://$host:$port" else "$scheme://$host"
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun extractHostFromUrl(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            return try {
+                java.net.URI(url).host?.lowercase()?.removePrefix("www.")
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun isOAuthReturnToProviderDomain(url: String?, providerHomeUrl: String): Boolean {
+            if (url.isNullOrBlank()) return false
+            val parsed = try {
+                java.net.URI(url)
+            } catch (_: Exception) {
+                return false
+            }
+            val scheme = parsed.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = parsed.host?.lowercase()?.removePrefix("www.") ?: return false
+            if (SessionIsolationManager.isSharedOAuthDomain(host)) return false
+
+            val providerHost = try {
+                java.net.URI(providerHomeUrl).host?.lowercase()?.removePrefix("www.")
+            } catch (_: Exception) {
+                null
+            } ?: return false
+
+            val matchesProvider = host == providerHost ||
+                host.endsWith(".$providerHost") ||
+                (providerHost == "chatgpt.com" && (host == "chat.openai.com" || host.endsWith(".chatgpt.com")))
+            if (!matchesProvider) return false
+
+            val path = parsed.path?.lowercase().orEmpty()
+            val query = parsed.query?.lowercase().orEmpty()
+            val isIntermediateAuthStep = path.contains("/oauth") ||
+                path.contains("/authorize") ||
+                path.contains("/api/auth/callback") ||
+                path.contains("/auth/login") ||
+                path.endsWith("/login") ||
+                query.contains("code=") && path.contains("/callback")
+            return !isIntermediateAuthStep
+        }
 
         fun buildDraftBackupKey(tabId: String): String = "__multiai_draft_backup_$tabId"
 
@@ -825,7 +1589,19 @@ class WebViewPool(
                 (function() {
                   try {
                     var key = $qKey;
-                    var EDITOR_SELECTOR = 'textarea, [contenteditable="true"], [role="textbox"]';
+                    var EDITOR_SELECTOR = "textarea, [contenteditable='true'], [contenteditable='plaintext-only'], rich-textarea div.ql-editor, div.ProseMirror, [role='textbox']";
+                    function resolveEditableTarget(node) {
+                      if (!node || node.nodeType !== 1) return null;
+                      try {
+                        if (node.matches && node.matches(EDITOR_SELECTOR)) return node;
+                        if (node.closest) {
+                          var matched = node.closest(EDITOR_SELECTOR);
+                          if (matched) return matched;
+                        }
+                      } catch (_) {}
+                      if (node.isContentEditable) return node;
+                      return null;
+                    }
                     function readEditorText(el) {
                       if (!el) return '';
                       var tag = (el.tagName || '').toLowerCase();
@@ -855,8 +1631,9 @@ class WebViewPool(
                       window.__multiAiDraftGuardianAttached = true;
                       var saveTimer = null;
                       document.addEventListener('input', function(e) {
-                        var t = e.target;
-                        if (!t || !t.matches || !t.matches(EDITOR_SELECTOR)) return;
+                        if (e && e.isComposing) return;
+                        var t = resolveEditableTarget(e && e.target);
+                        if (!t) return;
                         if (saveTimer) clearTimeout(saveTimer);
                         saveTimer = setTimeout(function() {
                           try {
@@ -877,9 +1654,9 @@ class WebViewPool(
 
                       document.addEventListener('submit', clearBackup, true);
                       document.addEventListener('keydown', function(e) {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          var t = e.target;
-                          if (t && t.matches && t.matches(EDITOR_SELECTOR)) {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                          var t = resolveEditableTarget(e && e.target);
+                          if (t) {
                             setTimeout(clearBackup, 150);
                           }
                         }
@@ -1006,8 +1783,14 @@ class WebViewPool(
                 if (!el || el.nodeType !== 1) return false;
                 var tag = (el.tagName || '').toLowerCase();
                 if (tag === 'textarea' || tag === 'input') return true;
-                if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') return true;
-                if (el.getAttribute('role') === 'textbox') return true;
+                var ce = typeof el.getAttribute === 'function' ? el.getAttribute('contenteditable') : '';
+                if (el.isContentEditable || ce === 'true' || ce === 'plaintext-only') return true;
+                if (typeof el.getAttribute === 'function' && el.getAttribute('role') === 'textbox') return true;
+                if (typeof el.closest === 'function') {
+                  try {
+                    if (el.closest("[contenteditable='true'], [contenteditable='plaintext-only'], [role='textbox']")) return true;
+                  } catch (_) {}
+                }
                 return false;
               }
 

@@ -61,6 +61,7 @@ fun PersistentWebViewHost(
             },
             update = { container ->
                 val allInitialized = webViewPool.getAllInitialized()
+                    .filterNot { (tabId, _) -> webViewPool.isTabDestroyed(tabId) }
                 val activeViewSet = allInitialized.mapTo(mutableSetOf()) { it.second }
 
                 for (idx in container.childCount - 1 downTo 0) {
@@ -69,6 +70,8 @@ fun PersistentWebViewHost(
                         container.removeViewAt(idx)
                     }
                 }
+
+                webViewPool.syncTabVisibilityAndLifecycle(activeTabId)
 
                 allInitialized.forEach { (tabId, webView) ->
                     if (webView.parent !== container) {
@@ -83,11 +86,23 @@ fun PersistentWebViewHost(
                     }
 
                     val isActive = tabId == activeTabId && initializedTabIds.contains(tabId)
-                    webView.visibility = if (isActive) View.VISIBLE else View.GONE
-                    if (isActive) {
+                    val canAcceptFocus = isActive && connectionError == null
+                    val desiredVisibility = if (isActive) View.VISIBLE else View.GONE
+                    val visibilityChanged = webView.visibility != desiredVisibility
+                    if (visibilityChanged) {
+                        webView.visibility = desiredVisibility
+                    }
+                    if (webView.isFocusable != canAcceptFocus || webView.isFocusableInTouchMode != canAcceptFocus) {
+                        webView.isFocusable = canAcceptFocus
+                        webView.isFocusableInTouchMode = canAcceptFocus
+                    }
+                    if (isActive && (visibilityChanged || container.getChildAt(container.childCount - 1) !== webView)) {
                         webView.bringToFront()
                     }
                 }
+            },
+            onRelease = { container ->
+                container.removeAllViews()
             }
         )
 

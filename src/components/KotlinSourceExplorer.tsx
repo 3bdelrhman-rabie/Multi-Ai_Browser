@@ -38,7 +38,7 @@ export function KotlinSourceExplorer() {
       {/* File Tree Sidebar */}
       <aside
         aria-label="Android project files"
-        className="border-b border-slate-200 bg-slate-50 p-4 lg:col-span-4 lg:border-r lg:border-b-0 xl:col-span-3"
+        className="border-b border-slate-200 bg-slate-50 p-4 lg:col-span-4 lg:max-h-[760px] lg:overflow-y-auto lg:border-r lg:border-b-0 xl:col-span-3"
       >
         <div className="mb-3 flex items-center justify-between">
           <h2 className="font-display text-sm font-semibold text-slate-900">
@@ -89,8 +89,8 @@ export function KotlinSourceExplorer() {
       </aside>
 
       {/* Code Viewer Pane */}
-      <div className="flex min-w-0 flex-col lg:col-span-8 xl:col-span-9">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
+      <div className="flex min-w-0 flex-col lg:col-span-8 lg:h-[760px] xl:col-span-9">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
           <div className="min-w-0">
             <p className="truncate font-mono text-xs font-semibold text-slate-900">
               {selectedFile.path}
@@ -119,7 +119,7 @@ export function KotlinSourceExplorer() {
           </button>
         </div>
 
-        <div className="max-h-[680px] overflow-auto bg-slate-950 p-5 text-slate-100">
+        <div className="min-h-0 max-h-[680px] flex-1 overflow-auto bg-slate-950 p-5 text-slate-100 lg:max-h-none">
           <pre className="font-mono text-xs leading-relaxed">
             <code>{selectedFile.content}</code>
           </pre>

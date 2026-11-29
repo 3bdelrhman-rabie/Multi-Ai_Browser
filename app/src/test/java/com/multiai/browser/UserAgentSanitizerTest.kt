@@ -50,4 +50,14 @@ class UserAgentSanitizerTest {
         assertTrue(mobileUa.contains("Mobile Safari/537.36"))
         assertFalse(UserAgentSanitizer.containsWvToken(mobileUa))
     }
+
+    @Test
+    fun stripsControlCharactersFromRawAndCustomUserAgentInputs() {
+        val dirtyUa = "Mozilla/5.0 (Linux; Android 14\r\n; Pixel 8\u0000; wv) Chrome/131.0.6778.104 Mobile Safari/537.36\n"
+        val cleaned = UserAgentSanitizer.toChromeMobileUserAgent(dirtyUa)
+        assertFalse(cleaned.contains("\u0000"))
+        assertFalse(cleaned.contains("\r"))
+        assertFalse(cleaned.contains("\n"))
+        assertFalse(UserAgentSanitizer.containsWvToken(cleaned))
+    }
 }

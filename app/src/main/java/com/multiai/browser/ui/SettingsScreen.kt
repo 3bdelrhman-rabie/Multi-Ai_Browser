@@ -83,6 +83,12 @@ fun SettingsScreen(
     var chunkSizeText by remember(currentSettings) {
         mutableStateOf(currentSettings.chunkSizeChars.toString())
     }
+    var targetBudgetText by remember(currentSettings) {
+        mutableStateOf(currentSettings.targetBudgetChars.toString())
+    }
+    var verbatimTailText by remember(currentSettings) {
+        mutableStateOf(currentSettings.verbatimTailTurns.toString())
+    }
     var autoContinueSameProvider by remember(currentSettings) {
         mutableStateOf(currentSettings.autoContinueSameProvider)
     }
@@ -431,6 +437,36 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
+            OutlinedTextField(
+                value = targetBudgetText,
+                onValueChange = { input ->
+                    targetBudgetText = input.filter { it.isDigit() }
+                },
+                label = { Text("Target Handoff Budget (characters)") },
+                supportingText = {
+                    val estTokens = ((targetBudgetText.toIntOrNull()
+                        ?: CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS) / 3.8).toInt()
+                    Text("Adaptive Cline/Roo token budget (4,000–60,000 chars · ~$estTokens tokens) so briefs fit destination quotas without truncation.")
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = verbatimTailText,
+                onValueChange = { input ->
+                    verbatimTailText = input.filter { it.isDigit() }
+                },
+                label = { Text("Verbatim Tail Window (turns)") },
+                supportingText = {
+                    Text("Operit Tier-2 recent turns kept 100% untouched at the bottom (2–12 turns; adapts down automatically if budget is tight).")
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
             Spacer(modifier = Modifier.height(4.dp))
 
             Row(
@@ -447,6 +483,10 @@ fun SettingsScreen(
                     onClick = {
                         val parsedChunk = chunkSizeText.toIntOrNull()
                             ?: CompressionSettings.DEFAULT_CHUNK_SIZE_CHARS
+                        val parsedBudget = targetBudgetText.toIntOrNull()
+                            ?: CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS
+                        val parsedTailTurns = verbatimTailText.toIntOrNull()
+                            ?: CompressionSettings.DEFAULT_VERBATIM_TAIL_TURNS
                         onSaveSettings(
                             CompressionSettings(
                                 summarizationMode = summarizationMode,
@@ -456,7 +496,9 @@ fun SettingsScreen(
                                 apiKey = apiKey,
                                 modelName = modelName,
                                 chunkSizeChars = parsedChunk,
-                                autoContinueSameProvider = autoContinueSameProvider
+                                targetBudgetChars = parsedBudget,
+                                autoContinueSameProvider = autoContinueSameProvider,
+                                verbatimTailTurns = parsedTailTurns
                             )
                         )
                         onNavigateBack()

@@ -1880,6 +1880,12 @@ function SettingsScreenMirror({
   const [chunkSizeText, setChunkSizeText] = useState<string>(
     String(currentSettings.chunkSizeChars)
   );
+  const [targetBudgetText, setTargetBudgetText] = useState<string>(
+    String(currentSettings.targetBudgetChars ?? DEFAULT_COMPRESSION_SETTINGS.targetBudgetChars)
+  );
+  const [verbatimTailText, setVerbatimTailText] = useState<string>(
+    String(currentSettings.verbatimTailTurns ?? DEFAULT_COMPRESSION_SETTINGS.verbatimTailTurns ?? 6)
+  );
   const [autoContinueSameProvider, setAutoContinueSameProvider] = useState<boolean>(
     currentSettings.autoContinueSameProvider ?? true
   );
@@ -1896,6 +1902,12 @@ function SettingsScreenMirror({
     setApiKey(currentSettings.apiKey);
     setModelName(currentSettings.modelName);
     setChunkSizeText(String(currentSettings.chunkSizeChars));
+    setTargetBudgetText(
+      String(currentSettings.targetBudgetChars ?? DEFAULT_COMPRESSION_SETTINGS.targetBudgetChars)
+    );
+    setVerbatimTailText(
+      String(currentSettings.verbatimTailTurns ?? DEFAULT_COMPRESSION_SETTINGS.verbatimTailTurns ?? 6)
+    );
     setAutoContinueSameProvider(currentSettings.autoContinueSameProvider ?? true);
   }, [currentSettings]);
 
@@ -1941,6 +1953,8 @@ function SettingsScreenMirror({
   const handleSave = (e: FormEvent) => {
     e.preventDefault();
     const parsedChunk = Number.parseInt(chunkSizeText, 10);
+    const parsedBudget = Number.parseInt(targetBudgetText, 10);
+    const parsedTailTurns = Number.parseInt(verbatimTailText, 10);
     onSaveSettings({
       summarizationMode,
       summarizerTabId,
@@ -1951,7 +1965,13 @@ function SettingsScreenMirror({
       chunkSizeChars: Number.isFinite(parsedChunk)
         ? parsedChunk
         : DEFAULT_COMPRESSION_SETTINGS.chunkSizeChars,
+      targetBudgetChars: Number.isFinite(parsedBudget)
+        ? parsedBudget
+        : DEFAULT_COMPRESSION_SETTINGS.targetBudgetChars,
       autoContinueSameProvider,
+      verbatimTailTurns: Number.isFinite(parsedTailTurns)
+        ? parsedTailTurns
+        : (DEFAULT_COMPRESSION_SETTINGS.verbatimTailTurns ?? 6),
     });
   };
 
@@ -2266,6 +2286,56 @@ function SettingsScreenMirror({
             onChange={(e) => setChunkSizeText(e.target.value)}
             className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-xs tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
           />
+        </div>
+
+        <div>
+          <label
+            htmlFor="settings-target-budget"
+            className="block text-[11px] font-semibold text-slate-700"
+          >
+            Target Handoff Budget (chars)
+          </label>
+          <input
+            id="settings-target-budget"
+            type="number"
+            min={4000}
+            max={60000}
+            step={1000}
+            value={targetBudgetText}
+            onChange={(e) => setTargetBudgetText(e.target.value)}
+            className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-xs tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+          />
+          <p className="mt-1 text-[10px] leading-snug text-slate-500">
+            Adaptive Cline/Roo token budget (4,000–60,000 chars · ~
+            {Math.floor(
+              (Number.parseInt(targetBudgetText, 10) ||
+                DEFAULT_COMPRESSION_SETTINGS.targetBudgetChars) / 3.8
+            )}{' '}
+            tokens) so briefs fit destination quotas without truncation.
+          </p>
+        </div>
+
+        <div>
+          <label
+            htmlFor="settings-verbatim-tail-turns"
+            className="block text-[11px] font-semibold text-slate-700"
+          >
+            Verbatim Tail Window (turns)
+          </label>
+          <input
+            id="settings-verbatim-tail-turns"
+            data-testid="settings-verbatim-tail-turns"
+            type="number"
+            min={2}
+            max={12}
+            step={1}
+            value={verbatimTailText}
+            onChange={(e) => setVerbatimTailText(e.target.value)}
+            className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-xs tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+          />
+          <p className="mt-1 text-[10px] leading-snug text-slate-500">
+            Operit Tier-2 recent turns kept 100% untouched at the bottom (2–12 turns; adapts down automatically if budget is tight).
+          </p>
         </div>
 
         {/* In-App Live scraper_profiles.json Selector Editor */}

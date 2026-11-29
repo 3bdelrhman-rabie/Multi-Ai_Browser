@@ -12,15 +12,24 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.coroutines.resume
 
+data class CookieSwapPlan(
+    val isSameProviderSwap: Boolean,
+    val domainsToClear: List<String>,
+    val domainsToRestore: List<String>,
+    val preservedOAuthDomains: List<String>
+)
+
 /**
- * Isolates cookies and session storage across multi-account profile slots (e.g. Claude #1 vs Claude #2).
+ * Isolates cookies and session storage across multi-account profile slots (e.g. Claude #1 vs Claude #2),
+ * modeled after NativeAlpha's domain-partitioned container isolation.
  *
- * - Cross-provider switches (e.g. ChatGPT -> Gemini -> Claude -> DeepSeek) do NOT clear or call
- *   [CookieManager.removeAllCookies], preserving Google Sign-In (`accounts.google.com`) and all
- *   other provider cookies untouched.
- * - Switching between two different account slots of the SAME provider domain snapshots the
- *   outgoing slot's cookies, performs the cookie swap while awaiting completion via
- *   [suspendCancellableCoroutine], and flushes before loading the target slot URL.
+ * - Cross-provider switches (e.g. ChatGPT -> Gemini -> Claude -> DeepSeek) NEVER clear or call
+ *   [CookieManager.removeAllCookies], preserving shared OAuth sessions (`accounts.google.com`,
+ *   `google.com`, `appleid.apple.com`, `auth0.com`) and all other provider cookies untouched.
+ * - Switching between two different account slots of the SAME provider domain (`#1` <-> `#2`)
+ *   snapshots the outgoing slot's provider cookies, clears/restores ONLY that provider's domain
+ *   cookies while awaiting completion via [suspendCancellableCoroutine], and calls
+ *   [CookieManager.flush] synchronously before the target WebView loads or reloads.
  */
 class SessionIsolationManager(context: Context) {
 
@@ -32,6 +41,7 @@ class SessionIsolationManager(context: Context) {
     private var lastAppliedSlotId: String? = null
     private var dataDirectoryConfigured = false
     private val activeSlotDomainsByTab = linkedMapOf<String, List<String>>()
+    private val lastActiveSlotByProvider = loadProviderOwnerMap()
 
     fun tryConfigureProcessDataDirectorySuffix(suffix: String): Boolean {
         if (dataDirectoryConfigured) return false
@@ -52,9 +62,47 @@ class SessionIsolationManager(context: Context) {
         return "slot_${presetId}_$cleanTab"
     }
 
+    fun getProviderCookieOwner(domains: List<String>): String? {
+        val key = resolveProviderKey(domains) ?: return null
+        return lastActiveSlotByProvider[key]
+    }
+
+    private fun setProviderCookieOwner(domains: List<String>, tabId: String) {
+        val key = resolveProviderKey(domains) ?: return
+        lastActiveSlotByProvider[key] = tabId
+        persistProviderOwnerMap()
+    }
+
+    private fun loadProviderOwnerMap(): LinkedHashMap<String, String> {
+        val result = linkedMapOf<String, String>()
+        val raw = prefs.getString(KEY_PROVIDER_OWNERS, null) ?: return result
+        return try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k)
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    result[k] = v
+                }
+            }
+            result
+        } catch (_: Exception) {
+            result
+        }
+    }
+
+    private fun persistProviderOwnerMap() {
+        val obj = JSONObject()
+        lastActiveSlotByProvider.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit {
+            putString(KEY_PROVIDER_OWNERS, obj.toString())
+        }
+    }
+
     /**
-     * Suspends until any required same-provider cookie snapshot swap completes before a WebView
-     * begins loading the target URL. Never wipes cookies across different provider domains.
+     * Suspends until any required same-provider cookie snapshot swap completes and flushes
+     * [CookieManager] synchronously before a WebView begins loading the target URL.
      */
     suspend fun switchActiveAccountSlotAsync(
         previousTabId: String?,
@@ -69,44 +117,47 @@ class SessionIsolationManager(context: Context) {
             activeSlotDomainsByTab[targetTabId] = targetDomains
         }
 
+        val currentProviderOwner = getProviderCookieOwner(targetDomains)
         if (previousTabId != null && previousTabId != targetTabId && previousDomains.isNotEmpty()) {
             snapshotSlotCookies(previousTabId, previousDomains)
         }
-
-        val isSameProviderSwap = previousTabId != null &&
-            previousTabId != targetTabId &&
-            isSameProviderDomain(previousDomains, targetDomains)
-
-        if (isSameProviderSwap) {
-            val isGoogleAccountSwap = isGoogleProviderDomains(previousDomains) &&
-                isGoogleProviderDomains(targetDomains)
-
-            // Only clear the swapped provider's domains; never wipe google.com / accounts.google.com
-            // unless explicitly switching between two different Google/Gemini account slots.
-            val domainsToClear = if (isGoogleAccountSwap) {
-                targetDomains
-            } else {
-                targetDomains.filterNot { isGoogleAuthDomain(it) }
-            }
-            val domainsToRestore = if (isGoogleAccountSwap) {
-                targetDomains
-            } else {
-                targetDomains.filterNot { isGoogleAuthDomain(it) }
-            }
-            clearDomainCookiesSuspending(domainsToClear)
-            restoreSlotCookiesSuspending(targetTabId, domainsToRestore)
-        } else if (lastAppliedSlotId == null) {
-            restoreSlotCookiesSuspending(targetTabId, targetDomains)
+        if (currentProviderOwner != null &&
+            currentProviderOwner != targetTabId &&
+            currentProviderOwner != previousTabId
+        ) {
+            val ownerDomains = activeSlotDomainsByTab[currentProviderOwner] ?: targetDomains
+            snapshotSlotCookies(currentProviderOwner, ownerDomains)
         }
 
+        val plan = computeCookieSwapPlan(
+            previousTabId = previousTabId,
+            previousDomains = previousDomains,
+            targetTabId = targetTabId,
+            targetDomains = targetDomains,
+            lastSlotIdForTargetProvider = currentProviderOwner
+        )
+
+        if (plan.isSameProviderSwap) {
+            clearDomainCookiesSuspending(plan.domainsToClear)
+            restoreSlotCookiesSuspending(targetTabId, plan.domainsToRestore)
+        } else if (lastAppliedSlotId == null || currentProviderOwner == null) {
+            val coldRestoreDomains = if (isGoogleProviderDomains(targetDomains)) {
+                targetDomains
+            } else {
+                targetDomains.filterNot { isSharedOAuthDomain(it) }
+            }
+            restoreSlotCookiesSuspending(targetTabId, coldRestoreDomains)
+        }
+
+        setProviderCookieOwner(targetDomains, targetTabId)
         lastAppliedSlotId = targetTabId
         cookieManager.flush()
     }
 
     /**
      * Synchronous helper for non-coroutine callers. Only swaps cookies when switching between two
-     * different slots of the SAME provider domain; excludes google.com and accounts.google.com
-     * unless swapping between two Google/Gemini account slots.
+     * different slots of the SAME provider domain; preserves shared OAuth cookies (`accounts.google.com`,
+     * `google.com`, `appleid.apple.com`, `auth0.com`, Microsoft SSO) across normal cross-provider switches.
      */
     fun switchActiveAccountSlot(
         previousTabId: String?,
@@ -114,28 +165,46 @@ class SessionIsolationManager(context: Context) {
         targetTabId: String,
         targetDomains: List<String>
     ) {
+        if (previousTabId != null && previousDomains.isNotEmpty()) {
+            activeSlotDomainsByTab[previousTabId] = previousDomains
+        }
+        if (targetDomains.isNotEmpty()) {
+            activeSlotDomainsByTab[targetTabId] = targetDomains
+        }
+
+        val currentProviderOwner = getProviderCookieOwner(targetDomains)
         if (previousTabId != null && previousTabId != targetTabId && previousDomains.isNotEmpty()) {
             snapshotSlotCookies(previousTabId, previousDomains)
         }
-
-        val isSameProviderSwap = previousTabId != null &&
-            previousTabId != targetTabId &&
-            isSameProviderDomain(previousDomains, targetDomains)
-
-        if (isSameProviderSwap) {
-            val isGoogleAccountSwap = isGoogleProviderDomains(previousDomains) &&
-                isGoogleProviderDomains(targetDomains)
-            val scopedDomains = if (isGoogleAccountSwap) {
-                targetDomains
-            } else {
-                targetDomains.filterNot { isGoogleAuthDomain(it) }
-            }
-            clearDomainCookies(scopedDomains)
-            restoreSlotCookies(targetTabId, scopedDomains)
-        } else if (lastAppliedSlotId == null) {
-            restoreSlotCookies(targetTabId, targetDomains)
+        if (currentProviderOwner != null &&
+            currentProviderOwner != targetTabId &&
+            currentProviderOwner != previousTabId
+        ) {
+            val ownerDomains = activeSlotDomainsByTab[currentProviderOwner] ?: targetDomains
+            snapshotSlotCookies(currentProviderOwner, ownerDomains)
         }
 
+        val plan = computeCookieSwapPlan(
+            previousTabId = previousTabId,
+            previousDomains = previousDomains,
+            targetTabId = targetTabId,
+            targetDomains = targetDomains,
+            lastSlotIdForTargetProvider = currentProviderOwner
+        )
+
+        if (plan.isSameProviderSwap) {
+            clearDomainCookies(plan.domainsToClear)
+            restoreSlotCookies(targetTabId, plan.domainsToRestore)
+        } else if (lastAppliedSlotId == null || currentProviderOwner == null) {
+            val coldRestoreDomains = if (isGoogleProviderDomains(targetDomains)) {
+                targetDomains
+            } else {
+                targetDomains.filterNot { isSharedOAuthDomain(it) }
+            }
+            restoreSlotCookies(targetTabId, coldRestoreDomains)
+        }
+
+        setProviderCookieOwner(targetDomains, targetTabId)
         lastAppliedSlotId = targetTabId
         cookieManager.flush()
     }
@@ -144,16 +213,27 @@ class SessionIsolationManager(context: Context) {
         if (domains.isNotEmpty()) {
             activeSlotDomainsByTab[tabId] = domains
         }
+        val includeSharedGoogle = isGoogleProviderDomains(domains)
+        val scopedDomains = if (includeSharedGoogle) {
+            domains
+        } else {
+            domains.filterNot { isSharedOAuthDomain(it) }
+        }
         val jar = JSONObject()
-        domains.forEach { domain ->
-            val url = normalizeDomainUrl(domain)
-            val rawCookie = cookieManager.getCookie(url).orEmpty()
-            if (rawCookie.isNotBlank()) {
-                jar.put(url, rawCookie)
+        scopedDomains.forEach { domain ->
+            expandSubdomainCookieUrls(domain, includeSharedOAuthSubdomains = includeSharedGoogle).forEach { url ->
+                val rawCookie = runCatching { cookieManager.getCookie(url) }.getOrNull().orEmpty()
+                if (rawCookie.isNotBlank()) {
+                    jar.put(url, rawCookie)
+                }
             }
         }
-        prefs.edit {
-            putString(jarKey(tabId), jar.toString())
+        val serialized = jar.toString()
+        val key = jarKey(tabId)
+        if (prefs.getString(key, null) != serialized) {
+            prefs.edit {
+                putString(key, serialized)
+            }
         }
     }
 
@@ -165,28 +245,36 @@ class SessionIsolationManager(context: Context) {
             return
         }
 
+        val includeSharedGoogle = isGoogleProviderDomains(domains)
         domains.forEach { domain ->
-            val url = normalizeDomainUrl(domain)
-            val cookieHeader = jar.optString(url)
-            if (cookieHeader.isNotBlank()) {
-                parseCookiePairs(cookieHeader).forEach { pair ->
-                    cookieManager.setCookie(url, "$pair; Path=/; Secure")
+            expandSubdomainCookieUrls(domain, includeSharedOAuthSubdomains = includeSharedGoogle).forEach { url ->
+                val cookieHeader = jar.optString(url)
+                if (cookieHeader.isNotBlank()) {
+                    parseCookiePairs(cookieHeader).forEach { pair ->
+                        val (targetUrl, cookieValue) = buildCookieSetTargetAndValue(url, pair)
+                        runCatching { cookieManager.setCookie(targetUrl, cookieValue) }
+                    }
                 }
             }
         }
-        cookieManager.flush()
+        runCatching { cookieManager.flush() }
     }
 
     private suspend fun clearDomainCookiesSuspending(domains: List<String>) {
         val expirations = buildList {
+            val seen = mutableSetOf<String>()
             domains.forEach { domain ->
-                val url = normalizeDomainUrl(domain)
-                val existing = cookieManager.getCookie(url).orEmpty()
-                if (existing.isNotBlank()) {
-                    parseCookiePairs(existing).forEach { pair ->
-                        val name = pair.substringBefore('=').trim()
-                        if (name.isNotEmpty()) {
-                            add(url to "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/")
+                expandSubdomainCookieUrls(domain, includeSharedOAuthSubdomains = false).forEach { url ->
+                    val existing = runCatching { cookieManager.getCookie(url) }.getOrNull().orEmpty()
+                    if (existing.isNotBlank()) {
+                        parseCookiePairs(existing).forEach { pair ->
+                            val name = pair.substringBefore('=').trim()
+                            if (name.isNotEmpty()) {
+                                val (targetUrl, expiredCookie) = buildCookieExpireTargetAndValue(url, name)
+                                if (seen.add("$targetUrl|$expiredCookie")) {
+                                    add(targetUrl to expiredCookie)
+                                }
+                            }
                         }
                     }
                 }
@@ -194,14 +282,20 @@ class SessionIsolationManager(context: Context) {
         }
         expirations.forEach { (url, expiredCookie) ->
             suspendCancellableCoroutine { continuation ->
-                cookieManager.setCookie(url, expiredCookie) {
+                try {
+                    cookieManager.setCookie(url, expiredCookie) {
+                        if (continuation.isActive) {
+                            continuation.resume(Unit)
+                        }
+                    }
+                } catch (_: Exception) {
                     if (continuation.isActive) {
                         continuation.resume(Unit)
                     }
                 }
             }
         }
-        cookieManager.flush()
+        runCatching { cookieManager.flush() }
     }
 
     private suspend fun restoreSlotCookiesSuspending(tabId: String, domains: List<String>) {
@@ -212,13 +306,15 @@ class SessionIsolationManager(context: Context) {
             return
         }
 
+        val includeSharedGoogle = isGoogleProviderDomains(domains)
         val pendingCookies = buildList {
             domains.forEach { domain ->
-                val url = normalizeDomainUrl(domain)
-                val cookieHeader = jar.optString(url)
-                if (cookieHeader.isNotBlank()) {
-                    parseCookiePairs(cookieHeader).forEach { pair ->
-                        add(url to "$pair; Path=/; Secure")
+                expandSubdomainCookieUrls(domain, includeSharedOAuthSubdomains = includeSharedGoogle).forEach { url ->
+                    val cookieHeader = jar.optString(url)
+                    if (cookieHeader.isNotBlank()) {
+                        parseCookiePairs(cookieHeader).forEach { pair ->
+                            add(buildCookieSetTargetAndValue(url, pair))
+                        }
                     }
                 }
             }
@@ -226,64 +322,215 @@ class SessionIsolationManager(context: Context) {
 
         pendingCookies.forEach { (url, cookieValue) ->
             suspendCancellableCoroutine { continuation ->
-                cookieManager.setCookie(url, cookieValue) {
+                try {
+                    cookieManager.setCookie(url, cookieValue) {
+                        if (continuation.isActive) {
+                            continuation.resume(Unit)
+                        }
+                    }
+                } catch (_: Exception) {
                     if (continuation.isActive) {
                         continuation.resume(Unit)
                     }
                 }
             }
         }
-        cookieManager.flush()
+        runCatching { cookieManager.flush() }
+    }
+
+    fun saveSlotWebStorage(tabId: String, origin: String, entriesJson: String) {
+        if (origin.isBlank() || entriesJson.isBlank()) return
+        val existingRaw = prefs.getString(webStorageKey(tabId), null)
+        val storeObj = try {
+            if (existingRaw.isNullOrBlank()) JSONObject() else JSONObject(existingRaw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        storeObj.put(origin.trim().lowercase(), entriesJson)
+        val serialized = storeObj.toString()
+        val key = webStorageKey(tabId)
+        if (existingRaw != serialized) {
+            prefs.edit {
+                putString(key, serialized)
+            }
+        }
+    }
+
+    fun loadSlotWebStorage(tabId: String, origin: String): String? {
+        if (origin.isBlank()) return null
+        val existingRaw = prefs.getString(webStorageKey(tabId), null) ?: return null
+        val storeObj = try {
+            JSONObject(existingRaw)
+        } catch (_: Exception) {
+            return null
+        }
+        return storeObj.optString(origin.trim().lowercase()).takeIf { it.isNotBlank() }
     }
 
     fun clearSlotJar(tabId: String) {
-        activeSlotDomainsByTab.remove(tabId)
-        prefs.edit { remove(jarKey(tabId)) }
+        val cachedDomains = activeSlotDomainsByTab.remove(tabId)
+        val ownerKeysToRemove = lastActiveSlotByProvider.filterValues { it == tabId }.keys.toList()
+        ownerKeysToRemove.forEach { lastActiveSlotByProvider.remove(it) }
+        if (ownerKeysToRemove.isNotEmpty()) {
+            persistProviderOwnerMap()
+            if (!cachedDomains.isNullOrEmpty()) {
+                val scrubDomains = cachedDomains.filterNot { isSharedOAuthDomain(it) }
+                if (scrubDomains.isNotEmpty()) {
+                    runCatching { clearDomainCookies(scrubDomains) }
+                }
+            }
+        }
+        prefs.edit {
+            remove(jarKey(tabId))
+            remove(webStorageKey(tabId))
+        }
     }
 
     private fun clearDomainCookies(domains: List<String>) {
+        val seen = mutableSetOf<String>()
         domains.forEach { domain ->
-            val url = normalizeDomainUrl(domain)
-            val existing = cookieManager.getCookie(url).orEmpty()
-            if (existing.isNotBlank()) {
-                parseCookiePairs(existing).forEach { pair ->
-                    val name = pair.substringBefore('=').trim()
-                    if (name.isNotEmpty()) {
-                        cookieManager.setCookie(
-                            url,
-                            "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/"
-                        )
+            expandSubdomainCookieUrls(domain, includeSharedOAuthSubdomains = false).forEach { url ->
+                val existing = runCatching { cookieManager.getCookie(url) }.getOrNull().orEmpty()
+                if (existing.isNotBlank()) {
+                    parseCookiePairs(existing).forEach { pair ->
+                        val name = pair.substringBefore('=').trim()
+                        if (name.isNotEmpty()) {
+                            val (targetUrl, expiredCookie) = buildCookieExpireTargetAndValue(url, name)
+                            if (seen.add("$targetUrl|$expiredCookie")) {
+                                runCatching { cookieManager.setCookie(targetUrl, expiredCookie) }
+                            }
+                        }
                     }
                 }
             }
         }
-        cookieManager.flush()
+        runCatching { cookieManager.flush() }
     }
 
     private fun jarKey(tabId: String): String = "cookie_jar_$tabId"
+    private fun webStorageKey(tabId: String): String = "web_storage_$tabId"
 
     companion object {
         private const val PREFS_NAME = "multi_ai_slot_cookie_jars"
+        private const val KEY_PROVIDER_OWNERS = "provider_cookie_owners"
+
+        val SHARED_OAUTH_DOMAINS = listOf(
+            "accounts.google.com",
+            "google.com",
+            ".google.com",
+            "appleid.apple.com",
+            "auth0.com",
+            "login.microsoftonline.com"
+        )
 
         fun isGoogleAuthDomain(domain: String): Boolean {
-            val clean = domain.trim().lowercase().removePrefix("https://").removePrefix("http://").substringBefore('/')
+            val clean = cleanHost(domain)
             return clean == "google.com" ||
                 clean == ".google.com" ||
-                clean == "accounts.google.com"
+                clean == "accounts.google.com" ||
+                clean == "myaccount.google.com" ||
+                clean == "oauth.googleusercontent.com" ||
+                clean == "apis.google.com"
+        }
+
+        fun isSharedOAuthDomain(domain: String): Boolean {
+            val clean = cleanHost(domain)
+            return isGoogleAuthDomain(clean) ||
+                clean == "appleid.apple.com" ||
+                clean == ".appleid.apple.com" ||
+                clean == "auth0.com" ||
+                clean == ".auth0.com" ||
+                clean.endsWith(".auth0.com") ||
+                clean == "login.microsoftonline.com" ||
+                clean == "login.live.com"
+        }
+
+        private fun cleanHost(domain: String): String {
+            return domain.trim()
+                .lowercase()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore('/')
+                .substringBefore(':')
+        }
+
+        fun resolveProviderKey(domains: List<String>): String? {
+            val primary = domains.firstOrNull { !isSharedOAuthDomain(it) } ?: return null
+            val host = cleanHost(primary).removePrefix(".")
+            return when {
+                host == "chat.openai.com" || host == "chatgpt.com" || host.endsWith(".chatgpt.com") -> "chatgpt.com"
+                host.contains("gemini.google.com") || host.contains("aistudio.google.com") -> "gemini.google.com"
+                else -> host
+            }
         }
 
         fun isGoogleProviderDomains(domains: List<String>): Boolean {
             return domains.any { domain ->
-                val clean = domain.trim().lowercase()
+                val clean = cleanHost(domain)
                 clean.contains("gemini.google.com") || clean.contains("aistudio.google.com")
             }
         }
 
         fun isSameProviderDomain(previousDomains: List<String>, targetDomains: List<String>): Boolean {
-            val prevPrimary = previousDomains.filterNot { isGoogleAuthDomain(it) }
-            val nextPrimary = targetDomains.filterNot { isGoogleAuthDomain(it) }
+            val prevPrimary = previousDomains.filterNot { isSharedOAuthDomain(it) }
+            val nextPrimary = targetDomains.filterNot { isSharedOAuthDomain(it) }
             if (prevPrimary.isEmpty() || nextPrimary.isEmpty()) return false
-            return nextPrimary.any { d -> prevPrimary.any { it.equals(d, ignoreCase = true) } }
+            return nextPrimary.any { d -> prevPrimary.any { cleanHost(it) == cleanHost(d) } }
+        }
+
+        fun computeCookieSwapPlan(
+            previousTabId: String?,
+            previousDomains: List<String>,
+            targetTabId: String,
+            targetDomains: List<String>,
+            lastSlotIdForTargetProvider: String? = null
+        ): CookieSwapPlan {
+            val effectivePreviousSameProviderTabId = when {
+                !lastSlotIdForTargetProvider.isNullOrBlank() -> lastSlotIdForTargetProvider
+                previousTabId != null && isSameProviderDomain(previousDomains, targetDomains) -> previousTabId
+                else -> null
+            }
+
+            val isSameProviderSwap = effectivePreviousSameProviderTabId != null &&
+                effectivePreviousSameProviderTabId != targetTabId
+
+            if (!isSameProviderSwap) {
+                return CookieSwapPlan(
+                    isSameProviderSwap = false,
+                    domainsToClear = emptyList(),
+                    domainsToRestore = emptyList(),
+                    preservedOAuthDomains = SHARED_OAUTH_DOMAINS
+                )
+            }
+
+            val isGoogleAccountSwap = isGoogleProviderDomains(targetDomains) &&
+                (lastSlotIdForTargetProvider != null || isGoogleProviderDomains(previousDomains))
+
+            val scopedDomains = if (isGoogleAccountSwap) {
+                targetDomains.filterNot { d ->
+                    val h = cleanHost(d)
+                    h == "appleid.apple.com" ||
+                        h == "auth0.com" ||
+                        h.endsWith(".auth0.com") ||
+                        h == "login.microsoftonline.com" ||
+                        h == "login.live.com"
+                }
+            } else {
+                targetDomains.filterNot { isSharedOAuthDomain(it) }
+            }
+
+            val preserved = if (isGoogleAccountSwap) {
+                listOf("appleid.apple.com", "auth0.com", "login.microsoftonline.com")
+            } else {
+                SHARED_OAUTH_DOMAINS
+            }
+
+            return CookieSwapPlan(
+                isSameProviderSwap = true,
+                domainsToClear = scopedDomains,
+                domainsToRestore = scopedDomains,
+                preservedOAuthDomains = preserved
+            )
         }
 
         fun sanitizeDirectorySuffix(raw: String): String {
@@ -306,18 +553,33 @@ class SessionIsolationManager(context: Context) {
                 java.net.URI(homeUrl).host ?: homeUrl
             } catch (_: Exception) {
                 homeUrl
-            }
-            return if (host.contains("google.com", ignoreCase = true)) {
-                listOf(host, "google.com", "accounts.google.com").distinct()
-            } else {
-                listOf(host, "accounts.google.com").distinct()
+            }.lowercase()
+            return when {
+                host.contains("google.com") -> {
+                    listOf(host, "google.com", "accounts.google.com").distinct()
+                }
+                host == "chatgpt.com" || host == "chat.openai.com" -> {
+                    listOf("chatgpt.com", "chat.openai.com", "accounts.google.com").distinct()
+                }
+                else -> {
+                    listOf(host, "accounts.google.com").distinct()
+                }
             }
         }
 
         fun parseCookiePairs(cookieHeader: String): List<String> {
-            return cookieHeader.split(';')
-                .map { it.trim() }
-                .filter { it.contains('=') }
+            val deduped = linkedMapOf<String, String>()
+            cookieHeader.split(';').forEach { segment ->
+                val trimmed = segment.trim()
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0) {
+                    val name = trimmed.substring(0, eqIndex).trim()
+                    if (name.isNotEmpty()) {
+                        deduped[name] = "$name=${trimmed.substring(eqIndex + 1)}"
+                    }
+                }
+            }
+            return deduped.values.toList()
         }
 
         fun serializeCookieMap(map: Map<String, String>): String {
@@ -329,6 +591,111 @@ class SessionIsolationManager(context: Context) {
                 })
             }
             return arr.toString()
+        }
+
+        fun expandSubdomainCookieUrls(
+            domain: String,
+            includeSharedOAuthSubdomains: Boolean = false
+        ): List<String> {
+            val clean = cleanHost(domain).removePrefix(".")
+            if (clean.isBlank()) return emptyList()
+            val primary = normalizeDomainUrl(clean)
+            if (!includeSharedOAuthSubdomains && isSharedOAuthDomain(clean)) {
+                return listOf(primary)
+            }
+            val dotSubdomain = "https://.$clean"
+            return listOf(primary, dotSubdomain).distinct()
+        }
+
+        fun buildCookieSetTargetAndValue(url: String, pair: String): Pair<String, String> {
+            val name = pair.substringBefore('=').trim()
+            val clean = cleanHost(url)
+            val bareHost = clean.removePrefix(".")
+            val strictOriginUrl = "https://$bareHost"
+            if (name.startsWith("__Host-", ignoreCase = false)) {
+                return strictOriginUrl to "$pair; Path=/; Secure"
+            }
+            if (clean.startsWith(".") && bareHost.isNotBlank()) {
+                return strictOriginUrl to "$pair; Domain=.$bareHost; Path=/; Secure"
+            }
+            return url to "$pair; Path=/; Secure"
+        }
+
+        fun buildCookieExpireTargetAndValue(url: String, cookieName: String): Pair<String, String> {
+            val clean = cleanHost(url)
+            val bareHost = clean.removePrefix(".")
+            val strictOriginUrl = "https://$bareHost"
+            if (clean.startsWith(".") && bareHost.isNotBlank() && !cookieName.startsWith("__Host-")) {
+                return strictOriginUrl to "$cookieName=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Domain=.$bareHost; Path=/"
+            }
+            return strictOriginUrl to "$cookieName=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/"
+        }
+
+        fun buildSnapshotWebStorageScript(): String {
+            return """
+                (function() {
+                  try {
+                    function readStorage(store) {
+                      var out = {};
+                      if (!store) return out;
+                      for (var i = 0; i < store.length; i++) {
+                        var k = store.key(i);
+                        if (!k || k.indexOf('__multiai_') === 0) continue;
+                        out[k] = store.getItem(k);
+                      }
+                      return out;
+                    }
+                    return JSON.stringify({
+                      origin: String(window.location.origin || ''),
+                      entries: readStorage(window.localStorage),
+                      sessionEntries: readStorage(window.sessionStorage)
+                    });
+                  } catch (_) {
+                    return JSON.stringify({ origin: '', entries: {}, sessionEntries: {} });
+                  }
+                })();
+            """.trimIndent()
+        }
+
+        fun buildClearWebStorageScript(): String = buildRestoreWebStorageScript("{}")
+
+        fun buildRestoreWebStorageScript(entriesJson: String): String {
+            val safePayload = try {
+                JSONObject(entriesJson).toString()
+            } catch (_: Exception) {
+                "{}"
+            }
+            return """
+                (function() {
+                  try {
+                    var payload = $safePayload;
+                    var isV2 = payload && payload.__multiai_ws_v2 === true;
+                    var localEntries = isV2 ? (payload.entries || {}) : (payload || {});
+                    var sessionEntries = isV2 ? (payload.sessionEntries || {}) : {};
+                    function syncStorage(store, nextMap) {
+                      if (!store) return;
+                      var existingKeys = [];
+                      for (var i = 0; i < store.length; i++) {
+                        var k = store.key(i);
+                        if (k && k.indexOf('__multiai_') !== 0) existingKeys.push(k);
+                      }
+                      for (var j = 0; j < existingKeys.length; j++) {
+                        store.removeItem(existingKeys[j]);
+                      }
+                      Object.keys(nextMap).forEach(function(key) {
+                        if (key && key.indexOf('__multiai_') !== 0) {
+                          store.setItem(key, String(nextMap[key]));
+                        }
+                      });
+                    }
+                    syncStorage(window.localStorage, localEntries);
+                    syncStorage(window.sessionStorage, sessionEntries);
+                    return true;
+                  } catch (_) {
+                    return false;
+                  }
+                })();
+            """.trimIndent()
         }
     }
 }

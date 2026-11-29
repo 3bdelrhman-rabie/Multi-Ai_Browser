@@ -113,6 +113,9 @@ export function TranscriptsPanel({
                       <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
                         Chain: {item.chainId} · Raw: {item.fileName}
                       </p>
+                      <p className="mt-0.5 font-mono text-[11px] font-medium text-slate-700">
+                        Tier: {item.extractionTier === 'session_api' ? 'Session API' : 'Hydrated DOM'}
+                      </p>
                     </button>
 
                     <div className="flex items-center gap-1 shrink-0">
