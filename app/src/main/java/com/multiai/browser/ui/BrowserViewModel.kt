@@ -1689,16 +1689,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             ?: throw IllegalStateException("Selected Web-Tab AI summarizer ($summarizerTabId) was not found.")
 
         onProgress("Summarizing conversation with AI (preparing ${sumTab.customLabel})...")
-        webViewPool.getOrCreateAsync(
-            tabId = sumTab.tabId,
-            preset = sumTab.preset,
-            initialUrl = sumTab.currentUrl,
-            isDesktopMode = sumTab.isDesktopMode,
-            switchCookieIsolation = true,
-            protectedTabId = sourceTab.tabId
-        )
+        webViewPool.setTabBusySummarizing(sumTab.tabId, true)
+        _uiState.update { state ->
+            val current = state.tabs[sumTab.tabId]
+            if (current != null) {
+                state.copy(tabs = state.tabs + (sumTab.tabId to current.copy(isBusySummarizing = true)))
+            } else {
+                state
+            }
+        }
 
         try {
+            webViewPool.getOrCreateAsync(
+                tabId = sumTab.tabId,
+                preset = sumTab.preset,
+                initialUrl = sumTab.currentUrl,
+                isDesktopMode = sumTab.isDesktopMode,
+                switchCookieIsolation = true,
+                protectedTabId = sourceTab.tabId
+            )
+            webViewPool.setTabBusySummarizing(sumTab.tabId, true)
+
             val sumUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumTab.currentUrl
             val sumProfile = scraperConfigRepository.getProfile(
                 providerId = sumTab.preset.id,
@@ -1722,11 +1733,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
 
-            val scrapeScript = CompressionService.buildScrapeLatestAssistantScript(sumProfile)
-            val baselineObj = webViewPool.evaluateJavascriptAsync(sumTab.tabId, scrapeScript)
-                ?.let { parseEvalJsonObject(it) }
-            val baseCount = baselineObj?.optInt("count", 0) ?: 0
-            val baseText = baselineObj?.optString("text").orEmpty()
+            val extractionScript = TranscriptExtractor.buildExtractionScript(sumProfile)
+            val baselineRaw = webViewPool.evaluateJavascriptAsync(sumTab.tabId, extractionScript)
+            val baselineTranscript = withContext(Dispatchers.Default) {
+                TranscriptExtractor.parseEvaluateJavascriptResult(
+                    rawEvalResult = baselineRaw,
+                    providerId = sumTab.preset.id,
+                    providerLabel = sumTab.customLabel,
+                    fallbackUrl = sumUrl,
+                    fallbackTitle = sumTab.title
+                )
+            }
+            val initialTurnCount = baselineTranscript.messages.count {
+                it.role.equals("assistant", ignoreCase = true)
+            }
 
             onProgress("Summarizing conversation with AI (${sumTab.customLabel})...")
             val injectScript = HandoffInjector.buildInjectPromptScript(sumProfile, promptText)
@@ -1750,29 +1770,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 throw IllegalStateException("Could not click Send in ${sumTab.customLabel}.")
             }
 
-            val responseText = withTimeoutOrNull(90_000L) {
-                var stableMatches = 0
-                var lastSeen = ""
+            val streamingScript = CompressionService.buildCheckStreamingScript()
+            val responseText = withTimeoutOrNull(120_000L) {
+                var lastObservedLength = -1
+                var lastLengthChangedAtMs = System.currentTimeMillis()
                 while (true) {
-                    delay(450L)
-                    val pollObj = webViewPool.evaluateJavascriptAsync(sumTab.tabId, scrapeScript)
-                        ?.let { parseEvalJsonObject(it) }
-                    val streaming = pollObj?.optBoolean("streaming", false) == true
-                    val count = pollObj?.optInt("count", 0) ?: 0
-                    val text = pollObj?.optString("text").orEmpty().trim()
-                    val hasNewAnswer = text.isNotBlank() && (count > baseCount || text != baseText)
-                    if (!streaming && hasNewAnswer) {
-                        if (text == lastSeen) {
-                            stableMatches += 1
-                        } else {
-                            lastSeen = text
-                            stableMatches = 1
-                        }
-                        if (stableMatches >= 2) {
-                            return@withTimeoutOrNull text
-                        }
-                    } else {
-                        stableMatches = 0
+                    delay(1_000L)
+                    val streamingEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, streamingScript)
+                    val isStreaming = streamingEval?.let {
+                        parseEvalJsonObject(it)?.optBoolean("streaming", false)
+                    } == true
+
+                    val turnEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, extractionScript)
+                    val extractedTranscript = withContext(Dispatchers.Default) {
+                        TranscriptExtractor.parseEvaluateJavascriptResult(
+                            rawEvalResult = turnEval,
+                            providerId = sumTab.preset.id,
+                            providerLabel = sumTab.customLabel,
+                            fallbackUrl = sumUrl,
+                            fallbackTitle = sumTab.title
+                        )
+                    }
+                    val assistantTurns = extractedTranscript.messages.filter {
+                        it.role.equals("assistant", ignoreCase = true)
+                    }
+                    val latestTurnText = CompressionService.extractFinalTurnFromTranscript(extractedTranscript)
+                    val evaluation = CompressionService.evaluateWebTabResponseCompletion(
+                        initialTurnCount = initialTurnCount,
+                        currentTurnCount = assistantTurns.size,
+                        latestAssistantText = latestTurnText,
+                        isStreaming = isStreaming,
+                        lastObservedLength = lastObservedLength,
+                        lastLengthChangedAtMs = lastLengthChangedAtMs,
+                        nowMs = System.currentTimeMillis()
+                    )
+                    lastObservedLength = evaluation.nextLastLength
+                    lastLengthChangedAtMs = evaluation.nextLastChangedAtMs
+                    if (evaluation.shouldReturnNow && !evaluation.extractedReply.isNullOrBlank()) {
+                        return@withTimeoutOrNull evaluation.extractedReply
                     }
                 }
                 @Suppress("UNREACHABLE_CODE")
@@ -1783,6 +1818,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             responseText
         } finally {
+            webViewPool.setTabBusySummarizing(sumTab.tabId, false)
+            _uiState.update { state ->
+                val current = state.tabs[sumTab.tabId]
+                if (current != null) {
+                    state.copy(tabs = state.tabs + (sumTab.tabId to current.copy(isBusySummarizing = false)))
+                } else {
+                    state
+                }
+            }
             // Preserve the active source tab's CookieManager session & pool visibility
             webViewPool.getOrCreateAsync(
                 tabId = sourceTab.tabId,
@@ -1792,6 +1836,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 switchCookieIsolation = true,
                 protectedTabId = sourceTab.tabId
             )
+            webViewPool.syncTabVisibilityAndLifecycle(_uiState.value.activeTabId)
         }
     }
 

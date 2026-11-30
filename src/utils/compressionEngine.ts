@@ -628,6 +628,60 @@ export function buildWebTabSummarizerPrompt(params: {
   ].join('\n');
 }
 
+export const WEB_TAB_STOP_STREAMING_SELECTOR =
+  'button[data-testid="stop-button"], button[aria-label*="Stop"], [data-is-streaming="true"]';
+
+export interface WebTabPollEvaluation {
+  shouldReturnNow: boolean;
+  nextLastLength: number;
+  nextLastChangedAtMs: number;
+  extractedReply: string | null;
+}
+
+export function evaluateWebTabResponseCompletion(params: {
+  initialTurnCount: number;
+  currentTurnCount: number;
+  latestAssistantText: string;
+  isStreaming: boolean;
+  lastObservedLength: number;
+  lastLengthChangedAtMs: number;
+  nowMs: number;
+  minReplyChars?: number;
+  stabilityWindowMs?: number;
+}): WebTabPollEvaluation {
+  const {
+    initialTurnCount,
+    currentTurnCount,
+    latestAssistantText,
+    isStreaming,
+    lastObservedLength,
+    lastLengthChangedAtMs,
+    nowMs,
+    minReplyChars = 120,
+    stabilityWindowMs = 2_500,
+  } = params;
+  const trimmed = latestAssistantText.trim();
+  const currentLength = trimmed.length;
+  if (currentTurnCount <= initialTurnCount || currentLength <= minReplyChars) {
+    return {
+      shouldReturnNow: false,
+      nextLastLength: -1,
+      nextLastChangedAtMs: nowMs,
+      extractedReply: null,
+    };
+  }
+  const updatedChangedAtMs =
+    currentLength !== lastObservedLength ? nowMs : lastLengthChangedAtMs;
+  const stableForMs = Math.max(0, nowMs - updatedChangedAtMs);
+  const completed = !isStreaming || stableForMs >= stabilityWindowMs;
+  return {
+    shouldReturnNow: completed,
+    nextLastLength: currentLength,
+    nextLastChangedAtMs: updatedChangedAtMs,
+    extractedReply: completed ? trimmed : null,
+  };
+}
+
 const CONTEXT_OVERFLOW_REGEX =
   /(context[_\s-]?length|maximum context|too many tokens|prompt is too long|exceeds the maximum|payload too large|request entity too large|token limit)/i;
 const MAX_COMPLETION_TOKENS_HINT_REGEX =

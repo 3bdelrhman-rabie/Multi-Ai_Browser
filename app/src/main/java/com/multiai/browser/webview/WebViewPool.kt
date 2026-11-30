@@ -103,6 +103,7 @@ class WebViewPool(
     private val activePopups = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
     private val closedPopups = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
     private val blockedHostsByTab = ConcurrentHashMap<String, MutableSet<String>>()
+    private val busySummarizingTabIds = ConcurrentHashMap.newKeySet<String>()
     val sessionIsolationManager = SessionIsolationManager(appContext)
     private var activeSlotId: String? = null
     private var darkModeEnabled: Boolean = true
@@ -206,16 +207,53 @@ class WebViewPool(
         return created
     }
 
+    fun setTabBusySummarizing(tabId: String, busy: Boolean) {
+        if (busy) {
+            busySummarizingTabIds.add(tabId)
+            val webView = instances[tabId] ?: return
+            val resumeAction = Runnable {
+                if (!destroyedTabIds.contains(tabId) && instances[tabId] === webView) {
+                    pausedTabIds.remove(tabId)
+                    runCatching {
+                        webView.resumeTimers()
+                        webView.onResume()
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        runCatching {
+                            webView.setRendererPriorityPolicy(
+                                WebView.RENDERER_PRIORITY_IMPORTANT,
+                                true
+                            )
+                        }
+                    }
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                resumeAction.run()
+            } else {
+                webView.post(resumeAction)
+            }
+        } else {
+            busySummarizingTabIds.remove(tabId)
+            syncTabVisibilityAndLifecycle(activeSlotId ?: tabId)
+        }
+    }
+
+    fun isTabBusySummarizing(tabId: String): Boolean = busySummarizingTabIds.contains(tabId)
+
     /**
      * Hermit / NativeAlpha lifecycle pattern:
      * Pauses background WebViews retained inside the 2-slot LRU pool via per-instance [WebView.onPause]
      * (without calling process-global pauseTimers), stopping idle CPU/battery drain while keeping
      * the live DOM & scroll position intact with zero page reload on return via [WebView.onResume].
+     * Tabs marked busy summarizing remain active (`onResume()`) so background AI streaming never freezes.
      */
     fun syncTabVisibilityAndLifecycle(activeTabId: String) {
         instances.forEach { (tabId, webView) ->
-            if (tabId == activeTabId) {
-                if (pausedTabIds.remove(tabId)) {
+            if (shouldKeepWebViewActive(tabId, activeTabId, busySummarizingTabIds)) {
+                val wasPaused = pausedTabIds.remove(tabId)
+                if (wasPaused || busySummarizingTabIds.contains(tabId)) {
+                    webView.resumeTimers()
                     webView.onResume()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -249,7 +287,7 @@ class WebViewPool(
 
     fun evictBackgroundTabsOnLowMemory() {
         val keepId = activeSlotId
-        val victims = lruOrder.filter { it != keepId }
+        val victims = lruOrder.filter { it != keepId && !busySummarizingTabIds.contains(it) }
         victims.forEach { victimId ->
             val victimView = instances.remove(victimId)
             lruOrder.remove(victimId)
@@ -283,7 +321,9 @@ class WebViewPool(
         val cap = maxActiveWebViews.coerceAtLeast(1)
         while (instances.size >= cap) {
             val victimId = lruOrder.firstOrNull { id ->
-                id != incomingTabId && id != protectedTabId
+                id != incomingTabId && id != protectedTabId && !busySummarizingTabIds.contains(id)
+            } ?: lruOrder.firstOrNull { id ->
+                id != incomingTabId && !busySummarizingTabIds.contains(id)
             } ?: lruOrder.firstOrNull { it != incomingTabId } ?: break
 
             val victimView = instances.remove(victimId)
@@ -316,6 +356,7 @@ class WebViewPool(
     private fun teardownWebView(tabId: String, webView: WebView) {
         destroyedTabIds.add(tabId)
         pausedTabIds.remove(tabId)
+        busySummarizingTabIds.remove(tabId)
         pendingWebStorageRestoreTabs.remove(tabId)
         webView.removeJavascriptInterface(QuotaDetectorBridge.BRIDGE_NAME)
         webView.removeJavascriptInterface(BLOB_BRIDGE_NAME)
@@ -575,6 +616,7 @@ class WebViewPool(
         if (activeSlotId == tabId) {
             activeSlotId = null
         }
+        busySummarizingTabIds.remove(tabId)
         sessionIsolationManager.clearSlotJar(tabId)
         blockedHostsByTab.remove(tabId)
         tabPresets.remove(tabId)
@@ -613,7 +655,7 @@ class WebViewPool(
                     continuation.resumeWith(Result.success(null))
                     return@post
                 }
-                if (tabId == activeSlotId && pausedTabIds.remove(tabId)) {
+                if ((tabId == activeSlotId || busySummarizingTabIds.contains(tabId)) && pausedTabIds.remove(tabId)) {
                     runCatching {
                         webView.resumeTimers()
                         webView.onResume()
@@ -645,7 +687,7 @@ class WebViewPool(
         instances.forEach { (tabId, webView) ->
             webView.resumeTimers()
             applyDarkModeSettings(webView, darkModeEnabled)
-            if (activeId == null || tabId == activeId) {
+            if (activeId == null || shouldKeepWebViewActive(tabId, activeId, busySummarizingTabIds)) {
                 pausedTabIds.remove(tabId)
                 webView.onResume()
             } else {
@@ -665,12 +707,15 @@ class WebViewPool(
         }
         runCatching { CookieManager.getInstance().flush() }
         instances.forEach { (tabId, webView) ->
-            pausedTabIds.add(tabId)
-            pauseWebViewWithMedia(webView)
+            if (!busySummarizingTabIds.contains(tabId)) {
+                pausedTabIds.add(tabId)
+                pauseWebViewWithMedia(webView)
+            }
         }
     }
 
     fun destroyAll() {
+        busySummarizingTabIds.clear()
         onHostPause()
         activePopups.toList().forEach { popup ->
             closedPopups.add(popup)
@@ -1820,5 +1865,11 @@ class WebViewPool(
               }
             })();
         """.trimIndent()
+
+        fun shouldKeepWebViewActive(
+            tabId: String,
+            activeTabId: String?,
+            busySummarizingTabIds: Set<String>
+        ): Boolean = tabId == activeTabId || busySummarizingTabIds.contains(tabId)
     }
 }

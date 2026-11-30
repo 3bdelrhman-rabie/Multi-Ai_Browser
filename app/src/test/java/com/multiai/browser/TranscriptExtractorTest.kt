@@ -666,8 +666,7 @@ class TranscriptExtractorTest {
             codeBlockSelector = "pre code",
             stripSelectors = listOf(".cdk-visually-hidden", ".query-label"),
             inputSelectors = listOf("rich-textarea div[contenteditable='true']"),
-            fileInputSelector = "input[type='file']",
-            quotaTriggers = QuotaTriggerConfig()
+            fileInputSelector = "input[type='file']"
         )
         val extractionScript = TranscriptExtractor.buildExtractionScript(profile)
         assertTrue(extractionScript.contains("gemini said"))

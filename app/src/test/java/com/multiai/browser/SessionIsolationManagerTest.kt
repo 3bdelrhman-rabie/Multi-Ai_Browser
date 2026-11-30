@@ -273,4 +273,29 @@ class SessionIsolationManagerTest {
             )
         )
     }
+
+    @Test
+    fun busySummarizingTabStaysActiveAndIsNeverPausedByLifecycleSync() {
+        assertTrue(
+            WebViewPool.shouldKeepWebViewActive(
+                tabId = "claude-1",
+                activeTabId = "claude-1",
+                busySummarizingTabIds = emptySet()
+            )
+        )
+        assertFalse(
+            WebViewPool.shouldKeepWebViewActive(
+                tabId = "chatgpt-1",
+                activeTabId = "claude-1",
+                busySummarizingTabIds = emptySet()
+            )
+        )
+        assertTrue(
+            WebViewPool.shouldKeepWebViewActive(
+                tabId = "chatgpt-1",
+                activeTabId = "claude-1",
+                busySummarizingTabIds = setOf("chatgpt-1")
+            )
+        )
+    }
 }

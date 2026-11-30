@@ -156,6 +156,7 @@ data class TabUiState(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isInitialized: Boolean = false,
+    val isBusySummarizing: Boolean = false,
     val isDesktopMode: Boolean = false,
     val cookiePartitionKey: String = "slot_${preset.id}_$tabId",
     val activeChainId: String? = null,

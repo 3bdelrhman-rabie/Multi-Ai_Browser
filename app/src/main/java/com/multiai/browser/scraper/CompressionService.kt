@@ -1068,8 +1068,48 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             """.trimIndent()
         }
 
+        data class WebTabPollEvaluation(
+            val shouldReturnNow: Boolean,
+            val nextLastLength: Int,
+            val nextLastChangedAtMs: Long,
+            val extractedReply: String? = null
+        )
+
+        fun evaluateWebTabResponseCompletion(
+            initialTurnCount: Int,
+            currentTurnCount: Int,
+            latestAssistantText: String,
+            isStreaming: Boolean,
+            lastObservedLength: Int,
+            lastLengthChangedAtMs: Long,
+            nowMs: Long,
+            minReplyChars: Int = 120,
+            stabilityWindowMs: Long = 2_500L
+        ): WebTabPollEvaluation {
+            val trimmed = latestAssistantText.trim()
+            val currentLength = trimmed.length
+            if (currentTurnCount <= initialTurnCount || currentLength <= minReplyChars) {
+                return WebTabPollEvaluation(
+                    shouldReturnNow = false,
+                    nextLastLength = -1,
+                    nextLastChangedAtMs = nowMs
+                )
+            }
+            val updatedChangedAtMs = if (currentLength != lastObservedLength) nowMs else lastLengthChangedAtMs
+            val stableForMs = (nowMs - updatedChangedAtMs).coerceAtLeast(0L)
+            val completed = !isStreaming || stableForMs >= stabilityWindowMs
+            return WebTabPollEvaluation(
+                shouldReturnNow = completed,
+                nextLastLength = currentLength,
+                nextLastChangedAtMs = updatedChangedAtMs,
+                extractedReply = if (completed) trimmed else null
+            )
+        }
+
         fun extractFinalTurnFromTranscript(transcript: ExtractedTranscript): String {
-            val lastMessage = transcript.messages.lastOrNull() ?: return ""
+            val lastMessage = transcript.messages.lastOrNull {
+                it.role.equals("assistant", ignoreCase = true)
+            } ?: transcript.messages.lastOrNull() ?: return ""
             return lastMessage.segments.joinToString("\n\n") { segment ->
                 if (segment.type == "code") {
                     wrapWithSafeCodeFence(segment.language, segment.content)
@@ -1082,10 +1122,19 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
         fun buildCheckStreamingScript(): String {
             return """
                 (function() {
-                  var streaming = Boolean(
-                    document.querySelector("[data-is-streaming='true'], button[aria-label*='Stop' i], [data-testid='stop-button']")
-                  );
-                  return JSON.stringify({ streaming: streaming });
+                  var streamingNode = document.querySelector("[data-is-streaming='true']");
+                  var stopButtons = document.querySelectorAll("button[data-testid='stop-button'], button[aria-label*='Stop' i]");
+                  var hasActiveStopButton = false;
+                  for (var i = 0; i < stopButtons.length; i++) {
+                    var btn = stopButtons[i];
+                    if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+                    if (btn.hasAttribute('hidden') || btn.hasAttribute('inert') || btn.getAttribute('aria-hidden') === 'true') continue;
+                    var style = (typeof window.getComputedStyle === 'function') ? window.getComputedStyle(btn) : null;
+                    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+                    hasActiveStopButton = true;
+                    break;
+                  }
+                  return JSON.stringify({ streaming: Boolean(streamingNode || hasActiveStopButton) });
                 })();
             """.trimIndent()
         }
@@ -1094,14 +1143,28 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             val assistantSel = JSONObject.quote(profile.assistantMessageSelector)
             return """
                 (function() {
-                  var nodes = document.querySelectorAll($assistantSel);
-                  if (!nodes || nodes.length === 0) return JSON.stringify({ text: "" });
+                  var rawNodes = Array.prototype.slice.call(document.querySelectorAll($assistantSel));
+                  var nodes = rawNodes.filter(function(el) {
+                    return !rawNodes.some(function(other) { return other !== el && other.contains(el); });
+                  });
+                  if (!nodes || nodes.length === 0) return JSON.stringify({ text: "", streaming: false, count: 0 });
                   var last = nodes[nodes.length - 1];
-                  var streaming = last.getAttribute('data-is-streaming') === 'true' ||
-                    Boolean(document.querySelector("button[aria-label*='Stop' i], [data-testid='stop-button']"));
+                  var streamingNode = last.getAttribute('data-is-streaming') === 'true' ||
+                    Boolean(document.querySelector("[data-is-streaming='true']"));
+                  var stopButtons = document.querySelectorAll("button[data-testid='stop-button'], button[aria-label*='Stop' i]");
+                  var hasActiveStopButton = false;
+                  for (var i = 0; i < stopButtons.length; i++) {
+                    var btn = stopButtons[i];
+                    if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+                    if (btn.hasAttribute('hidden') || btn.hasAttribute('inert') || btn.getAttribute('aria-hidden') === 'true') continue;
+                    var style = (typeof window.getComputedStyle === 'function') ? window.getComputedStyle(btn) : null;
+                    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+                    hasActiveStopButton = true;
+                    break;
+                  }
                   return JSON.stringify({
                     text: (last.innerText || last.textContent || "").trim(),
-                    streaming: streaming,
+                    streaming: Boolean(streamingNode || hasActiveStopButton),
                     count: nodes.length
                   });
                 })();

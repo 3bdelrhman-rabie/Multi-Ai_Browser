@@ -52,7 +52,9 @@ import {
   selectBrowserTab,
   sendTabMessage,
   serializeBrowserSession,
+  setTabBusySummarizing,
   setTabConnectionError,
+  shouldKeepWebViewActive,
   startFreshChatTab,
   switchTopicWorkspace,
   syncActiveTopicOnTransfer,
@@ -98,6 +100,7 @@ import {
   buildWebTabSummarizerPrompt,
   compressTranscriptWithSettings,
   estimateTokenCount,
+  evaluateWebTabResponseCompletion,
   hasFiveSectionHeadings,
   isLoopbackUrl,
   sanitizeCompressionSettings,
@@ -5064,3 +5067,134 @@ test('Pillar 3 & 4: SingleFile IntersectionObserver hook, Gemini English/Arabic 
   const extractorTestKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
   assert.ok(extractorTestKt.includes('singleFileIntersectionHookGeminiHeadingsAndEscapedShareRouteStaySynced'));
 });
+
+test('Web-Tab AI summarizer keeps background WebView active, polls 1000ms with 2.5s stability, and removes QuotaTriggerConfig', () => {
+  let state = createInitialBrowserState();
+  state = selectBrowserTab(state, 'claude-1');
+  state = setTabBusySummarizing(state, 'chatgpt-1', true);
+  state = touchLruPoolForBackgroundTab(state, 'chatgpt-1', 'claude-1');
+
+  assert.equal(state.tabs['chatgpt-1'].isBusySummarizing, true);
+  assert.equal(state.tabs['chatgpt-1'].isPaused, false);
+  assert.equal(shouldKeepWebViewActive('chatgpt-1', 'claude-1', ['chatgpt-1']), true);
+
+  // Even activating a 3rd tab must not evict the busy summarizer tab
+  state = touchLruPoolForBackgroundTab(state, 'gemini-1', 'claude-1');
+  assert.equal(state.tabs['chatgpt-1'].isInitialized, true);
+  assert.equal(state.tabs['chatgpt-1'].isPaused, false);
+
+  state = setTabBusySummarizing(state, 'chatgpt-1', false);
+  assert.equal(state.tabs['chatgpt-1'].isBusySummarizing, false);
+  assert.equal(state.tabs['chatgpt-1'].isPaused, true);
+
+  const sampleBrief = [
+    '## 1. Core Objective & Current Goal',
+    'Keep Web-Tab AI polling alive.',
+    '## 2. Locked Decisions & Constraints',
+    'Never call onPause on busy summarizer.',
+    '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+    '`WebViewPool.kt`, `BrowserViewModel.kt`, `CompressionService.kt`',
+    '## 4. Unresolved Bugs / Edge Cases',
+    'None.',
+    '## 5. Immediate Next Action',
+    'Run unit tests and APK build.',
+  ].join('\n');
+
+  const noNewTurn = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 1,
+    latestAssistantText: sampleBrief,
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 0,
+    nowMs: 1_000,
+  });
+  assert.equal(noNewTurn.shouldReturnNow, false);
+
+  const tooShort = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: 'Thinking...',
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 0,
+    nowMs: 1_000,
+  });
+  assert.equal(tooShort.shouldReturnNow, false);
+
+  const stillStreaming = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: sampleBrief,
+    isStreaming: true,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 1_000,
+    nowMs: 2_000,
+  });
+  assert.equal(stillStreaming.shouldReturnNow, false);
+
+  const stableStreaming = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: sampleBrief,
+    isStreaming: true,
+    lastObservedLength: stillStreaming.nextLastLength,
+    lastLengthChangedAtMs: stillStreaming.nextLastChangedAtMs,
+    nowMs: 4_500,
+  });
+  assert.equal(stableStreaming.shouldReturnNow, true);
+  assert.equal(stableStreaming.extractedReply, sampleBrief);
+
+  const doneNoStopBtn = evaluateWebTabResponseCompletion({
+    initialTurnCount: 1,
+    currentTurnCount: 2,
+    latestAssistantText: sampleBrief,
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 5_000,
+    nowMs: 6_000,
+  });
+  assert.equal(doneNoStopBtn.shouldReturnNow, true);
+  assert.equal(doneNoStopBtn.extractedReply, sampleBrief);
+
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const aiTabKt = readApp('app/src/main/java/com/multiai/browser/model/AiTab.kt');
+  const poolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  const svcKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  const extractorTestKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+  const isoTestKt = readApp('app/src/test/java/com/multiai/browser/SessionIsolationManagerTest.kt');
+
+  assert.ok(aiTabKt.includes('val isBusySummarizing: Boolean = false'));
+  assert.ok(poolKt.includes('busySummarizingTabIds'));
+  assert.ok(poolKt.includes('fun setTabBusySummarizing('));
+  assert.ok(poolKt.includes('fun shouldKeepWebViewActive('));
+  assert.ok(vmKt.includes('webViewPool.setTabBusySummarizing(sumTab.tabId, true)'));
+  assert.ok(vmKt.includes('webViewPool.setTabBusySummarizing(sumTab.tabId, false)'));
+  assert.ok(vmKt.includes('delay(1_000L)'));
+  assert.ok(vmKt.includes('TranscriptExtractor.buildExtractionScript(sumProfile)'));
+  assert.ok(vmKt.includes('CompressionService.evaluateWebTabResponseCompletion('));
+  assert.ok(vmKt.includes('CompressionService.extractFinalTurnFromTranscript('));
+  assert.ok(svcKt.includes('fun evaluateWebTabResponseCompletion('));
+  assert.ok(svcKt.includes('stabilityWindowMs: Long = 2_500L'));
+  assert.equal(extractorTestKt.includes('QuotaTriggerConfig'), false);
+  assert.ok(compTestKt.includes('webTabResponseCompletionDetectsStopButtonGoneAnd2500msStabilityAndPrefersAssistantTurn'));
+  assert.ok(isoTestKt.includes('busySummarizingTabStaysActiveAndIsNeverPausedByLifecycleSync'));
+
+  // Preserve CI/Gradle guardrails
+  const appGradle = readApp('app/build.gradle.kts');
+  const libsToml = readApp('gradle/libs.versions.toml');
+  const wrapperProps = readApp('gradle/wrapper/gradle-wrapper.properties');
+  const browserScreenKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt');
+  const browserBarsKt = readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt');
+  const settingsScreenKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
+  assert.ok(libsToml.includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.ok(wrapperProps.includes('gradle-8.9-bin.zip'));
+  assert.ok(appGradle.includes('isReturnDefaultValues = true'));
+  assert.ok(browserScreenKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(browserBarsKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(settingsScreenKt.includes('ExperimentalMaterial3Api::class'));
+});
+

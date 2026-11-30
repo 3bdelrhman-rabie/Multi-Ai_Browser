@@ -179,6 +179,7 @@ export interface TabSession {
   pendingChainContinuation: boolean;
   isInitialized: boolean;
   isPaused: boolean;
+  isBusySummarizing: boolean;
   mountCount: number;
   reloadCount: number;
   history: string[];
@@ -655,6 +656,7 @@ export function createTabSession(
     pendingChainContinuation: false,
     isInitialized: initialized,
     isPaused: false,
+    isBusySummarizing: false,
     mountCount: initialized ? 1 : 0,
     reloadCount: 0,
     history: [preset.homeUrl],
@@ -745,11 +747,11 @@ function applyLruActivation(
     nextTabs[targetTabId] = {
       ...target,
       isInitialized: true,
-      isPaused: Boolean(protectedTabId && protectedTabId !== targetTabId),
+      isPaused: Boolean(protectedTabId && protectedTabId !== targetTabId && !target.isBusySummarizing),
       mountCount: target.mountCount + 1,
       restorableDraftText: recoveredDraft ?? target.restorableDraftText ?? null,
     };
-  } else if (!protectedTabId || protectedTabId === targetTabId) {
+  } else if (!protectedTabId || protectedTabId === targetTabId || target.isBusySummarizing) {
     nextTabs[targetTabId] = {
       ...target,
       isPaused: false,
@@ -764,7 +766,7 @@ function applyLruActivation(
 
   while (nextLru.length > MAX_ACTIVE_WEBVIEWS) {
     const victimIdx = nextLru.findIndex(
-      (id) => id !== targetTabId && id !== protectedTabId
+      (id) => id !== targetTabId && id !== protectedTabId && !nextTabs[id]?.isBusySummarizing
     );
     const removeIdx = victimIdx >= 0 ? victimIdx : 0;
     const victimId = nextLru.splice(removeIdx, 1)[0];
@@ -788,12 +790,43 @@ function applyLruActivation(
     if (slot && slot.isInitialized) {
       nextTabs[activeId] = {
         ...slot,
-        isPaused: activeId !== foregroundTabId,
+        isPaused: activeId !== foregroundTabId && !slot.isBusySummarizing,
       };
     }
   }
 
   return { nextTabs, nextLru, evictedCount, evictedNotice };
+}
+
+export function shouldKeepWebViewActive(
+  tabId: string,
+  activeTabId: string | null,
+  busySummarizingTabIds: ReadonlySet<string> | readonly string[]
+): boolean {
+  if (tabId === activeTabId) return true;
+  return Array.isArray(busySummarizingTabIds)
+    ? busySummarizingTabIds.includes(tabId)
+    : (busySummarizingTabIds as ReadonlySet<string>).has(tabId);
+}
+
+export function setTabBusySummarizing(
+  state: BrowserState,
+  tabId: string,
+  busy: boolean
+): BrowserState {
+  const target = state.tabs[tabId];
+  if (!target) return state;
+  return {
+    ...state,
+    tabs: {
+      ...state.tabs,
+      [tabId]: {
+        ...target,
+        isBusySummarizing: busy,
+        isPaused: busy ? false : tabId !== state.activeTabId && target.isInitialized,
+      },
+    },
+  };
 }
 
 export function touchLruPoolForBackgroundTab(
@@ -848,6 +881,7 @@ export function parsePersistedBrowserSession(rawJson: string): BrowserState | nu
         presetId: preset.id,
         isInitialized: tabId === parsed.activeTabId,
         isPaused: false,
+        isBusySummarizing: false,
         mountCount: tabId === parsed.activeTabId ? 1 : 0,
         reloadCount: 0,
         history:

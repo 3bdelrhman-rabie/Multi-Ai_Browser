@@ -106,7 +106,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'WebViewPool.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: '2-slot LRU WebView pool with onPageStarted SINGLEFILE IntersectionObserver hook injection, X-Requested-With suppression, HTTPS upgrade, cleartext/tracker blocking, fail-closed SSL, saveFormData=false, Draft Guardian, and RFC 5987 downloads.',
+    summary: '2-slot LRU WebView pool keeping busy summarizer WebViews resumed (isBusySummarizing / shouldKeepWebViewActive), plus IntersectionObserver hooks, X-Requested-With suppression, HTTPS upgrade, tracker blocking, fail-closed SSL, Draft Guardian, and RFC 5987 downloads.',
     content: webViewPoolKt,
   },
   {
@@ -154,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strict real-AI summarization compiler (Cookie-Safe Web-Tab AI delegate & External API via CookieJar.NO_COOKIES) with zero local/regex fallback, explicit errors, Test Connection probe, split-only 413 retry, and normalizeConversationChainKey.',
+    summary: 'Strict real-AI summarization compiler (Cookie-Safe Web-Tab AI delegate & External API via CookieJar.NO_COOKIES) with zero local/regex fallback, evaluateWebTabResponseCompletion (stop-button + 2.5s stability), Test Connection probe, split-only 413 retry, and normalizeConversationChainKey.',
     content: compressionServiceKt,
   },
   {
@@ -170,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization (loading + SummarizationErrorState), cross-chat chain isolation (activeChainSourceKey), offscreen Web-Tab summarizer routing, same-provider rotation, Saved Briefs archive, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization, active Web-Tab AI polling (isBusySummarizing + initialTurnCount + 1000ms TranscriptExtractor reader), cross-chat chain isolation, same-provider rotation, Saved Briefs archive, and SAF exports.',
     content: browserViewModelKt,
   },
   {
@@ -178,7 +178,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'AiTab.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'AiPreset, TopicWorkspaceUiState, TabUiState (activeChainSourceKey, pendingChainContinuation, liveContextCharCount, cooldownUntilEpochMs), SummarizationErrorState, Saved Briefs archive UI state, and HandoffReadyEvent.',
+    summary: 'AiPreset, TopicWorkspaceUiState, TabUiState (isBusySummarizing, activeChainSourceKey, pendingChainContinuation, liveContextCharCount, cooldownUntilEpochMs), SummarizationErrorState, Saved Briefs archive UI state, and HandoffReadyEvent.',
     content: aiTabKt,
   },
   {

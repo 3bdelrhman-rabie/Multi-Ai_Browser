@@ -3,7 +3,10 @@ package com.multiai.browser
 import com.multiai.browser.data.settings.CompressionSettings
 import com.multiai.browser.data.settings.SummarizationMode
 import com.multiai.browser.scraper.CompressionService
+import com.multiai.browser.scraper.ExtractedMessage
+import com.multiai.browser.scraper.ExtractedTranscript
 import com.multiai.browser.scraper.ScraperProfile
+import com.multiai.browser.scraper.TranscriptSegment
 import com.multiai.browser.scraper.WebTabSummarizerDelegate
 import kotlinx.coroutines.runBlocking
 import okhttp3.CookieJar
@@ -309,5 +312,112 @@ class CompressionServiceTest {
         )
         assertTrue(dynamicFence.startsWith("````markdown"))
         assertTrue(dynamicFence.endsWith("\n````"))
+    }
+
+    @Test
+    fun webTabResponseCompletionDetectsStopButtonGoneAnd2500msStabilityAndPrefersAssistantTurn() {
+        val sampleReply = """
+            ## 1. Core Objective & Current Goal
+            Fix Web-Tab AI polling timeout.
+            ## 2. Locked Decisions & Constraints
+            Keep summarizer tab active.
+            ## 3. Exact Technical State (Code, File Paths, Variables, APIs)
+            `WebViewPool.kt`, `BrowserViewModel.kt`, `CompressionService.kt`
+            ## 4. Unresolved Bugs / Edge Cases
+            None remaining.
+            ## 5. Immediate Next Action
+            Verify on Android device.
+        """.trimIndent()
+
+        // Does not complete before new assistant turn appears or when <= 120 chars
+        val sameTurn = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 1,
+            latestAssistantText = sampleReply,
+            isStreaming = false,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 1_000L,
+            nowMs = 2_000L
+        )
+        assertFalse(sameTurn.shouldReturnNow)
+
+        val tooShort = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 2,
+            latestAssistantText = "Thinking...",
+            isStreaming = false,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 1_000L,
+            nowMs = 2_000L
+        )
+        assertFalse(tooShort.shouldReturnNow)
+
+        // While streaming, does not return until length stays identical for 2,500ms
+        val streamingGrowing = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 2,
+            latestAssistantText = sampleReply,
+            isStreaming = true,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 1_000L,
+            nowMs = 2_000L
+        )
+        assertFalse(streamingGrowing.shouldReturnNow)
+
+        val streamingStableAt1500ms = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 2,
+            latestAssistantText = sampleReply,
+            isStreaming = true,
+            lastObservedLength = streamingGrowing.nextLastLength,
+            lastLengthChangedAtMs = streamingGrowing.nextLastChangedAtMs,
+            nowMs = 3_500L
+        )
+        assertFalse(streamingStableAt1500ms.shouldReturnNow)
+
+        val streamingStableAt2500ms = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 2,
+            latestAssistantText = sampleReply,
+            isStreaming = true,
+            lastObservedLength = streamingStableAt1500ms.nextLastLength,
+            lastLengthChangedAtMs = streamingStableAt1500ms.nextLastChangedAtMs,
+            nowMs = 4_500L
+        )
+        assertTrue(streamingStableAt2500ms.shouldReturnNow)
+        assertEquals(sampleReply, streamingStableAt2500ms.extractedReply)
+
+        // Immediately returns when stop-streaming button is gone
+        val stopped = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 1,
+            currentTurnCount = 2,
+            latestAssistantText = sampleReply,
+            isStreaming = false,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 5_000L,
+            nowMs = 6_000L
+        )
+        assertTrue(stopped.shouldReturnNow)
+        assertEquals(sampleReply, stopped.extractedReply)
+
+        // extractFinalTurnFromTranscript prefers last assistant turn over trailing user prompt
+        val transcript = ExtractedTranscript(
+            providerId = "chatgpt",
+            providerLabel = "ChatGPT #1",
+            sourceUrl = "https://chatgpt.com/c/abc",
+            pageTitle = "Summary",
+            messages = listOf(
+                ExtractedMessage("user", listOf(TranscriptSegment("text", "", "Summarize this"))),
+                ExtractedMessage("assistant", listOf(TranscriptSegment("text", "", sampleReply))),
+                ExtractedMessage("user", listOf(TranscriptSegment("text", "", "Pending follow-up")))
+            ),
+            codeBlockCount = 0,
+            markdownContent = sampleReply
+        )
+        assertEquals(sampleReply, CompressionService.extractFinalTurnFromTranscript(transcript))
+
+        val streamScript = CompressionService.buildCheckStreamingScript()
+        assertTrue(streamScript.contains("stop-button"))
+        assertTrue(streamScript.contains("data-is-streaming"))
     }
 }
