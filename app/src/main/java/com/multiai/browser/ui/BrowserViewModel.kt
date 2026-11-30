@@ -25,7 +25,6 @@ import com.multiai.browser.data.settings.CompressionSettingsRepository
 import com.multiai.browser.data.settings.PersistedSessionState
 import com.multiai.browser.data.settings.PersistedTabSlot
 import com.multiai.browser.data.settings.SessionStateRepository
-import com.multiai.browser.data.settings.SummarizationMode
 import com.multiai.browser.model.ActiveHandoffBannerState
 import com.multiai.browser.model.AiPreset
 import com.multiai.browser.model.BrowserUiState
@@ -35,10 +34,12 @@ import com.multiai.browser.model.LongChatThresholdAlertState
 import com.multiai.browser.model.NavigationLayoutMode
 import com.multiai.browser.model.QuickSummaryDialogState
 import com.multiai.browser.model.QuotaAlertState
+import com.multiai.browser.model.SummarizationErrorState
 import com.multiai.browser.model.TabUiState
 import com.multiai.browser.model.TopicWorkspaceUiState
 import com.multiai.browser.model.WebViewErrorState
 import com.multiai.browser.scraper.CompressionService
+import com.multiai.browser.scraper.ConnectionTestResult
 import com.multiai.browser.scraper.HandoffInjector
 import com.multiai.browser.scraper.ScraperConfigRepository
 import com.multiai.browser.scraper.TranscriptExtractor
@@ -136,6 +137,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         activeChainId = slot.activeChainId,
                         nextHopNumber = slot.nextHopNumber,
                         previousHandoffBrief = slot.previousHandoffBrief,
+                        activeChainSourceKey = slot.activeChainSourceKey
+                            ?: CompressionService.normalizeConversationChainKey(slot.lastVisitedUrl),
+                        pendingChainContinuation = slot.pendingChainContinuation,
                         cooldownUntilEpochMs = slot.cooldownUntilEpochMs
                     )
                 }
@@ -289,6 +293,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeChainId = null,
                 nextHopNumber = 1,
                 previousHandoffBrief = null,
+                activeChainSourceKey = CompressionService.normalizeConversationChainKey(resolvedSlot.preset.homeUrl),
+                pendingChainContinuation = false,
                 liveContextCharCount = 0,
                 restorableDraftText = null
             )
@@ -364,7 +370,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 currentUrl = resumeUrl,
                 activeChainId = targetTopic.activeChainId,
                 nextHopNumber = targetTopic.hopCount,
-                previousHandoffBrief = targetTopic.latestHandoffBrief
+                previousHandoffBrief = targetTopic.latestHandoffBrief,
+                activeChainSourceKey = CompressionService.normalizeConversationChainKey(resumeUrl),
+                pendingChainContinuation = false
             )
             state.copy(
                 topics = updatedTopics,
@@ -508,6 +516,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _snackbarEvents.tryEmit("Compression settings reset to defaults")
     }
 
+    fun dismissSummarizationError() {
+        _uiState.update { it.copy(summarizationError = null) }
+    }
+
+    fun testCompressionConnection(
+        settings: CompressionSettings,
+        onResult: (ConnectionTestResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = compressionService.testConnection(settings)
+            onResult(result)
+        }
+    }
+
     fun getEditableScraperProfilesJson(): String {
         return scraperConfigRepository.getEditableJsonText()
     }
@@ -598,12 +620,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             state.copy(
                 tabs = state.tabs + (
                     active.tabId to current.copy(
+                        currentUrl = active.preset.homeUrl,
+                        activeChainId = null,
+                        nextHopNumber = 1,
+                        previousHandoffBrief = null,
+                        activeChainSourceKey = CompressionService.normalizeConversationChainKey(active.preset.homeUrl),
+                        pendingChainContinuation = false,
                         connectionError = null,
                         liveContextCharCount = 0
                     )
                 )
             )
         }
+        schedulePersistSession()
         webViewPool.loadHome(active.tabId, active.preset)
     }
 
@@ -973,6 +1002,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
         val targetUrl = if (startFreshChat) targetPreset.freshChatUrl else targetTab.currentUrl
         val now = System.currentTimeMillis()
+        val normalizedTargetKey = CompressionService.normalizeConversationChainKey(targetUrl)
 
         _uiState.update { state ->
             val updatedTarget = targetTab.copy(
@@ -980,6 +1010,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 activeChainId = handoff.chainId,
                 nextHopNumber = handoff.hopNumber + 1,
                 previousHandoffBrief = handoff.handoffBriefContent,
+                activeChainSourceKey = normalizedTargetKey,
+                pendingChainContinuation = startFreshChat,
                 liveContextCharCount = if (startFreshChat) 0 else targetTab.liveContextCharCount,
                 restorableDraftText = if (startFreshChat) null else targetTab.restorableDraftText
             )
@@ -1398,10 +1430,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val hopNumber = targetTab.nextHopNumber
         val priorBrief = targetTab.previousHandoffBrief
 
-        _uiState.update {
-            it.copy(
+        val sourceChainKey = CompressionService.normalizeConversationChainKey(targetTab.currentUrl)
+        _uiState.update { state ->
+            val current = state.tabs[targetTab.tabId]
+            val updatedTabs = if (current != null && current.activeChainSourceKey == null) {
+                state.tabs + (targetTab.tabId to current.copy(activeChainSourceKey = sourceChainKey))
+            } else {
+                state.tabs
+            }
+            state.copy(
+                tabs = updatedTabs,
                 isExtracting = true,
                 longChatAlert = null,
+                summarizationError = null,
                 compressionStatusMessage = "Hydrating full chat history..."
             )
         }
@@ -1439,26 +1480,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         isExtracting = false,
                         isCompressing = true,
                         longChatAlert = null,
-                        compressionStatusMessage = if (hopNumber > 1) {
-                            "Merging Hop #$hopNumber with previous brief..."
-                        } else if (openTargetPicker) {
-                            "Compressing handoff brief..."
-                        } else {
-                            "Generating 5-section quick summary..."
-                        }
+                        compressionStatusMessage = "Summarizing conversation with AI..."
                     )
                 }
 
                 val settings = settingsRepository.getCurrent()
-                var handoffBriefPath: String? = null
-                var handoffBriefContent: String? = null
-                var publicHandoffUri: String? = null
-                var handoffFileName: String? = null
-                var chunkCount = 1
-                var compressionError: String? = null
+                val webTabDelegate = WebTabSummarizerDelegate { summarizerTabId, promptText, onProgress ->
+                    summarizeViaWebTabPool(
+                        sourceTab = targetTab,
+                        summarizerTabId = summarizerTabId,
+                        promptText = promptText,
+                        onProgress = onProgress
+                    )
+                }
 
-                try {
-                    val compressionResult = compressionService.compressTranscript(
+                val compressionResult = try {
+                    compressionService.compressTranscript(
                         markdownTranscript = transcript.markdownContent,
                         settings = settings,
                         previousHandoffBrief = priorBrief,
@@ -1466,25 +1503,62 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         hopNumber = hopNumber,
                         sourceProviderLabel = targetTab.customLabel,
                         sourceUrl = targetTab.currentUrl,
-                        webTabDelegate = null,
+                        webTabDelegate = webTabDelegate,
                         onProgress = { status ->
                             _uiState.update { it.copy(compressionStatusMessage = status) }
                         }
                     )
-                    val briefExport = withContext(Dispatchers.IO) {
-                        transcriptExporter.exportHandoffBrief(
-                            handoffBriefContent = compressionResult.handoffBriefText,
-                            timestampMs = timestampMs
+                } catch (e: Exception) {
+                    val errorMsg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "AI summarization failed. Check your API key, base URL, or Web-Tab login."
+                    withContext(Dispatchers.IO) {
+                        transcriptDao.insert(
+                            ChatTranscriptEntity(
+                                providerId = transcript.providerId,
+                                providerLabel = transcript.providerLabel,
+                                sourceUrl = transcript.sourceUrl,
+                                pageTitle = transcript.pageTitle,
+                                messageCount = transcript.messages.size,
+                                codeBlockCount = transcript.codeBlockCount,
+                                markdownContent = transcript.markdownContent,
+                                rawTranscriptPath = rawExport.internalFilePath,
+                                handoffBriefPath = null,
+                                handoffBriefContent = null,
+                                publicDownloadUri = rawExport.publicDownloadUri,
+                                publicHandoffUri = null,
+                                chainId = chainId,
+                                hopNumber = hopNumber,
+                                createdAtEpochMs = timestampMs
+                            )
                         )
                     }
-                    handoffBriefPath = briefExport.internalFilePath
-                    handoffBriefContent = compressionResult.handoffBriefText
-                    publicHandoffUri = briefExport.publicDownloadUri
-                    handoffFileName = briefExport.fileName
-                    chunkCount = compressionResult.chunkCount
-                } catch (e: Exception) {
-                    compressionError = e.localizedMessage ?: "Compression failed"
+                    _uiState.update {
+                        it.copy(
+                            latestHandoffReady = null,
+                            showTargetPicker = false,
+                            quickSummaryDialog = null,
+                            summarizationError = SummarizationErrorState(
+                                title = "AI Summarization Failed",
+                                message = errorMsg,
+                                canOpenSettings = true
+                            )
+                        )
+                    }
+                    _snackbarEvents.tryEmit(errorMsg)
+                    return@launch
                 }
+
+                val briefExport = withContext(Dispatchers.IO) {
+                    transcriptExporter.exportHandoffBrief(
+                        handoffBriefContent = compressionResult.handoffBriefText,
+                        timestampMs = timestampMs
+                    )
+                }
+                val handoffBriefPath = briefExport.internalFilePath
+                val handoffBriefContent = compressionResult.handoffBriefText
+                val publicHandoffUri = briefExport.publicDownloadUri
+                val handoffFileName = briefExport.fileName
+                val chunkCount = compressionResult.chunkCount
 
                 val insertedId = withContext(Dispatchers.IO) {
                     transcriptDao.insert(
@@ -1508,74 +1582,82 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
 
-                if (handoffBriefPath != null && handoffBriefContent != null && handoffFileName != null) {
-                    val event = HandoffReadyEvent(
-                        transcriptId = insertedId,
-                        sourceTabId = targetTab.tabId,
-                        sourceProviderId = transcript.providerId,
-                        sourceProviderLabel = targetTab.customLabel,
-                        rawTranscriptPath = rawExport.internalFilePath,
-                        rawTranscriptCharCount = transcript.markdownContent.length,
-                        handoffBriefPath = handoffBriefPath,
-                        handoffBriefContent = handoffBriefContent,
-                        chunkCount = chunkCount,
-                        chainId = chainId,
-                        hopNumber = hopNumber,
-                        timestampMs = timestampMs
-                    )
-                    if (autoTargetTabId != null) {
-                        _uiState.update {
-                            it.copy(
-                                latestHandoffReady = event,
-                                showTargetPicker = false
-                            )
-                        }
-                        _handoffReadyEvents.tryEmit(event)
-                        transferHandoffToTarget(
-                            targetTabId = autoTargetTabId,
-                            startFreshChat = true,
-                            attachRawMd = false,
-                            autoSend = autoSend
-                        )
-                    } else if (openTargetPicker) {
-                        _uiState.update {
-                            it.copy(
-                                latestHandoffReady = event,
-                                showTargetPicker = true
-                            )
-                        }
-                        _handoffReadyEvents.tryEmit(event)
-                        _snackbarEvents.tryEmit(
-                            "Saved Hop #$hopNumber (${rawExport.fileName} & $handoffFileName)"
-                        )
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                latestHandoffReady = event,
-                                showTargetPicker = false,
-                                quickSummaryDialog = QuickSummaryDialogState(
-                                    transcriptId = insertedId,
-                                    providerLabel = targetTab.customLabel,
-                                    summaryText = handoffBriefContent,
-                                    chunkCount = chunkCount,
-                                    chainId = chainId,
-                                    hopNumber = hopNumber
-                                )
-                            )
-                        }
-                        _snackbarEvents.tryEmit(
-                            "Saved 5-section summary ($handoffFileName) to Room"
+                val event = HandoffReadyEvent(
+                    transcriptId = insertedId,
+                    sourceTabId = targetTab.tabId,
+                    sourceProviderId = transcript.providerId,
+                    sourceProviderLabel = targetTab.customLabel,
+                    rawTranscriptPath = rawExport.internalFilePath,
+                    rawTranscriptCharCount = transcript.markdownContent.length,
+                    handoffBriefPath = handoffBriefPath,
+                    handoffBriefContent = handoffBriefContent,
+                    chunkCount = chunkCount,
+                    chainId = chainId,
+                    hopNumber = hopNumber,
+                    timestampMs = timestampMs
+                )
+                if (autoTargetTabId != null) {
+                    _uiState.update {
+                        it.copy(
+                            latestHandoffReady = event,
+                            showTargetPicker = false,
+                            summarizationError = null
                         )
                     }
-                } else {
+                    _handoffReadyEvents.tryEmit(event)
+                    transferHandoffToTarget(
+                        targetTabId = autoTargetTabId,
+                        startFreshChat = true,
+                        attachRawMd = false,
+                        autoSend = autoSend
+                    )
+                } else if (openTargetPicker) {
+                    _uiState.update {
+                        it.copy(
+                            latestHandoffReady = event,
+                            showTargetPicker = true,
+                            summarizationError = null
+                        )
+                    }
+                    _handoffReadyEvents.tryEmit(event)
                     _snackbarEvents.tryEmit(
-                        "Saved ${rawExport.fileName}; compression skipped: $compressionError"
+                        "Saved Hop #$hopNumber (${rawExport.fileName} & $handoffFileName)"
+                    )
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            latestHandoffReady = event,
+                            showTargetPicker = false,
+                            summarizationError = null,
+                            quickSummaryDialog = QuickSummaryDialogState(
+                                transcriptId = insertedId,
+                                providerLabel = targetTab.customLabel,
+                                summaryText = handoffBriefContent,
+                                chunkCount = chunkCount,
+                                chainId = chainId,
+                                hopNumber = hopNumber
+                            )
+                        )
+                    }
+                    _snackbarEvents.tryEmit(
+                        "Saved 5-section summary ($handoffFileName) to Room"
                     )
                 }
             } catch (e: Exception) {
-                _snackbarEvents.tryEmit(
-                    "Extraction failed: ${e.localizedMessage ?: "Unknown error"}"
-                )
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Extraction failed"
+                _uiState.update {
+                    it.copy(
+                        latestHandoffReady = null,
+                        showTargetPicker = false,
+                        quickSummaryDialog = null,
+                        summarizationError = SummarizationErrorState(
+                            title = "Extraction Failed",
+                            message = msg,
+                            canOpenSettings = false
+                        )
+                    )
+                }
+                _snackbarEvents.tryEmit("Extraction failed: $msg")
             } finally {
                 webViewPool.evaluateJavascriptAsync(
                     targetTab.tabId,
@@ -1589,6 +1671,127 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun summarizeViaWebTabPool(
+        sourceTab: TabUiState,
+        summarizerTabId: String,
+        promptText: String,
+        onProgress: (String) -> Unit
+    ): String = withContext(Dispatchers.Main) {
+        if (summarizerTabId == sourceTab.tabId) {
+            throw IllegalStateException(
+                "Web-Tab AI summarizer tab ($summarizerTabId) matches the active source tab. Pick a different AI tab or configure an External API key in Settings."
+            )
+        }
+        val sumTab = _uiState.value.tabs[summarizerTabId]
+            ?: throw IllegalStateException("Selected Web-Tab AI summarizer ($summarizerTabId) was not found.")
+
+        onProgress("Summarizing conversation with AI (preparing ${sumTab.customLabel})...")
+        webViewPool.getOrCreateAsync(
+            tabId = sumTab.tabId,
+            preset = sumTab.preset,
+            initialUrl = sumTab.currentUrl,
+            isDesktopMode = sumTab.isDesktopMode,
+            switchCookieIsolation = true,
+            protectedTabId = sourceTab.tabId
+        )
+
+        try {
+            val sumUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumTab.currentUrl
+            val sumProfile = scraperConfigRepository.getProfile(
+                providerId = sumTab.preset.id,
+                currentUrl = sumUrl
+            )
+            val readyScript = HandoffInjector.buildReadyCheckScript(sumProfile)
+            val isReady = withTimeoutOrNull(15_000L) {
+                while (true) {
+                    val eval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, readyScript)
+                    if (HandoffInjector.parseReadyCheckResult(eval)) {
+                        return@withTimeoutOrNull true
+                    }
+                    delay(300L)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                false
+            } ?: false
+            if (!isReady) {
+                throw IllegalStateException(
+                    "Timed out waiting for ${sumTab.customLabel} prompt box. Sign in to ${sumTab.customLabel} or use an External API key."
+                )
+            }
+
+            val scrapeScript = CompressionService.buildScrapeLatestAssistantScript(sumProfile)
+            val baselineObj = webViewPool.evaluateJavascriptAsync(sumTab.tabId, scrapeScript)
+                ?.let { parseEvalJsonObject(it) }
+            val baseCount = baselineObj?.optInt("count", 0) ?: 0
+            val baseText = baselineObj?.optString("text").orEmpty()
+
+            onProgress("Summarizing conversation with AI (${sumTab.customLabel})...")
+            val injectScript = HandoffInjector.buildInjectPromptScript(sumProfile, promptText)
+            val injectEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, injectScript)
+            val injectParsed = HandoffInjector.parseInjectionResult(injectEval)
+            if (!injectParsed.injected) {
+                throw IllegalStateException(
+                    "Failed to inject summarization prompt into ${sumTab.customLabel} (${injectParsed.reason ?: "selector mismatch"})."
+                )
+            }
+
+            delay(150L)
+            val submitEval = webViewPool.evaluateJavascriptAsync(
+                sumTab.tabId,
+                CompressionService.buildClickSubmitScript(sumProfile)
+            )
+            val submitted = submitEval?.let {
+                parseEvalJsonObject(it)?.optBoolean("submitted", false)
+            } == true
+            if (!submitted) {
+                throw IllegalStateException("Could not click Send in ${sumTab.customLabel}.")
+            }
+
+            val responseText = withTimeoutOrNull(90_000L) {
+                var stableMatches = 0
+                var lastSeen = ""
+                while (true) {
+                    delay(450L)
+                    val pollObj = webViewPool.evaluateJavascriptAsync(sumTab.tabId, scrapeScript)
+                        ?.let { parseEvalJsonObject(it) }
+                    val streaming = pollObj?.optBoolean("streaming", false) == true
+                    val count = pollObj?.optInt("count", 0) ?: 0
+                    val text = pollObj?.optString("text").orEmpty().trim()
+                    val hasNewAnswer = text.isNotBlank() && (count > baseCount || text != baseText)
+                    if (!streaming && hasNewAnswer) {
+                        if (text == lastSeen) {
+                            stableMatches += 1
+                        } else {
+                            lastSeen = text
+                            stableMatches = 1
+                        }
+                        if (stableMatches >= 2) {
+                            return@withTimeoutOrNull text
+                        }
+                    } else {
+                        stableMatches = 0
+                    }
+                }
+                @Suppress("UNREACHABLE_CODE")
+                null
+            }
+            if (responseText.isNullOrBlank()) {
+                throw IllegalStateException("${sumTab.customLabel} timed out before finishing the summary response.")
+            }
+            responseText
+        } finally {
+            // Preserve the active source tab's CookieManager session & pool visibility
+            webViewPool.getOrCreateAsync(
+                tabId = sourceTab.tabId,
+                preset = sourceTab.preset,
+                initialUrl = sourceTab.currentUrl,
+                isDesktopMode = sourceTab.isDesktopMode,
+                switchCookieIsolation = true,
+                protectedTabId = sourceTab.tabId
+            )
         }
     }
 
@@ -1743,6 +1946,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         activeChainId = tab.activeChainId,
                         nextHopNumber = tab.nextHopNumber,
                         previousHandoffBrief = tab.previousHandoffBrief,
+                        activeChainSourceKey = tab.activeChainSourceKey,
+                        pendingChainContinuation = tab.pendingChainContinuation,
                         cooldownUntilEpochMs = tab.cooldownUntilEpochMs
                     )
                 }
@@ -1762,11 +1967,41 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     ) {
         var urlChanged = false
         var resolvedNextUrl = url
+        var chainUpdated = false
+        var updatedTabSnapshot: TabUiState? = null
         _uiState.update { state ->
             val existing = state.tabs[tabId] ?: return@update state
             val nextUrl = url.ifBlank { existing.currentUrl }
             resolvedNextUrl = nextUrl
             urlChanged = nextUrl != existing.currentUrl
+
+            val priorKey = existing.activeChainSourceKey
+                ?: CompressionService.normalizeConversationChainKey(existing.currentUrl)
+            val nextKey = CompressionService.normalizeConversationChainKey(nextUrl)
+
+            var nextChainId = existing.activeChainId
+            var nextHop = existing.nextHopNumber
+            var nextPriorBrief = existing.previousHandoffBrief
+            var nextChainSourceKey = priorKey
+            var nextPendingContinuation = existing.pendingChainContinuation
+
+            if (urlChanged && priorKey != nextKey) {
+                chainUpdated = true
+                if (existing.pendingChainContinuation &&
+                    priorKey.endsWith("/__fresh__") &&
+                    !nextKey.endsWith("/__fresh__")
+                ) {
+                    nextChainSourceKey = nextKey
+                    nextPendingContinuation = false
+                } else {
+                    nextChainId = null
+                    nextHop = 1
+                    nextPriorBrief = null
+                    nextChainSourceKey = nextKey
+                    nextPendingContinuation = false
+                }
+            }
+
             val updated = existing.copy(
                 currentUrl = nextUrl,
                 title = title?.takeIf { it.isNotBlank() } ?: existing.customLabel,
@@ -1774,13 +2009,57 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 progress = progress,
                 canGoBack = canGoBack,
                 canGoForward = canGoForward,
-                isInitialized = true
+                isInitialized = true,
+                activeChainId = nextChainId,
+                nextHopNumber = nextHop,
+                previousHandoffBrief = nextPriorBrief,
+                activeChainSourceKey = nextChainSourceKey,
+                pendingChainContinuation = nextPendingContinuation
             )
+            updatedTabSnapshot = updated
             state.copy(tabs = state.tabs + (tabId to updated))
         }
         if (urlChanged) {
             if (_uiState.value.activeTopic.activeAccountSlotId == tabId) {
-                updateActiveTopicSnapshot(lastChatUrl = resolvedNextUrl)
+                val snap = updatedTabSnapshot
+                if (chainUpdated && snap != null) {
+                    val now = System.currentTimeMillis()
+                    _uiState.update { state ->
+                        state.copy(
+                            topics = state.topics.map { topic ->
+                                if (topic.topicId == state.activeTopicId) {
+                                    topic.copy(
+                                        lastChatUrl = resolvedNextUrl,
+                                        hopCount = snap.nextHopNumber,
+                                        activeChainId = snap.activeChainId,
+                                        latestHandoffBrief = snap.previousHandoffBrief,
+                                        updatedAtEpochMs = now
+                                    )
+                                } else {
+                                    topic
+                                }
+                            }
+                        )
+                    }
+                    val activeTopicNow = _uiState.value.activeTopic
+                    viewModelScope.launch(Dispatchers.IO) {
+                        topicDao.upsert(
+                            TopicEntity(
+                                topicId = activeTopicNow.topicId,
+                                title = activeTopicNow.title,
+                                activeAccountSlotId = activeTopicNow.activeAccountSlotId,
+                                lastChatUrl = resolvedNextUrl,
+                                hopCount = snap.nextHopNumber,
+                                activeChainId = snap.activeChainId,
+                                latestHandoffBrief = snap.previousHandoffBrief,
+                                rawTranscriptPath = activeTopicNow.rawTranscriptPath,
+                                updatedAtEpochMs = now
+                            )
+                        )
+                    }
+                } else {
+                    updateActiveTopicSnapshot(lastChatUrl = resolvedNextUrl)
+                }
             }
             schedulePersistSession()
         }

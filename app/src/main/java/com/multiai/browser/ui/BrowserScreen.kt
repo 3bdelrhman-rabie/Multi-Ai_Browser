@@ -127,6 +127,7 @@ fun BrowserScreen(
             onSaveSettings = viewModel::saveCompressionSettings,
             onResetDefaults = viewModel::resetCompressionSettings,
             onNavigateBack = viewModel::closeSettings,
+            onTestConnection = viewModel::testCompressionConnection,
             modifier = modifier
         )
         return
@@ -389,6 +390,42 @@ fun BrowserScreen(
             state = summaryDialog,
             onCopySummary = viewModel::copyQuickSummaryToClipboard,
             onDismiss = viewModel::dismissQuickSummaryDialog
+        )
+    }
+
+    uiState.summarizationError?.let { err ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissSummarizationError,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(err.title) },
+            text = { Text(err.message) },
+            confirmButton = {
+                if (err.canOpenSettings) {
+                    Button(
+                        onClick = {
+                            viewModel.dismissSummarizationError()
+                            viewModel.openSettings()
+                        }
+                    ) {
+                        Text("Open Settings")
+                    }
+                } else {
+                    Button(onClick = viewModel::dismissSummarizationError) {
+                        Text("OK")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissSummarizationError) {
+                    Text("Dismiss")
+                }
+            }
         )
     }
 

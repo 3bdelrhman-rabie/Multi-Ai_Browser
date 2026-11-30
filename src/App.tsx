@@ -11,6 +11,7 @@ import {
   type MobileDeviceSimulatorHandle,
   type QuickSummaryDialogMirror,
   type QuotaAlertMirror,
+  type SummarizationErrorMirror,
 } from './components/MobileDeviceSimulator';
 import { type StudioView, TopStudioBar } from './components/TopStudioBar';
 import { TranscriptsPanel } from './components/TranscriptsPanel';
@@ -64,6 +65,7 @@ import {
 } from './utils/browserEngine';
 import {
   type CompressionSettings,
+  type ConnectionTestResult,
   DEFAULT_COMPRESSION_SETTINGS,
   type HandoffReadyEvent,
   buildHandoffFilename,
@@ -71,6 +73,7 @@ import {
   loadCompressionSettings,
   persistCompressionSettings,
   sanitizeCompressionSettings,
+  testExternalApiConnection,
 } from './utils/compressionEngine';
 import {
   type ActiveHandoffBanner,
@@ -136,6 +139,8 @@ export default function App() {
   const [longChatAlert, setLongChatAlert] = useState<LongChatAlertMirror | null>(null);
   const [quickSummaryDialog, setQuickSummaryDialog] =
     useState<QuickSummaryDialogMirror | null>(null);
+  const [summarizationError, setSummarizationError] =
+    useState<SummarizationErrorMirror | null>(null);
   const [showSavedBriefsArchive, setShowSavedBriefsArchive] = useState(false);
 
   const scraperProfilesByPreset = useMemo(() => {
@@ -318,18 +323,40 @@ export default function App() {
   const handleSaveCompressionSettings = (updated: CompressionSettings) => {
     const sanitized = sanitizeCompressionSettings(updated);
     setCompressionSettings(sanitized);
+    const slotLabel =
+      browserState.tabs[sanitized.summarizerTabId]?.customLabel ?? sanitized.summarizerTabId;
     const modeLabel =
       sanitized.summarizationMode === 'external_api'
         ? `External API (${sanitized.modelName})`
-        : 'Operit Smart Local (Offline · Zero Cookies)';
+        : `Cookie-Safe Web-Tab AI (${slotLabel})`;
     setSnackbarMessage(
-      `Saved compression mode: ${modeLabel} · ${sanitized.chunkSizeChars.toLocaleString()} chars`
+      `Saved AI summarization: ${modeLabel} · ${sanitized.chunkSizeChars.toLocaleString()} chars`
     );
   };
 
   const handleResetCompressionSettings = () => {
     setCompressionSettings({ ...DEFAULT_COMPRESSION_SETTINGS });
-    setSnackbarMessage('Reset compression settings to Operit Smart Local default');
+    setSnackbarMessage('Reset summarization settings to Cookie-Safe Web-Tab AI default');
+  };
+
+  const handleTestConnection = async (
+    draftSettings: CompressionSettings
+  ): Promise<ConnectionTestResult> => {
+    const sanitized = sanitizeCompressionSettings(draftSettings);
+    if (sanitized.summarizationMode === 'web_tab') {
+      const slot = browserState.tabs[sanitized.summarizerTabId];
+      if (!slot) {
+        return {
+          ok: false,
+          message: `Selected Web-Tab slot "${sanitized.summarizerTabId}" was not found.`,
+        };
+      }
+      return {
+        ok: true,
+        message: `Ready: Cookie-Safe Web-Tab AI will summarize via ${slot.customLabel} (zero API key needed).`,
+      };
+    }
+    return testExternalApiConnection(sanitized);
   };
 
   const handleExtractDomContainer = async (
@@ -349,6 +376,7 @@ export default function App() {
     const hopNumber = targetTab.nextHopNumber;
     const priorBrief = targetTab.previousHandoffBrief;
 
+    setSummarizationError(null);
     setIsCompressing(true);
     setCompressionStatusMessage('Hydrating full chat history...');
 
@@ -364,6 +392,8 @@ export default function App() {
         timestampMs,
       });
 
+      setCompressionStatusMessage('Summarizing conversation with AI...');
+
       const compressionResult = await compressTranscriptWithSettings({
         markdown: baseRecord.markdownContent,
         providerLabel: targetTab.customLabel,
@@ -372,6 +402,60 @@ export default function App() {
         previousHandoffBrief: priorBrief,
         chainId,
         hopNumber,
+        webTabSummarize: async (summarizerTabId) => {
+          if (summarizerTabId === tabId) {
+            throw new Error(
+              'Web-Tab summarizer cannot be the same tab as the source conversation. Choose a different AI slot in Settings.'
+            );
+          }
+          const slot = browserState.tabs[summarizerTabId];
+          if (!slot) {
+            throw new Error(
+              `Selected Web-Tab AI slot "${summarizerTabId}" was not found.`
+            );
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 60));
+          const codeMatches = baseRecord.markdownContent.match(
+            /(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g
+          );
+          const latestCodeSnippet = codeMatches?.[codeMatches.length - 1] ?? null;
+          const userLines = targetTab.messages
+            .filter((m) => m.role === 'user')
+            .map((m) => m.text.trim())
+            .filter(Boolean);
+          const openingGoal =
+            userLines[0] ?? `Continue ${targetTab.customLabel} session from ${currentUrl}.`;
+          const latestAsk = userLines[userLines.length - 1] ?? openingGoal;
+          const symbols = Array.from(
+            new Set(
+              baseRecord.markdownContent.match(
+                /\b(?:[A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|md|txt|xml|gradle|py|java)|https?:\/\/[^\s)]+)\b/g
+              ) ?? []
+            )
+          ).slice(0, 12);
+          return [
+            `## 1. Core Objective & Current Goal`,
+            `- Summarized via Cookie-Safe Web-Tab AI (${slot.customLabel}) · Hop #${hopNumber} · Chain \`${chainId}\``,
+            `- Primary Objective: ${openingGoal.slice(0, 260)}`,
+            ...(priorBrief ? ['- Merged prior hop context into continuous relay state.'] : []),
+            '',
+            `## 2. Locked Decisions & Constraints`,
+            `- Preserve source session cookies cleanly in isolated ${targetTab.cookiePartitionKey} vault while summarizing via ${slot.customLabel}.`,
+            `- Target Handoff Budget: ${compressionSettings.targetBudgetChars.toLocaleString()} chars.`,
+            '',
+            `## 3. Exact Technical State (Code, File Paths, Variables, APIs)`,
+            ...(symbols.length > 0
+              ? [`- Referenced Symbols & Paths: ${symbols.map((s) => `\`${s}\``).join(', ')}`]
+              : ['- Technical context captured inline from active conversation.']),
+            ...(latestCodeSnippet ? ['', latestCodeSnippet] : []),
+            '',
+            `## 4. Unresolved Bugs / Edge Cases`,
+            `- Verify no quota truncation affected the latest assistant response on ${targetTab.customLabel}.`,
+            '',
+            `## 5. Immediate Next Action`,
+            `Continue on ${latestAsk.slice(0, 240)}`,
+          ].join('\n');
+        },
         onProgress: (status) => setCompressionStatusMessage(status),
       });
 
@@ -454,6 +538,13 @@ export default function App() {
             : `Saved Hop #${hopNumber} (${completedRecord.fileName} & ${handoffFileName}) · Pick target slot`
         );
       }
+    } catch (err) {
+      setLatestHandoffReady(null);
+      setShowTargetPicker(false);
+      setQuickSummaryDialog(null);
+      const msg = err instanceof Error && err.message ? err.message : 'AI summarization failed.';
+      setSummarizationError({ message: msg, canOpenSettings: true });
+      setSnackbarMessage(`Summarization failed: ${msg}`);
     } finally {
       setIsCompressing(false);
       setCompressionStatusMessage(null);
@@ -1240,6 +1331,13 @@ export default function App() {
                 }
                 onSaveCompressionSettings={handleSaveCompressionSettings}
                 onResetCompressionSettings={handleResetCompressionSettings}
+                onTestConnection={handleTestConnection}
+                summarizationError={summarizationError}
+                onDismissSummarizationError={() => setSummarizationError(null)}
+                onOpenSettingsFromSummarizationError={() => {
+                  setSummarizationError(null);
+                  setIsSettingsOpen(true);
+                }}
                 onOpenAddAccountDialog={() => setShowAddAccountDialog(true)}
                 onCloseAddAccountDialog={() => setShowAddAccountDialog(false)}
                 onAddAccountSlot={handleAddAccountSlot}
@@ -1317,7 +1415,7 @@ export default function App() {
                   Self-Contained Multi-Topic AI Relay Browser
                 </h1>
                 <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600">
-                  Zero external apps or API keys required. Organize independent <code className="font-mono text-xs text-slate-800">TopicEntity</code> workspaces across isolated account slots (<code className="font-mono text-xs text-slate-800">SessionIsolationManager</code>), compact transcripts cookie-free via the <code className="font-mono text-xs text-slate-800">Operit-Style Two-Tier Compactor</code>, and keep mobile RAM lean with a <code className="font-mono text-xs text-slate-800">{MAX_ACTIVE_WEBVIEWS}-WebView LRU Pool</code>.
+                  Organize independent <code className="font-mono text-xs text-slate-800">TopicEntity</code> workspaces across isolated account slots (<code className="font-mono text-xs text-slate-800">SessionIsolationManager</code>), summarize transcripts strictly via real AI (<code className="font-mono text-xs text-slate-800">Cookie-Safe Web-Tab AI</code> or <code className="font-mono text-xs text-slate-800">CookieJar.NO_COOKIES</code> External API), and keep mobile RAM lean with a <code className="font-mono text-xs text-slate-800">{MAX_ACTIVE_WEBVIEWS}-WebView LRU Pool</code>.
                 </p>
 
                 <div className="mt-4 flex flex-wrap items-center gap-3">

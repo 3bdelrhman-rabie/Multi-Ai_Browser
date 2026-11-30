@@ -54,6 +54,7 @@ import com.multiai.browser.data.settings.CompressionSettings
 import com.multiai.browser.data.settings.LlmProviderFormat
 import com.multiai.browser.data.settings.SummarizationMode
 import com.multiai.browser.model.TabUiState
+import com.multiai.browser.scraper.ConnectionTestResult
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,6 +69,9 @@ fun SettingsScreen(
     onSaveSettings: (CompressionSettings) -> Unit,
     onResetDefaults: () -> Unit,
     onNavigateBack: () -> Unit,
+    onTestConnection: (CompressionSettings, (ConnectionTestResult) -> Unit) -> Unit = { _, cb ->
+        cb(ConnectionTestResult(false, "Connection testing unavailable"))
+    },
     modifier: Modifier = Modifier
 ) {
     var summarizationMode by remember(currentSettings) {
@@ -96,6 +100,8 @@ fun SettingsScreen(
     var showSelectorEditor by remember { mutableStateOf(false) }
     var editableScraperJson by remember(scraperProfilesJson) { mutableStateOf(scraperProfilesJson) }
     var selectorErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isTestingConnection by remember { mutableStateOf(false) }
+    var connectionTestResult by remember { mutableStateOf<ConnectionTestResult?>(null) }
 
     BackHandler(onBack = onNavigateBack)
 
@@ -201,12 +207,12 @@ fun SettingsScreen(
             HorizontalDivider()
 
             Text(
-                text = "Operit-Style Zero-Cookie Handoff Engine",
+                text = "Real AI Summarization Engine",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "Runs completely cookie-free so WebView Google/Gemini session cookies are never touched. Defaults to Operit-Style Two-Tier Context Compaction offline, or optionally uses an isolated External API.",
+                text = "Strictly uses a real AI model (Cookie-Safe Web-Tab AI with zero API key, or External AI API with CookieJar.NO_COOKIES). Never fakes summaries locally or falls back silently.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -221,57 +227,30 @@ fun SettingsScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.LOCAL_DETERMINISTIC ||
-                        summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER,
-                    onClick = { summarizationMode = SummarizationMode.LOCAL_DETERMINISTIC },
-                    label = { Text("Operit Smart Local (Default)", maxLines = 1) }
-                )
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
-                        baseUrl.contains("pollinations.ai", ignoreCase = true),
-                    onClick = {
-                        summarizationMode = SummarizationMode.EXTERNAL_API
-                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
-                        baseUrl = "https://text.pollinations.ai/openai"
-                        modelName = "openai"
-                        apiKey = ""
-                    },
-                    label = { Text("Pollinations AI (Free · No Key)", maxLines = 1) }
-                )
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
-                        baseUrl.contains("nvidia.com", ignoreCase = true),
-                    onClick = {
-                        summarizationMode = SummarizationMode.EXTERNAL_API
-                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
-                        baseUrl = "https://integrate.api.nvidia.com/v1"
-                        modelName = "meta/llama-3.1-70b-instruct"
-                    },
-                    label = { Text("NVIDIA NIM (Free Tier)", maxLines = 1) }
-                )
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
-                        baseUrl.contains("openrouter.ai", ignoreCase = true),
-                    onClick = {
-                        summarizationMode = SummarizationMode.EXTERNAL_API
-                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
-                        baseUrl = "https://openrouter.ai/api/v1"
-                        modelName = "google/gemini-2.0-flash-exp:free"
-                    },
-                    label = { Text("OpenRouter (Free Models)", maxLines = 1) }
-                )
-                FilterChip(
-                    selected = summarizationMode == SummarizationMode.EXTERNAL_API &&
-                        baseUrl.contains("127.0.0.1"),
-                    onClick = {
-                        summarizationMode = SummarizationMode.EXTERNAL_API
-                        providerFormat = LlmProviderFormat.OPENAI_COMPATIBLE
-                        baseUrl = "http://127.0.0.1:8080/v1"
-                        modelName = "local-model"
-                    },
-                    label = { Text("Local Proxy (127.0.0.1)", maxLines = 1) }
-                )
+                CompressionSettings.PRESETS.forEach { preset ->
+                    val isSelected = if (preset.summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
+                        summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER
+                    } else {
+                        summarizationMode == SummarizationMode.EXTERNAL_API &&
+                            baseUrl.trim().trimEnd('/').equals(
+                                preset.baseUrl.trim().trimEnd('/'),
+                                ignoreCase = true
+                            )
+                    }
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = {
+                            connectionTestResult = null
+                            summarizationMode = preset.summarizationMode
+                            if (preset.summarizationMode == SummarizationMode.EXTERNAL_API) {
+                                providerFormat = preset.providerFormat
+                                baseUrl = preset.baseUrl
+                                modelName = preset.modelName
+                            }
+                        },
+                        label = { Text(preset.label, maxLines = 1) }
+                    )
+                }
             }
 
             Text(
@@ -280,28 +259,26 @@ fun SettingsScreen(
             )
 
             val visibleModes = listOf(
-                SummarizationMode.LOCAL_DETERMINISTIC,
+                SummarizationMode.WEB_TAB_SUMMARIZER,
                 SummarizationMode.EXTERNAL_API
             )
-            val normalizedMode = if (summarizationMode == SummarizationMode.EXTERNAL_API) {
-                SummarizationMode.EXTERNAL_API
-            } else {
-                SummarizationMode.LOCAL_DETERMINISTIC
-            }
 
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 visibleModes.forEachIndexed { index, mode ->
                     SegmentedButton(
-                        selected = normalizedMode == mode,
-                        onClick = { summarizationMode = mode },
+                        selected = summarizationMode == mode,
+                        onClick = {
+                            connectionTestResult = null
+                            summarizationMode = mode
+                        },
                         shape = SegmentedButtonDefaults.itemShape(
                             index = index,
                             count = visibleModes.size
                         )
                     ) {
                         Text(
-                            text = if (mode == SummarizationMode.LOCAL_DETERMINISTIC) {
-                                "Operit Local (Offline)"
+                            text = if (mode == SummarizationMode.WEB_TAB_SUMMARIZER) {
+                                "Web-Tab AI (Zero Key)"
                             } else {
                                 "External API (No Cookies)"
                             },
@@ -321,15 +298,44 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = normalizedMode.displayName,
+                        text = summarizationMode.displayName,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = normalizedMode.description,
+                        text = summarizationMode.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            if (summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
+                HorizontalDivider()
+
+                Text(
+                    text = "Summarizer AI Account Tab",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Text(
+                    text = "Pick any logged-in AI browser tab to summarize transcripts safely without an API key. Active source chat state is preserved.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    availableTabs.forEach { tab ->
+                        FilterChip(
+                            selected = summarizerTabId == tab.tabId,
+                            onClick = { summarizerTabId = tab.tabId },
+                            label = { Text(tab.customLabel, maxLines = 1) }
+                        )
+                    }
                 }
             }
 
@@ -351,6 +357,7 @@ fun SettingsScreen(
                                 if (baseUrl.isBlank() || baseUrl == prevDefault) {
                                     baseUrl = format.defaultBaseUrl
                                 }
+                                connectionTestResult = null
                             },
                             shape = SegmentedButtonDefaults.itemShape(
                                 index = index,
@@ -371,13 +378,16 @@ fun SettingsScreen(
 
                 OutlinedTextField(
                     value = baseUrl,
-                    onValueChange = { baseUrl = it },
+                    onValueChange = {
+                        baseUrl = it
+                        connectionTestResult = null
+                    },
                     label = { Text("Base URL") },
                     placeholder = { Text(providerFormat.defaultBaseUrl) },
                     supportingText = {
                         Text(
                             if (providerFormat == LlmProviderFormat.OPENAI_COMPATIBLE) {
-                                "Supports http://127.0.0.1 proxies, OpenRouter, or OpenAI-compatible gateways."
+                                "Supports Kilo, Gemini OpenAI endpoint, Groq, OpenRouter, NVIDIA NIM, or http://127.0.0.1 proxies."
                             } else {
                                 "Default: https://generativelanguage.googleapis.com"
                             }
@@ -389,9 +399,12 @@ fun SettingsScreen(
 
                 OutlinedTextField(
                     value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("API Key (optional for local gateways)") },
-                    placeholder = { Text("Leave blank for unauthenticated local proxies") },
+                    onValueChange = {
+                        apiKey = it
+                        connectionTestResult = null
+                    },
+                    label = { Text("API Key (required for cloud providers)") },
+                    placeholder = { Text("Paste provider API key (blank allowed only for localhost)") },
                     visualTransformation = if (showApiKey) {
                         VisualTransformation.None
                     } else {
@@ -415,12 +428,68 @@ fun SettingsScreen(
 
                 OutlinedTextField(
                     value = modelName,
-                    onValueChange = { modelName = it },
+                    onValueChange = {
+                        modelName = it
+                        connectionTestResult = null
+                    },
                     label = { Text("Model Name") },
-                    placeholder = { Text("gemini-2.5-flash") },
+                    placeholder = { Text("kilo/auto") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                OutlinedButton(
+                    onClick = {
+                        isTestingConnection = true
+                        connectionTestResult = null
+                        val draftSettings = CompressionSettings(
+                            summarizationMode = summarizationMode,
+                            summarizerTabId = summarizerTabId,
+                            providerFormat = providerFormat,
+                            baseUrl = baseUrl,
+                            apiKey = apiKey,
+                            modelName = modelName,
+                            chunkSizeChars = chunkSizeText.toIntOrNull()
+                                ?: CompressionSettings.DEFAULT_CHUNK_SIZE_CHARS,
+                            targetBudgetChars = targetBudgetText.toIntOrNull()
+                                ?: CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS,
+                            autoContinueSameProvider = autoContinueSameProvider,
+                            verbatimTailTurns = verbatimTailText.toIntOrNull()
+                                ?: CompressionSettings.DEFAULT_VERBATIM_TAIL_TURNS
+                        )
+                        onTestConnection(draftSettings) { result ->
+                            isTestingConnection = false
+                            connectionTestResult = result
+                        }
+                    },
+                    enabled = !isTestingConnection,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isTestingConnection) "Testing Connection..." else "Test Connection")
+                }
+
+                connectionTestResult?.let { res ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (res.ok) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = res.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (res.ok) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
             }
 
             OutlinedTextField(

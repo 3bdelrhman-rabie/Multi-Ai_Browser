@@ -35,6 +35,7 @@ import androidx.webkit.WebViewFeature
 import com.multiai.browser.data.export.TranscriptExporter
 import com.multiai.browser.model.AiPreset
 import com.multiai.browser.scraper.ScraperConfigRepository
+import com.multiai.browser.scraper.TranscriptExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -1051,6 +1052,7 @@ class WebViewPool(
                     tabLastKnownUrls[tabId] = resolvedUrl
                 }
                 applyPendingWebStorageRestore(tabId, wv, resolvedUrl)
+                wv.evaluateJavascript(TranscriptExtractor.INTERSECTION_HOOK_SCRIPT, null)
                 wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 listener.onMainFrameRecovered(tabId)
                 listener.onTabUpdated(
@@ -1122,6 +1124,7 @@ class WebViewPool(
                     currentUrl = resolvedUrl
                 )
                 val observerScript = QuotaDetectorBridge.buildObserverScript(profile)
+                wv.evaluateJavascript(TranscriptExtractor.INTERSECTION_HOOK_SCRIPT, null)
                 wv.evaluateJavascript(buildDarkModeInjectionScript(darkModeEnabled), null)
                 wv.evaluateJavascript(observerScript, null)
                 wv.evaluateJavascript(KEYBOARD_FOCUS_SCROLL_SCRIPT, null)

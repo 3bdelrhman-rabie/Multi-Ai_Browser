@@ -46,6 +46,69 @@ data class ExtractedTranscript(
  */
 object TranscriptExtractor {
 
+    const val INTERSECTION_HOOK_SCRIPT = """
+        (function() {
+          try {
+            if (window.__multiAiIntersectionHookInstalled) return;
+            window.__multiAiIntersectionHookInstalled = true;
+            var NativeIO = window.IntersectionObserver;
+            var registry = window.__multiAiIntersectionObservers = window.__multiAiIntersectionObservers || [];
+            if (typeof NativeIO === 'function') {
+              window.IntersectionObserver = function(callback, options) {
+                var instance = new NativeIO(callback, options);
+                var targets = [];
+                var origObserve = instance.observe.bind(instance);
+                var origUnobserve = instance.unobserve.bind(instance);
+                var origDisconnect = instance.disconnect.bind(instance);
+                instance.observe = function(target) {
+                  if (target && targets.indexOf(target) === -1) targets.push(target);
+                  return origObserve(target);
+                };
+                instance.unobserve = function(target) {
+                  var idx = targets.indexOf(target);
+                  if (idx !== -1) targets.splice(idx, 1);
+                  return origUnobserve(target);
+                };
+                instance.disconnect = function() {
+                  targets.length = 0;
+                  return origDisconnect();
+                };
+                registry.push({ instance: instance, callback: callback, targets: targets });
+                return instance;
+              };
+              window.IntersectionObserver.prototype = NativeIO.prototype;
+            }
+            window.__multiAiTriggerAllIntersections = function() {
+              var count = 0;
+              for (var i = 0; i < registry.length; i++) {
+                var rec = registry[i];
+                if (!rec || typeof rec.callback !== 'function' || !rec.targets.length) continue;
+                var entries = [];
+                for (var j = 0; j < rec.targets.length; j++) {
+                  var target = rec.targets[j];
+                  if (!target || !target.isConnected) continue;
+                  var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 };
+                  entries.push({
+                    target: target,
+                    isIntersecting: true,
+                    intersectionRatio: 1,
+                    boundingClientRect: rect,
+                    intersectionRect: rect,
+                    rootBounds: rect,
+                    time: (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()
+                  });
+                }
+                if (entries.length > 0) {
+                  count += entries.length;
+                  try { rec.callback(entries, rec.instance); } catch (_) {}
+                }
+              }
+              return count;
+            };
+          } catch (_) {}
+        })();
+    """
+
     private val FENCED_CODE_REGEX = Regex("(`{3,})([a-zA-Z0-9_+.-]*)\\s*\\n([\\s\\S]*?)\\n?\\1")
     private val BACKTICK_RUN_REGEX = Regex("`+")
     private val ESCAPE_TAG_REGEX = Regex("<escape>([\\s\\S]*?)</escape>")
@@ -1662,8 +1725,8 @@ object TranscriptExtractor {
                   if (isChatGptShare) {
                     try {
                       var loaderData = window.__reactRouterContext && window.__reactRouterContext.state && window.__reactRouterContext.state.loaderData;
-                     var shareData = loaderData && loaderData['routes/share.${'$'}shareId.(${'$'}action)'] && loaderData['routes/share.${'$'}shareId.(${'$'}action)'].serverResponse && loaderData['routes/share.${'$'}shareId.(${'$'}action)'].serverResponse.data;
-                    if (shareData && shareData.mapping) {
+                      var shareData = loaderData && loaderData['routes/share.${'$'}shareId.(${'$'}action)'] && loaderData['routes/share.${'$'}shareId.(${'$'}action)'].serverResponse && loaderData['routes/share.${'$'}shareId.(${'$'}action)'].serverResponse.data;
+                      if (shareData && shareData.mapping) {
                         processChatGptConversation(shareData);
                         return JSON.stringify({ started: true, supported: true, immediate: true, tier: 1, provider: 'chatgpt' });
                       }
@@ -1905,6 +1968,9 @@ object TranscriptExtractor {
         return """
             (function() {
               try {
+                if (!window.__multiAiIntersectionHookInstalled) {
+                  $INTERSECTION_HOOK_SCRIPT
+                }
                 if (window.__multiAiHydrationState) {
                   if (window.__multiAiHydrationState.timer) {
                     clearTimeout(window.__multiAiHydrationState.timer);
@@ -1926,7 +1992,10 @@ object TranscriptExtractor {
 
                 function promoteLazyResources() {
                   try {
-                    var lazyEls = document.querySelectorAll('main [loading="lazy"], main [data-src]');
+                    if (typeof window.__multiAiTriggerAllIntersections === 'function') {
+                      window.__multiAiTriggerAllIntersections();
+                    }
+                    var lazyEls = document.querySelectorAll('[loading="lazy"], [data-src], [data-srcset]');
                     for (var i = 0; i < lazyEls.length; i++) {
                       var el = lazyEls[i];
                       if (el.getAttribute('loading') === 'lazy') {
@@ -1936,7 +2005,14 @@ object TranscriptExtractor {
                       if (dataSrc && !el.getAttribute('src')) {
                         el.setAttribute('src', dataSrc);
                       }
+                      var dataSrcset = el.getAttribute('data-srcset');
+                      if (dataSrcset && !el.getAttribute('srcset')) {
+                        el.setAttribute('srcset', dataSrcset);
+                      }
                     }
+                    try { window.dispatchEvent(new Event('scroll')); } catch (_) {}
+                    try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+                    try { window.dispatchEvent(new CustomEvent('single-file-lazy-loaded')); } catch (_) {}
                   } catch (_) {}
                 }
 
@@ -2074,12 +2150,15 @@ object TranscriptExtractor {
                     state.lastMutationAt = Date.now();
                   });
                   try {
-                    state.observer.observe(scroller, { childList: true, subtree: true, characterData: true });
+                    state.observer.observe(scroller, { childList: true, subtree: true, characterData: true, attributes: true });
                   } catch (_) {}
                 }
 
                 function finishHydration() {
                   promoteLazyResources();
+                  if (typeof window.__multiAiTriggerAllIntersections === 'function') {
+                    window.__multiAiTriggerAllIntersections();
+                  }
                   if (state.observer) {
                     try { state.observer.disconnect(); } catch (_) {}
                     state.observer = null;
@@ -2128,6 +2207,9 @@ object TranscriptExtractor {
                 function triggerScrollTop(bounceFirst) {
                   try {
                     promoteLazyResources();
+                    if (typeof window.__multiAiTriggerAllIntersections === 'function') {
+                      window.__multiAiTriggerAllIntersections();
+                    }
                     if (bounceFirst) {
                       position.set(Math.min(position.max(), (scroller.clientHeight || 600) * 2));
                     }
@@ -2304,8 +2386,8 @@ object TranscriptExtractor {
                   )) {
                     return true;
                   }
-                  if (normalized.length <= 80 && (
-                    /^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said:|chatgpt said:|assistant:|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(normalized) ||
+                  if (normalized.length <= 120 && (
+                    /^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|assistant|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(normalized) ||
                     /^thought\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)\.?$/i.test(normalized) ||
                     /^found\s+\d+\s+web\s+pages?\.?$/i.test(normalized)
                   )) {
@@ -2463,6 +2545,10 @@ object TranscriptExtractor {
                     'form',
                     'button',
                     '.sr-only',
+                    '.cdk-visually-hidden',
+                    '.visually-hidden',
+                    "[class*='visually-hidden']",
+                    '.query-label',
                     '[hidden]',
                     '[inert]',
                     "[aria-hidden='true']",
@@ -2690,7 +2776,10 @@ object TranscriptExtractor {
                       for (var hc = 0; hc < node.childNodes.length; hc++) {
                         walk(node.childNodes[hc], listContext, nextPreserveNewlines, false);
                       }
-                      var headingBody = textBuffer.join('').replace(/[ \r\n\t]+/g, ' ').trim();
+                      var headingBody = textBuffer.join('')
+                        .replace(/[ \r\n\t]+/g, ' ')
+                        .replace(/^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said)\s*:?\s*/i, '')
+                        .trim();
                       textBuffer = hSaved;
                       if (!headingBody || isBoilerplateString(headingBody)) {
                         return;
@@ -2876,7 +2965,7 @@ object TranscriptExtractor {
                   )) {
                     if (!hasExplicitRole || raw.length <= 200) return true;
                   }
-                  if (!hasExplicitRole && raw.length <= 80 && /^(log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(raw)) {
+                  if (!hasExplicitRole && raw.length <= 120 && /^(?:you said|أنت قلت|gemini said|قال\s*gemini|chatgpt said|claude said|deepseek said|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?\s*:?[.!]?$/i.test(raw)) {
                     return true;
                   }
                   return false;

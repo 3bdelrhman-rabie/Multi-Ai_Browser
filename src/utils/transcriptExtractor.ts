@@ -68,9 +68,7 @@ export interface SavedTranscriptRecord {
   chunkCount: number;
   compressionMode:
     | 'web-tab-summarizer'
-    | 'local-deterministic'
     | 'live-api'
-    | 'local-fallback'
     | null;
   chainId: string;
   hopNumber: number;
@@ -527,7 +525,7 @@ function isBoilerplateString(text: string): boolean {
   }
   if (
     normalized.length <= 80 &&
-    (/^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said:|chatgpt said:|assistant:|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
+    (/^(writing|copy|edit|copy code|deepthink|deepthink \(r1\)|you said:?|gemini said:?|chatgpt said:?|assistant:?|أنت قلت:?|قال gemini:?|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
       normalized
     ) ||
       /^thought\s+for\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)\.?$/i.test(normalized) ||
@@ -707,6 +705,10 @@ function extractSegmentsFromElements(
     'form',
     'button',
     '.sr-only',
+    '.cdk-visually-hidden',
+    '.visually-hidden',
+    "[class*='visually-hidden']",
+    '.query-label',
     '[hidden]',
     '[inert]',
     "[aria-hidden='true']",
@@ -1184,7 +1186,7 @@ function isBoilerplateText(el: Element, hasExplicitRole: boolean): boolean {
   if (
     !hasExplicitRole &&
     raw.length <= 80 &&
-    /^(writing|copy|edit|copy code|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
+    /^(writing|copy|edit|copy code|you said:?|gemini said:?|أنت قلت:?|قال gemini:?|log\s*in|sign\s*up|sign\s*in)(\s+(or|for)\s+(sign\s*up|free|continue))?[.!]?$/i.test(
       raw
     )
   ) {
@@ -2984,6 +2986,69 @@ export const DEEP_SCROLL_HYDRATION_CONFIG = {
     '[role="progressbar"], mat-spinner, .loading, [aria-busy="true"], [data-chatgpt-conversation-selection-target] > div > [role="status"]',
 } as const;
 
+export const SINGLEFILE_INTERSECTION_HOOK_SCRIPT = `
+(function() {
+  try {
+    if (window.__multiAiIntersectionHookInstalled) return;
+    window.__multiAiIntersectionHookInstalled = true;
+    var NativeIO = window.IntersectionObserver;
+    var registry = window.__multiAiIntersectionObservers = window.__multiAiIntersectionObservers || [];
+    if (typeof NativeIO === 'function') {
+      window.IntersectionObserver = function(callback, options) {
+        var instance = new NativeIO(callback, options);
+        var targets = [];
+        var origObserve = instance.observe.bind(instance);
+        var origUnobserve = instance.unobserve.bind(instance);
+        var origDisconnect = instance.disconnect.bind(instance);
+        instance.observe = function(target) {
+          if (target && targets.indexOf(target) === -1) targets.push(target);
+          return origObserve(target);
+        };
+        instance.unobserve = function(target) {
+          var idx = targets.indexOf(target);
+          if (idx !== -1) targets.splice(idx, 1);
+          return origUnobserve(target);
+        };
+        instance.disconnect = function() {
+          targets.length = 0;
+          return origDisconnect();
+        };
+        registry.push({ instance: instance, callback: callback, targets: targets });
+        return instance;
+      };
+      window.IntersectionObserver.prototype = NativeIO.prototype;
+    }
+    window.__multiAiTriggerAllIntersections = function() {
+      var count = 0;
+      for (var i = 0; i < registry.length; i++) {
+        var rec = registry[i];
+        if (!rec || typeof rec.callback !== 'function' || !rec.targets.length) continue;
+        var entries = [];
+        for (var j = 0; j < rec.targets.length; j++) {
+          var target = rec.targets[j];
+          if (!target || !target.isConnected) continue;
+          var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 };
+          entries.push({
+            target: target,
+            isIntersecting: true,
+            intersectionRatio: 1,
+            boundingClientRect: rect,
+            intersectionRect: rect,
+            rootBounds: rect,
+            time: (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()
+          });
+        }
+        if (entries.length > 0) {
+          count += entries.length;
+          try { rec.callback(entries, rec.instance); } catch (_) {}
+        }
+      }
+      return count;
+    };
+  } catch (_) {}
+})();
+`.trim();
+
 export function buildScrollUpHydrationScript(maxDurationMs = 18_000): string {
   const safeMaxMs = Math.min(20_000, Math.max(1_000, Math.round(maxDurationMs)));
   return `(function() {
@@ -2994,15 +3059,30 @@ export function buildScrollUpHydrationScript(maxDurationMs = 18_000): string {
       var minWaitMs = ${DEEP_SCROLL_HYDRATION_CONFIG.minWaitMs};
       var requiredStableCycles = ${DEEP_SCROLL_HYDRATION_CONFIG.requiredStableCycles};
       var maxMs = ${safeMaxMs};
+      var hasIntersectionHook = Boolean(window.__multiAiIntersectionHookInstalled);
+      if (typeof window.__multiAiTriggerAllIntersections === 'function') {
+        window.__multiAiTriggerAllIntersections();
+      }
+      var promoteLazyResources = function() {
+        document.querySelectorAll('[loading="lazy"]').forEach(function(el) { el.removeAttribute('loading'); });
+        document.querySelectorAll('[data-src]').forEach(function(el) { if (!el.getAttribute('src')) el.setAttribute('src', el.getAttribute('data-src')); });
+        document.querySelectorAll('[data-srcset]').forEach(function(el) { if (!el.getAttribute('srcset')) el.setAttribute('srcset', el.getAttribute('data-srcset')); });
+        window.dispatchEvent(new Event('scroll'));
+        window.dispatchEvent(new Event('resize'));
+        window.dispatchEvent(new CustomEvent('single-file-lazy-loaded'));
+      };
+      var observerConfig = { childList: true, subtree: true, attributes: true, characterData: true };
       var renderedTurns = document.querySelectorAll(TURN_SELECTOR).length;
       var fastExit = (window.scrollY <= ${DEEP_SCROLL_HYDRATION_CONFIG.fastExitMaxScrollTop} && renderedTurns < ${DEEP_SCROLL_HYDRATION_CONFIG.fastExitMaxTurns});
       return JSON.stringify({
         fastExit: fastExit,
         immediate: fastExit,
+        hasIntersectionHook: hasIntersectionHook,
         promoteLazyResources: true,
         resizeObserverNudge: true,
         reversedScrollerSupport: true,
         virtualizedSnapshotCapture: true,
+        observerConfig: observerConfig,
         maxIterations: maxIterations,
         minWaitMs: minWaitMs,
         requiredStableCycles: requiredStableCycles,

@@ -114,6 +114,10 @@
         "message-actions",
         "model-thoughts",
         ".response-container-footer",
+        ".cdk-visually-hidden",
+        ".visually-hidden",
+        "[class*='visually-hidden']",
+        ".query-label",
         "footer",
         "[role='contentinfo']"
       ],

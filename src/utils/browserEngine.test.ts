@@ -38,9 +38,11 @@ import {
   loadUnsentDraftBackup,
   markTabCooldown,
   navigateTab,
+  normalizeConversationChainKey,
   parsePersistedBrowserSession,
   reloadTab,
   removeAccountTab,
+  resetTabHome,
   resolveDownloadFileName,
   resolveEffectiveUserAgent,
   resolveProviderCookieKey,
@@ -69,6 +71,7 @@ import {
   DEFAULT_QUOTA_TRIGGERS,
   DEEP_SCROLL_HYDRATION_CONFIG,
   LONG_CHAT_STEP_INCREMENT_CHARS,
+  SINGLEFILE_INTERSECTION_HOOK_SCRIPT,
   buildChatMarkdownDownloadFilename,
   buildScrollUpHydrationScript,
   buildTimestampFilename,
@@ -91,15 +94,16 @@ import {
   QUICK_PROVIDER_PRESETS,
   ZERO_INFO_LOSS_SYSTEM_PROMPT,
   buildCombinedChainInput,
-  buildDeterministicHandoffBrief,
-  buildDeterministicHandoffBriefDetailed,
   buildHandoffFilename,
+  buildWebTabSummarizerPrompt,
   compressTranscriptWithSettings,
   estimateTokenCount,
   hasFiveSectionHeadings,
+  isLoopbackUrl,
   sanitizeCompressionSettings,
   sanitizeTranscriptNoise,
   splitMarkdownIntoChunks,
+  testExternalApiConnection,
   validateAndRepairExternalSummary,
   wrapWithSafeCodeFence,
 } from './compressionEngine';
@@ -283,6 +287,7 @@ test('multi-hop relay chain merges previous handoff brief with new transcript tu
   assert.ok(combined.includes('PREVIOUS HANDOFF BRIEF (CHAIN chain_alpha · HOP 1)'));
   assert.ok(combined.includes('NEW CONVERSATION TURNS (HOP 2)'));
 
+  let receivedPrompt = '';
   const res = await compressTranscriptWithSettings({
     markdown: hop2Transcript,
     providerLabel: 'Claude #2',
@@ -291,13 +296,29 @@ test('multi-hop relay chain merges previous handoff brief with new transcript tu
     previousHandoffBrief: hop1Brief,
     chainId: 'chain_alpha',
     hopNumber: 2,
+    webTabSummarize: async (_tabId, promptText) => {
+      receivedPrompt = promptText;
+      return [
+        '## 1. Core Objective & Current Goal',
+        'Hop #2: Continue building persistent browser.',
+        '## 2. Locked Decisions & Constraints',
+        'Must preserve CookieManager partitioning across slots.',
+        '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+        'SessionIsolationManager.kt, SessionStateRepository.kt',
+        '## 4. Unresolved Bugs / Edge Cases',
+        'Verify blob: URL download bridge on Android 10+.',
+        '## 5. Immediate Next Action',
+        'Wire DataStore flow in MainActivity.',
+      ].join('\n\n');
+    },
   });
 
-  // Hop #2 must preserve Hop #1 identifiers & decisions alongside Hop #2 turns
+  assert.equal(res.compressionMode, 'web-tab-summarizer');
+  assert.ok(receivedPrompt.includes('SessionIsolationManager.kt'));
+  assert.ok(receivedPrompt.includes('SessionStateRepository.kt'));
   assert.ok(res.handoffBriefText.includes('SessionIsolationManager.kt'));
   assert.ok(res.handoffBriefText.includes('SessionStateRepository.kt'));
   assert.ok(res.handoffBriefText.includes('Verify blob: URL download bridge'));
-  assert.ok(res.handoffBriefText.includes('Hop #2'));
 });
 
 test('scraper_profiles.json parses all 4 AI providers with quotaTriggers, inputSelectors, and fileInputSelector', () => {
@@ -426,22 +447,59 @@ test('compressionEngine enforces strict 5-section Zero-Information-Loss prompt a
   const chunks = splitMarkdownIntoChunks(longTranscript, 500);
   assert.ok(chunks.length > 1, 'Expected transcript to split into multiple chunks');
 
-  const result = await compressTranscriptWithSettings({
-    markdown: longTranscript,
-    providerLabel: 'ChatGPT',
-    sourceUrl: 'https://chatgpt.com',
-    settings: {
-      ...DEFAULT_COMPRESSION_SETTINGS,
-      chunkSizeChars: 500,
-    },
-  });
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    fetchCalls += 1;
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      messages?: Array<{ content?: string }>;
+    };
+    const userMsg = body.messages?.[1]?.content ?? '';
+    const isReducePhase = userMsg.includes('Synthesize the following chronological chunk extractions');
+    const content = isReducePhase
+      ? [
+          '## 1. Core Objective & Current Goal',
+          'Implement CompressionService.kt and ChatTranscriptEntity.kt.',
+          '## 2. Locked Decisions & Constraints',
+          'Keep strict 5-section output.',
+          '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+          'CompressionService.kt, ChatTranscriptEntity.kt',
+          '## 4. Unresolved Bugs / Edge Cases',
+          'None.',
+          '## 5. Immediate Next Action',
+          'Verify Room DAO tests.',
+        ].join('\n\n')
+      : 'Chunk notes: CompressionService.kt and ChatTranscriptEntity.kt';
+    return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
 
-  assert.equal(result.usedMapReduce, true);
-  assert.equal(result.chunkCount, chunks.length);
-  for (const heading of HANDOFF_SECTION_HEADERS) {
-    assert.ok(result.handoffBriefText.includes(heading), `Brief missing ${heading}`);
+  try {
+    const result = await compressTranscriptWithSettings({
+      markdown: longTranscript,
+      providerLabel: 'ChatGPT',
+      sourceUrl: 'https://chatgpt.com',
+      settings: {
+        ...DEFAULT_COMPRESSION_SETTINGS,
+        summarizationMode: 'external_api',
+        apiKey: 'sk-test-map-reduce',
+        chunkSizeChars: 500,
+      },
+    });
+
+    assert.equal(result.compressionMode, 'live-api');
+    assert.equal(result.usedMapReduce, true);
+    assert.equal(result.chunkCount, chunks.length);
+    assert.equal(fetchCalls, chunks.length + 1);
+    for (const heading of HANDOFF_SECTION_HEADERS) {
+      assert.ok(result.handoffBriefText.includes(heading), `Brief missing ${heading}`);
+    }
+    assert.ok(result.handoffBriefText.includes('CompressionService.kt'));
+  } finally {
+    globalThis.fetch = originalFetch;
   }
-  assert.ok(result.handoffBriefText.includes('CompressionService.kt'));
 });
 
 test('startFreshChatTab and attachFileToTab update target tab history and file attachments cleanly', () => {
@@ -626,45 +684,72 @@ test('Topic Workspaces decouple topics from account slots, restore URLs/slots on
   assert.equal(restored.topics[0].activeAccountSlotId, 'gemini-1');
 });
 
-test('Operit-Style Smart Local Compactor defaults to cookie-free local_deterministic and preserves 6-turn verbatim tail', async () => {
-  assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizationMode, 'local_deterministic');
+test('Real-AI Summarizer defaults to Cookie-Safe Web-Tab AI and rejects empty/malformed responses without local fallback', async () => {
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizationMode, 'web_tab');
   assert.equal(DEFAULT_COMPRESSION_SETTINGS.summarizerTabId, 'deepseek-1');
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.baseUrl, 'https://api.kilo.ai/api/gateway');
+  assert.equal(DEFAULT_COMPRESSION_SETTINGS.modelName, 'kilo/auto');
 
-  let invokedWebTab = false;
   const multiTurnTranscript = [
     '## User\n\nPrompt 1: inspect TopicEntity.kt\n\n---\n\n## Claude\n\nAssistant 1 early reply',
-    '## User\n\nPrompt 2: inspect TopicDao.kt\n\n---\n\n## Claude\n\nAssistant 2 reply',
-    '## User\n\nPrompt 3: check BrowserDatabase.kt\n\n---\n\n## Claude\n\nAssistant 3 reply',
-    '## User\n\nPrompt 4: wire CompressionService.kt\n\n---\n\n## Claude\n\nAssistant 4 reply',
-    '## User\n\nPrompt 5: verify WebViewPool.kt\n\n---\n\n## Claude\n\nAssistant 5 latest reply\n\n```kotlin\nconst val MAX_ACTIVE_WEBVIEWS = 2\n```',
+    '## User\n\nPrompt 2: verify WebViewPool.kt\n\n---\n\n## Claude\n\n```kotlin\nconst val MAX_ACTIVE_WEBVIEWS = 2\n```',
   ].join('\n---\n');
 
-  // Legacy web_tab mode also routes cleanly to cookie-free local-deterministic without calling webTabSummarize
-  const localResult = await compressTranscriptWithSettings({
+  let calledTabId = '';
+  let capturedPrompt = '';
+  const validWebTabRes = await compressTranscriptWithSettings({
     markdown: multiTurnTranscript,
     providerLabel: 'Claude #1',
     sourceUrl: 'https://claude.ai/chat/99',
     settings: DEFAULT_COMPRESSION_SETTINGS,
-    webTabSummarize: async () => {
-      invokedWebTab = true;
-      return 'SHOULD_NOT_BE_CALLED';
+    webTabSummarize: async (tabId, promptText) => {
+      calledTabId = tabId;
+      capturedPrompt = promptText;
+      return [
+        '## 1. Core Objective & Current Goal',
+        'Inspect TopicEntity.kt and WebViewPool.kt.',
+        '## 2. Locked Decisions & Constraints',
+        'Preserve MAX_ACTIVE_WEBVIEWS = 2.',
+        '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+        'TopicEntity.kt, WebViewPool.kt',
+        '## 4. Unresolved Bugs / Edge Cases',
+        'None.',
+        '## 5. Immediate Next Action',
+        'Verify persistence.',
+      ].join('\n\n');
     },
   });
 
-  assert.equal(invokedWebTab, false);
-  assert.equal(localResult.compressionMode, 'local-deterministic');
-  assert.ok(localResult.handoffBriefText.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
-  assert.ok(localResult.handoffBriefText.includes('### Verbatim Tail Window (Last 6 Turns — 100% Untouched)'));
-  for (let i = 1; i <= 5; i += 1) {
-    assert.ok(localResult.handoffBriefText.includes(`Prompt ${i}:`), `Missing Prompt ${i}`);
-  }
-  assert.equal(localResult.handoffBriefText.includes('Assistant 1 early reply'), false);
-  for (let i = 3; i <= 5; i += 1) {
-    assert.ok(localResult.handoffBriefText.includes(`Assistant ${i}`), `Missing tail Assistant ${i}`);
-  }
-  assert.ok(localResult.handoffBriefText.includes('const val MAX_ACTIVE_WEBVIEWS = 2'));
-  assert.ok(localResult.handoffBriefText.includes('TopicEntity.kt'));
-  assert.ok(localResult.handoffBriefText.includes('WebViewPool.kt'));
+  assert.equal(calledTabId, 'deepseek-1');
+  assert.ok(capturedPrompt.includes('TopicEntity.kt'));
+  assert.equal(validWebTabRes.compressionMode, 'web-tab-summarizer');
+  assert.ok(validWebTabRes.handoffBriefText.includes('### Verbatim Tail Window'));
+  assert.ok(validWebTabRes.handoffBriefText.includes('const val MAX_ACTIVE_WEBVIEWS = 2'));
+
+  // Empty response or missing delegate throws explicit error instead of faking a local brief
+  await assert.rejects(
+    () =>
+      compressTranscriptWithSettings({
+        markdown: multiTurnTranscript,
+        providerLabel: 'Claude #1',
+        sourceUrl: 'https://claude.ai/chat/99',
+        settings: DEFAULT_COMPRESSION_SETTINGS,
+        webTabSummarize: async () => '   ',
+      }),
+    /empty response/i
+  );
+
+  await assert.rejects(
+    () =>
+      compressTranscriptWithSettings({
+        markdown: multiTurnTranscript,
+        providerLabel: 'Claude #1',
+        sourceUrl: 'https://claude.ai/chat/99',
+        settings: DEFAULT_COMPRESSION_SETTINGS,
+        webTabSummarize: async () => 'Unstructured reply without the 5 headings',
+      }),
+    /5 required handoff sections/i
+  );
 });
 
 test('LRU WebView Pool caps active WebViews at 2, preserves evicted URL & auth, and restores seamlessly', () => {
@@ -724,7 +809,7 @@ test('Quota-aware transfer toggle defaults OFF for strict-quota Claude and only 
   assert.equal(shouldDefaultAttachRawMd(0, false), false);
 });
 
-test('High-Density Lossless State Transfer prompt & Operit two-tier compiler strip older pleasantries while keeping code, schemas, constraints, and 6-turn tail verbatim', () => {
+test('External AI mode requires API key for remote hosts, allows loopback proxies, and throws explicit HTTP errors', async () => {
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('High-Density Lossless State Transfer'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('>90%'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
@@ -733,34 +818,86 @@ test('High-Density Lossless State Transfer prompt & Operit two-tier compiler str
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('exact file paths'));
   assert.ok(ZERO_INFO_LOSS_SYSTEM_PROMPT.includes('data schemas'));
 
-  const transcript = [
-    '## User\n\nImplement TopicEntity schema in app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt. Must never drop activeChainId.',
-    '## Claude #1\n\nSure! Happy to help! Early exploratory greeting.',
-    '## User\n\nAdd TopicDao interface.',
-    '## Claude #1\n\nAdded TopicDao upsert.',
-    '## User\n\nWire BrowserDatabase v4.',
-    '## Claude #1\n\nRegistered TopicEntity in BrowserDatabase.kt.',
-    '## User\n\nVerify Room annotation.',
-    '## Claude #1\n\nFinal Room schema:\n\n```kotlin\n@Entity(tableName = "topics")\ndata class TopicEntity(val topicId: String, val activeChainId: String?)\n```',
+  assert.equal(isLoopbackUrl('http://127.0.0.1:8080/v1'), true);
+  assert.equal(isLoopbackUrl('http://localhost:11434/v1'), true);
+  assert.equal(isLoopbackUrl('https://api.kilo.ai/api/gateway'), false);
+
+  const sampleTranscript = [
+    '## User\n\nImplement TopicEntity schema in TopicEntity.kt.',
+    '## Claude #1\n\n```kotlin\n@Entity(tableName = "topics")\ndata class TopicEntity(val topicId: String)\n```',
   ].join('\n---\n');
 
-  const brief = buildDeterministicHandoffBrief({
-    markdown: transcript,
-    providerLabel: 'Claude #1',
-    sourceUrl: 'https://claude.ai/chat/101',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-  });
+  // Remote host without API key MUST fail explicitly (never fall back locally)
+  await assert.rejects(
+    () =>
+      compressTranscriptWithSettings({
+        markdown: sampleTranscript,
+        providerLabel: 'Claude #1',
+        sourceUrl: 'https://claude.ai/chat/101',
+        settings: sanitizeCompressionSettings({
+          summarizationMode: 'external_api',
+          baseUrl: 'https://api.kilo.ai/api/gateway',
+          apiKey: '',
+          modelName: 'kilo/auto',
+        }),
+      }),
+    /Missing API key/i
+  );
 
-  assert.ok(brief.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
-  assert.equal(brief.includes('Sure!'), false);
-  assert.equal(brief.includes('Happy to help!'), false);
-  assert.equal(brief.includes('Early exploratory greeting.'), false);
-  assert.ok(brief.includes('### Verbatim Tail Window (Last 6 Turns — 100% Untouched)'));
-  assert.ok(brief.includes('Added TopicDao upsert.'));
-  assert.ok(brief.includes('app/src/main/java/com/multiai/browser/data/local/TopicEntity.kt'));
-  assert.ok(brief.includes('@Entity(tableName = "topics")'));
-  assert.ok(brief.includes('Must never drop activeChainId'));
+  // HTTP 401 surfaces explicit endpoint error (no silent fallback)
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('Invalid API key', { status: 401 })) as typeof fetch;
+  try {
+    await assert.rejects(
+      () =>
+        compressTranscriptWithSettings({
+          markdown: sampleTranscript,
+          providerLabel: 'Claude #1',
+          sourceUrl: 'https://claude.ai/chat/101',
+          settings: sanitizeCompressionSettings({
+            summarizationMode: 'external_api',
+            baseUrl: 'https://api.kilo.ai/api/gateway',
+            apiKey: 'bad-key',
+            modelName: 'kilo/auto',
+          }),
+        }),
+      /401/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Loopback proxy works without an API key
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: HANDOFF_SECTION_HEADERS.map((h) => `${h}\n- Preserved TopicEntity.kt`).join('\n\n'),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as typeof fetch;
+  try {
+    const localProxyRes = await compressTranscriptWithSettings({
+      markdown: sampleTranscript,
+      providerLabel: 'Claude #1',
+      sourceUrl: 'https://claude.ai/chat/101',
+      settings: sanitizeCompressionSettings({
+        summarizationMode: 'external_api',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        apiKey: '',
+        modelName: 'qwen2.5-coder',
+      }),
+    });
+    assert.equal(localProxyRes.compressionMode, 'live-api');
+    assert.ok(localProxyRes.handoffBriefText.includes('TopicEntity.kt'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('Account Cooldown Timers mark 5h countdown, format remaining time, persist across reload, and clear cleanly', () => {
@@ -2044,7 +2181,7 @@ test('Multi-turn wrapper prevention splits outer wrappers and deterministic comp
   assert.ok(extracted.markdownContent.includes('### Turn 3\n\nPrompt B'));
   assert.ok(extracted.markdownContent.includes('### Turn 4\n\nAnswer B'));
 
-  // Local deterministic compression handles ### Turn N headings (odd=user, even=assistant)
+  // Real AI web_tab + external_api parse ### Turn N transcripts and preserve Verbatim Tail Window
   const numberedTranscript = [
     '### Turn 1\n\nPrompt 1: inspect TopicEntity.kt',
     '### Turn 2\n\nAssistant 1 early reply',
@@ -2062,12 +2199,22 @@ test('Multi-turn wrapper prevention splits outer wrappers and deterministic comp
     markdown: numberedTranscript,
     providerLabel: 'ChatGPT',
     sourceUrl: 'https://chatgpt.com/c/wrapped',
-    settings: { ...DEFAULT_COMPRESSION_SETTINGS, summarizationMode: 'local_deterministic' },
+    settings: DEFAULT_COMPRESSION_SETTINGS,
+    webTabSummarize: async () =>
+      [
+        '## 1. Core Objective & Current Goal',
+        'Verify SessionIsolationManager.kt and WebViewPool.kt.',
+        '## 2. Locked Decisions & Constraints',
+        'Final constraint must keep data-mode and accounts.google.com.',
+        '## 3. Exact Technical State (Code, File Paths, Variables, APIs)',
+        'TopicEntity.kt, SessionIsolationManager.kt, WebViewPool.kt',
+        '## 4. Unresolved Bugs / Edge Cases',
+        'None.',
+        '## 5. Immediate Next Action',
+        'Run build check.',
+      ].join('\n\n'),
   });
-  assert.ok(compressed.handoffBriefText.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
-  assert.ok(compressed.handoffBriefText.includes('Prompt 1:'));
-  assert.ok(compressed.handoffBriefText.includes('Prompt 5:'));
-  assert.equal(compressed.handoffBriefText.includes('Assistant 1 early reply'), false);
+  assert.ok(compressed.handoffBriefText.includes('### Verbatim Tail Window'));
   assert.ok(compressed.handoffBriefText.includes('Assistant 5 latest reply'));
   assert.ok(compressed.handoffBriefText.includes('AppCompatDelegate.setDefaultNightMode'));
 });
@@ -2119,8 +2266,7 @@ test('Android Google Sign-In cookie preservation, cookie-free summarization, and
     'utf-8'
   );
   assert.ok(browserVm.includes('getOrCreateAsync'));
-  assert.ok(browserVm.includes('webTabDelegate = null'));
-  assert.equal(browserVm.includes('runBackgroundWebTabSummarizer'), false);
+  assert.ok(browserVm.includes('webTabDelegate = webTabDelegate'));
   assert.ok(browserVm.includes('buildScrollUpHydrationScript(18_000L)'));
   assert.ok(browserVm.includes('withTimeoutOrNull(18_500L)'));
 });
@@ -2239,33 +2385,73 @@ test('attachMarkdownFileToDomContainer dispatches synthetic paste and updates in
   assert.deepEqual(fileInputEvents, ['input', 'change']);
 });
 
-test('Quick Provider Presets expose Operit Smart Local default, Pollinations AI keyless, NVIDIA NIM, OpenRouter, and Local Proxy', () => {
-  const localDefault = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'local-deterministic');
-  assert.ok(localDefault);
-  assert.equal(localDefault.summarizationMode, 'local_deterministic');
+test('Quick Provider Presets expose 6 real-AI presets (Kilo, Gemini Free, Groq, OpenRouter, NVIDIA, Web-Tab) and Test Connection', async () => {
+  assert.deepEqual(
+    QUICK_PROVIDER_PRESETS.map((p) => p.id),
+    ['kilo', 'gemini-free', 'groq', 'openrouter', 'nvidia', 'web-tab']
+  );
 
-  const pollinations = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'pollinations');
-  assert.ok(pollinations);
-  assert.equal(pollinations.baseUrl, 'https://text.pollinations.ai/openai');
-  assert.equal(pollinations.modelName, 'openai');
-  assert.equal(pollinations.clearApiKey, true);
+  const kilo = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'kilo')!;
+  assert.equal(kilo.baseUrl, 'https://api.kilo.ai/api/gateway');
+  assert.equal(kilo.modelName, 'kilo/auto');
 
-  const nvidia = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'nvidia');
-  assert.ok(nvidia);
+  const geminiFree = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'gemini-free')!;
+  assert.equal(geminiFree.baseUrl, 'https://generativelanguage.googleapis.com/v1beta/openai');
+  assert.equal(geminiFree.modelName, 'gemini-2.5-flash');
+
+  const groq = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'groq')!;
+  assert.equal(groq.baseUrl, 'https://api.groq.com/openai/v1');
+  assert.equal(groq.modelName, 'llama-3.3-70b-versatile');
+
+  const openrouter = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'openrouter')!;
+  assert.equal(openrouter.baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(openrouter.modelName, 'deepseek/deepseek-r1:free');
+
+  const nvidia = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'nvidia')!;
   assert.equal(nvidia.baseUrl, 'https://integrate.api.nvidia.com/v1');
   assert.equal(nvidia.modelName, 'meta/llama-3.1-70b-instruct');
 
-  const openrouter = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'openrouter');
-  assert.ok(openrouter);
-  assert.equal(openrouter.baseUrl, 'https://openrouter.ai/api/v1');
-  assert.equal(openrouter.modelName, 'google/gemini-2.0-flash-exp:free');
+  const webTab = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'web-tab')!;
+  assert.equal(webTab.summarizationMode, 'web_tab');
 
-  const localProxy = QUICK_PROVIDER_PRESETS.find((p) => p.id === 'local-proxy');
-  assert.ok(localProxy);
-  assert.equal(localProxy.baseUrl, 'http://127.0.0.1:8080/v1');
+  // Test Connection checks
+  const webTabOk = await testExternalApiConnection(DEFAULT_COMPRESSION_SETTINGS);
+  assert.equal(webTabOk.ok, true);
+
+  const remoteMissingKey = await testExternalApiConnection(
+    sanitizeCompressionSettings({
+      summarizationMode: 'external_api',
+      baseUrl: kilo.baseUrl,
+      apiKey: '',
+      modelName: kilo.modelName,
+    })
+  );
+  assert.equal(remoteMissingKey.ok, false);
+  assert.match(remoteMissingKey.message, /API key is required/i);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+  try {
+    const liveOk = await testExternalApiConnection(
+      sanitizeCompressionSettings({
+        summarizationMode: 'external_api',
+        baseUrl: kilo.baseUrl,
+        apiKey: 'sk-live-test',
+        modelName: kilo.modelName,
+      })
+    );
+    assert.equal(liveOk.ok, true);
+    assert.match(liveOk.message, /Connected to kilo\/auto/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
-test('Operit two-tier compaction, cookie-free summarization, 18s deep-scroll hydrator, fixed CompressionServiceTest, and CI configs are synced', () => {
+test('Real-AI summarization, SingleFile IntersectionObserver hook, cross-chat chain reset, CompressionServiceTest, and CI configs are synced', () => {
   const readApp = (relPath: string) =>
     fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
 
@@ -2277,9 +2463,15 @@ test('Operit two-tier compaction, cookie-free summarization, 18s deep-scroll hyd
   assert.ok(browserVm.includes('lastThresholdAlertCharCountByTab'));
   assert.ok(browserVm.includes('extractTranscriptWithHydration'));
   assert.ok(browserVm.includes('Hydrating full chat history...'));
+  assert.ok(browserVm.includes('Summarizing conversation with AI...'));
+  assert.ok(browserVm.includes('SummarizationErrorState'));
+  assert.ok(browserVm.includes('activeChainSourceKey'));
+  assert.ok(browserVm.includes('pendingChainContinuation'));
   assert.ok(browserVm.includes('buildAttachMarkdownFileScript'));
 
   const transcriptExtractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  assert.ok(transcriptExtractorKt.includes('INTERSECTION_HOOK_SCRIPT'));
+  assert.ok(transcriptExtractorKt.includes('__multiAiTriggerAllIntersections'));
   assert.ok(transcriptExtractorKt.includes('buildScrollUpHydrationScript(maxDurationMs: Long = 18_000L)'));
   assert.ok(transcriptExtractorKt.includes('maxIterations: 25'));
   assert.ok(transcriptExtractorKt.includes('waitedMs < 1800'));
@@ -2293,22 +2485,30 @@ test('Operit two-tier compaction, cookie-free summarization, 18s deep-scroll hyd
   assert.ok(compressionServiceKt.includes('High-Density Lossless State Transfer'));
   assert.ok(compressionServiceKt.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
   assert.ok(compressionServiceKt.includes('CookieJar.NO_COOKIES'));
+  assert.ok(compressionServiceKt.includes('testConnection'));
+  assert.ok(compressionServiceKt.includes('isLoopbackHost'));
+  assert.ok(compressionServiceKt.includes('normalizeConversationChainKey'));
+  assert.equal(compressionServiceKt.includes('local-fallback'), false);
+  assert.equal(compressionServiceKt.includes('compressDeterministicLocal'), false);
   assert.ok(compressionServiceKt.includes("button[data-testid='send-button']"));
   assert.ok(compressionServiceKt.includes('.send-button'));
 
   const compressionSettingsRepo = readApp('app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt');
-  assert.ok(compressionSettingsRepo.includes('SummarizationMode = SummarizationMode.LOCAL_DETERMINISTIC'));
+  assert.ok(compressionSettingsRepo.includes('SummarizationMode = SummarizationMode.WEB_TAB_SUMMARIZER'));
+  assert.equal(compressionSettingsRepo.includes('LOCAL_DETERMINISTIC'), false);
+  assert.ok(compressionSettingsRepo.includes('https://api.kilo.ai/api/gateway'));
+  assert.ok(compressionSettingsRepo.includes('https://api.groq.com/openai/v1'));
 
   const compressionTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
   assert.equal(compressionTestKt.includes('Self-Sufficient State Snapshot'), false);
-  assert.ok(compressionTestKt.includes('[CONTEXT COMPACTION — VERIFIED STATE]'));
+  assert.equal(compressionTestKt.includes('local-fallback'), false);
   assert.ok(compressionTestKt.includes('CookieJar.NO_COOKIES'));
+  assert.ok(compressionTestKt.includes('normalizeConversationChainKeySeparatesFreshHomesFromSpecificThreads'));
 
   const settingsScreenKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
-  assert.ok(settingsScreenKt.includes('text.pollinations.ai/openai'));
-  assert.ok(settingsScreenKt.includes('integrate.api.nvidia.com'));
-  assert.ok(settingsScreenKt.includes('openrouter.ai'));
-  assert.ok(settingsScreenKt.includes('Operit Local (Offline)'));
+  assert.ok(settingsScreenKt.includes('Real AI Summarization Engine'));
+  assert.ok(settingsScreenKt.includes('Test Connection'));
+  assert.equal(settingsScreenKt.includes('Operit Local (Offline)'), false);
 
   const handoffInjectorKt = readApp('app/src/main/java/com/multiai/browser/scraper/HandoffInjector.kt');
   assert.ok(handoffInjectorKt.includes('buildAttachMarkdownFileScript'));
@@ -2325,6 +2525,7 @@ test('Operit two-tier compaction, cookie-free summarization, 18s deep-scroll hyd
   const webViewPoolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
   assert.ok(webViewPoolKt.includes('FORCE_DARK'));
   assert.ok(webViewPoolKt.includes('LAYER_TYPE_HARDWARE'));
+  assert.ok(webViewPoolKt.includes('INTERSECTION_HOOK_SCRIPT'));
 
   // Preserve GitHub Actions CI fixes
   const libsToml = readApp('gradle/libs.versions.toml');
@@ -3158,75 +3359,22 @@ test('Part 3: Roo noise scrubbing strips <think>/[Thinking Process]/base64 while
   assert.ok(estimateTokenCount(scrubbed) > 5);
 });
 
-test('Part 3: Cline code deduplication supersedes stale revisions, avoids tail duplication, and maintains >=90% retention', () => {
-  const transcript = [
-    '## User\n\nWrite WebViewPool.kt selectTab.',
-    '## Claude #1\n\nInitial draft:\n\n```kotlin\nfun selectTab(id: String) {\n  println("old_buggy_version")\n}\n```',
-    '## User\n\nStep 2.',
-    '## Claude #1\n\nStep 2 reply.',
-    '## User\n\nStep 3.',
-    '## Claude #1\n\nStep 3 reply.',
-    '## User\n\nStep 4.',
-    '## Claude #1\n\nStep 4 reply.',
-    '## User\n\nFix selectTab now.',
-    '## Claude #1\n\nUpdated implementation:\n\n```kotlin\nfun selectTab(id: String) {\n  println("latest_verified_version")\n}\n```',
-  ].join('\n---\n');
-
-  const detailed = buildDeterministicHandoffBriefDetailed({
-    markdown: transcript,
-    providerLabel: 'Claude #1',
-    sourceUrl: 'https://claude.ai/chat/1',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-  });
-
-  assert.ok(detailed.supersededCodeBlockCount >= 1);
-  assert.equal(detailed.briefText.includes('old_buggy_version'), false);
-  assert.ok(detailed.briefText.includes('latest_verified_version'));
-  assert.equal(detailed.briefText.match(/latest_verified_version/g)?.length, 1);
-  assert.ok(detailed.retentionScorePercent >= 90);
-});
-
-test('Part 3: User corrections stay pinned, resolved bugs retire from Section 4, and multi-hop canonical rollup avoids metadata bloat', () => {
-  const hop1 = buildDeterministicHandoffBrief({
-    markdown: [
-      '## User\n\nError: CookieJar drops Google cookies on reload.',
-      '## ChatGPT\n\nInvestigating CookieManager.',
-      '## User\n\nDon\'t use pauseTimers globally; instead use per-instance onPause.',
-      '## ChatGPT\n\nFixed CookieJar drops Google cookies by flushing synchronously.',
-      '## User\n\nError: Blob download filename stays generic.',
-      '## ChatGPT\n\nStill reproducing blob download filename issue.',
-    ].join('\n---\n'),
-    providerLabel: 'ChatGPT #1',
-    sourceUrl: 'https://chatgpt.com/c/1',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-    chainId: 'chain_p3',
-    hopNumber: 1,
-  });
-
-  assert.ok(hop1.includes('User Correction (Do Not Regress)'));
-  assert.ok(hop1.includes("Don't use pauseTimers globally"));
-  assert.ok(hop1.includes('Resolved (prior Turn 1)'));
-  assert.ok(hop1.includes('Open issue (Turn 5)'));
-
-  const hop2 = buildDeterministicHandoffBrief({
-    markdown: '## User\n\nContinue SessionIsolationManagerTest.kt.',
-    providerLabel: 'ChatGPT #2',
-    sourceUrl: 'https://chatgpt.com/c/2',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-    previousHandoffBrief: hop1,
-    chainId: 'chain_p3',
+test('Part 3: Web-Tab prompt builder enforces multi-hop merge guidance and budget instructions', () => {
+  const prompt = buildWebTabSummarizerPrompt({
+    combinedInput: '# PREVIOUS HANDOFF BRIEF (CHAIN ch1 · HOP 1)\nOld goal\n\n---\n\n# NEW CONVERSATION TURNS (HOP 2)\n## User\n\nContinue SessionIsolationManagerTest.kt.',
+    previousHandoffBrief: 'Old goal',
+    chainId: 'ch1',
     hopNumber: 2,
+    targetBudgetChars: 12_000,
   });
 
-  assert.equal(hop2.includes('Hop #1 source:'), false);
-  assert.ok(hop2.includes('Hop #2 source:'));
-  assert.ok(hop2.includes("Don't use pauseTimers globally"));
+  assert.ok(prompt.includes('MULTI-HOP MERGE (Hop #2 · Chain ch1)'));
+  assert.ok(prompt.includes('under 12000 characters'));
+  assert.ok(prompt.includes('SessionIsolationManagerTest.kt'));
+  assert.ok(prompt.includes('## 1. Core Objective & Current Goal'));
 });
 
-test('Part 3: Roo validation repairs omitted tail, rejects malformed/bloated output, and external_api falls back cleanly', async () => {
+test('Part 3: Roo validation repairs omitted tail, rejects malformed/bloated output, and external_api surfaces explicit errors on HTTP failure', async () => {
   const sampleTranscript = [
     '## User\n\nInspect CompressionService.kt.',
     '## Claude #1\n\nReviewed.',
@@ -3255,35 +3403,31 @@ test('Part 3: Roo validation repairs omitted tail, rejects malformed/bloated out
   assert.ok(hasFiveSectionHeadings(repaired));
   assert.ok(repaired.includes('### Verbatim Tail Window'));
 
-  // External API failure falls back to local-fallback cleanly with budget & >=90% retention
+  // External API failure (HTTP 429/500) NEVER falls back locally; throws explicit error for UI modal
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async () => new Response('Rate limited', { status: 429 })) as typeof fetch;
   try {
-    const longTranscript = Array.from({ length: 10 }, (_, i) =>
-      `## User\n\nStep ${i + 1}: update CompressionService.kt\n\n---\n\n## ChatGPT\n\n` +
-      `Analysis segment ${i + 1}. `.repeat(30)
+    const longTranscript = Array.from({ length: 6 }, (_, i) =>
+      `## User\n\nStep ${i + 1}: update CompressionService.kt\n\n---\n\n## ChatGPT\n\nAnalysis segment ${i + 1}.`
     ).join('\n---\n');
 
-    const res = await compressTranscriptWithSettings({
-      markdown: longTranscript,
-      providerLabel: 'ChatGPT #1',
-      sourceUrl: 'https://chatgpt.com/c/fallback',
-      settings: sanitizeCompressionSettings({
-        summarizationMode: 'external_api',
-        providerFormat: 'openai_compatible',
-        baseUrl: 'https://example.invalid/v1',
-        apiKey: 'test-key',
-        modelName: 'gpt-4o-mini',
-        targetBudgetChars: 4_500,
-      }),
-    });
-
-    assert.equal(res.compressionMode, 'local-fallback');
-    assert.ok(hasFiveSectionHeadings(res.handoffBriefText));
-    assert.ok(res.handoffBriefText.includes('CompressionService.kt'));
-    assert.ok(res.handoffBriefText.length <= 6_000);
-    assert.ok(res.retentionScorePercent >= 90);
-    assert.ok(res.estimatedInputTokens > res.estimatedOutputTokens);
+    await assert.rejects(
+      () =>
+        compressTranscriptWithSettings({
+          markdown: longTranscript,
+          providerLabel: 'ChatGPT #1',
+          sourceUrl: 'https://chatgpt.com/c/error-check',
+          settings: sanitizeCompressionSettings({
+            summarizationMode: 'external_api',
+            providerFormat: 'openai_compatible',
+            baseUrl: 'https://example.invalid/v1',
+            apiKey: 'test-key',
+            modelName: 'gpt-4o-mini',
+            targetBudgetChars: 4_500,
+          }),
+        }),
+      /429/
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -3294,25 +3438,27 @@ test('Part 3: Kotlin CompressionService, CompressionSettingsRepository, Settings
     fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
 
   const compServiceKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
-  assert.ok(compServiceKt.includes('deduplicateCodeBlocks'));
   assert.ok(compServiceKt.includes('sanitizeTranscriptNoise'));
   assert.ok(compServiceKt.includes('estimateTokenCount'));
   assert.ok(compServiceKt.includes('validateAndRepairExternalSummary'));
-  assert.ok(compServiceKt.includes('compressViaExternalApiWithFallback'));
-  assert.ok(compServiceKt.includes('"local-fallback"'));
-  assert.ok(compServiceKt.includes('User Correction (Do Not Regress)'));
+  assert.ok(compServiceKt.includes('compressViaExternalApi'));
+  assert.ok(compServiceKt.includes('compressViaWebTab'));
+  assert.equal(compServiceKt.includes('"local-fallback"'), false);
+  assert.ok(compServiceKt.includes('CookieJar.NO_COOKIES'));
 
   const repoKt = readApp('app/src/main/java/com/multiai/browser/data/settings/CompressionSettingsRepository.kt');
   assert.ok(repoKt.includes('targetBudgetChars'));
   assert.ok(repoKt.includes('DEFAULT_TARGET_BUDGET_CHARS = 18_000'));
+  assert.ok(repoKt.includes('val PRESETS = listOf('));
 
   const settingsKt = readApp('app/src/main/java/com/multiai/browser/ui/SettingsScreen.kt');
   assert.ok(settingsKt.includes('Target Handoff Budget (characters)'));
+  assert.ok(settingsKt.includes('Test Connection'));
 
   const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
-  assert.ok(compTestKt.includes('clineStyleDeduplicationSupersedesStaleCodeAndAvoidsTailDuplication'));
-  assert.ok(compTestKt.includes('tracksUserCorrectionsAndRetiresResolvedBugs'));
-  assert.ok(compTestKt.includes('externalApiUnreachableFallsBackGracefullyToLocalFallbackAndEnforcesBudget'));
+  assert.ok(compTestKt.includes('compressionSettingsExposesSixQuickPresetsAndDefaultsToWebTabAiWithZeroCookies'));
+  assert.ok(compTestKt.includes('externalApiRequiresApiKeyForRemoteHostsAndSurfacesExplicitError'));
+  assert.ok(compTestKt.includes('normalizeConversationChainKeySeparatesFreshHomesFromSpecificThreads'));
 
   // Preserve GitHub Actions CI & Compose build fixes
   const libsToml = readApp('gradle/libs.versions.toml');
@@ -3644,6 +3790,7 @@ test('Upgraded Tier 2 DOM extractor handles KaTeX math, [data-turn-key], .bg-use
         if (!m[2]) { if (val === undefined) return false; }
         else if (m[2] === '=') { if (val !== m[3]) return false; }
         else if (m[2] === '^=') { if (!val?.startsWith(m[3])) return false; }
+        else if (m[2] === '*=') { if (!val?.includes(m[3])) return false; }
       }
       rem = rem.replace(attrRe, '');
       const clsRe = /\.([a-zA-Z0-9_-]+)/g;
@@ -3976,6 +4123,7 @@ test('Turndown HTML-to-Markdown edge-case rules preserve whitespace, inline code
         if (!m[2]) { if (val === undefined) return false; }
         else if (m[2] === '=') { if (val !== m[3]) return false; }
         else if (m[2] === '^=') { if (!val?.startsWith(m[3])) return false; }
+        else if (m[2] === '*=') { if (!val?.includes(m[3])) return false; }
       }
       rem = rem.replace(attrRe, '');
       const clsRe = /\.([a-zA-Z0-9_-]+)/g;
@@ -4206,51 +4354,16 @@ test('Subsystem 3 upgrade: fence-aware chunking, dynamic fences, Smart Code Fold
   manyCodeTurns.push(
     '## ChatGPT\n\n````markdown\n```json\n{"ok":true}\n```\n````'
   );
-  const compactBrief = buildDeterministicHandoffBrief({
-    markdown: manyCodeTurns.join('\n---\n'),
-    providerLabel: 'ChatGPT #1',
-    sourceUrl: 'https://chatgpt.com/c/fold',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-    targetBudgetChars: 4_000,
-    verbatimTailTurns: 2,
-  });
-  assert.equal(compactBrief.includes('- Constraint/Schema: export interface Config1'), false);
-  assert.ok(compactBrief.includes('Must keep CookieManager partitioned.'));
-  assert.ok(compactBrief.includes('````markdown'));
-  assert.ok(compactBrief.includes('### Verbatim Tail Window (Last 2 Turns — 100% Untouched)'));
+  // 4. Sanitizer preserves nested dynamic fences while keeping prose constraints intact
+  const cleanedCodeAndConstraints = sanitizeTranscriptNoise(manyCodeTurns.join('\n---\n'));
+  assert.ok(cleanedCodeAndConstraints.includes('Must keep CookieManager partitioned.'));
+  assert.ok(cleanedCodeAndConstraints.includes('````markdown'));
 
-  // 5. Multi-hop rollup prevents nested Turn sub-bullets from leaking upward across Hop 2 -> Hop 3
-  const hop2 = buildDeterministicHandoffBrief({
-    markdown: '## User\n\nHop 2 task.',
-    providerLabel: 'Claude #1',
-    sourceUrl: 'https://claude.ai/c/2',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-    previousHandoffBrief: compactBrief,
-    hopNumber: 2,
-    verbatimTailTurns: 2,
-  });
-  const hop3 = buildDeterministicHandoffBrief({
-    markdown: '## User\n\nHop 3 task.',
-    providerLabel: 'Gemini #1',
-    sourceUrl: 'https://gemini.google.com/app/3',
-    chunkCount: 1,
-    modelName: 'operit-local-offline',
-    previousHandoffBrief: hop2,
-    hopNumber: 3,
-    verbatimTailTurns: 2,
-  });
-  assert.equal(hop3.includes('\n- Turn 1:'), false);
-  assert.equal(hop3.includes('Hop #1 source:'), false);
-  assert.equal(hop3.includes('Hop #2 source:'), false);
-  assert.ok(hop3.includes('Hop #3 source:'));
-
-  // 6. Configurable verbatimTailTurns sanitizes into [2..12]
+  // 5. Configurable verbatimTailTurns sanitizes into [2..12]
   assert.equal(sanitizeCompressionSettings({ verbatimTailTurns: 99 }).verbatimTailTurns, 12);
   assert.equal(sanitizeCompressionSettings({ verbatimTailTurns: 1 }).verbatimTailTurns, 2);
 
-  // 7. Heading normalization + <think> scrub + bloat rejection in validateAndRepairExternalSummary
+  // 6. Heading normalization + <think> scrub + bloat rejection in validateAndRepairExternalSummary
   const repaired = validateAndRepairExternalSummary({
     candidateBrief: [
       '<think>internal scratchpad</think>',
@@ -4381,14 +4494,13 @@ test('Subsystem 3 upgrade: reasoning model max_completion_tokens, empty/429 retr
 
   assert.ok(compServiceKt.includes('wrapWithSafeCodeFence'));
   assert.ok(compServiceKt.includes('splitOversizedBlockFenceAware'));
-  assert.ok(compServiceKt.includes('extractFoldedCodeSignature'));
   assert.ok(compServiceKt.includes('ContextOverflowException'));
   assert.ok(compServiceKt.includes('usesMaxCompletionTokens'));
   assert.ok(compServiceKt.includes('normalizeSectionHeadings'));
   assert.ok(repoKt.includes('verbatimTailTurns'));
   assert.ok(settingsKt.includes('Verbatim Tail Window (turns)'));
-  assert.ok(compTestKt.includes('fenceAwareChunkingClosesAndReopensLargeCodeBlocksWithoutBreakingMarkdown'));
-  assert.ok(compTestKt.includes('smartCodeFoldingProseConstraintsAndDynamicFenceSelectionStayClean'));
+  assert.ok(compTestKt.includes('fenceAwareChunkingClosesAndReopensLargeCodeBlocksAndSelectsDynamicFences'));
+  assert.ok(compTestKt.includes('scrubsDetailsThinkingUnwrapsOuterMarkdownFenceAndValidatesFiveSections'));
 
   assert.ok(readApp('gradle/libs.versions.toml').includes('org.jetbrains.kotlin.plugin.compose'));
   assert.ok(readApp('gradle/wrapper/gradle-wrapper.properties').includes('gradle-8.9-bin.zip'));
@@ -4754,4 +4866,201 @@ test('DeepSeek Exporter Tier 1 & Tier 2 parity: envelope validation, FILE fragme
   assert.ok(extractorTestKt.includes('deepSeekTier1HandlesEnvelopeValidationBranchesFilesThinkTagsAndSearchCitations'));
 });
 
+test('Pillar 2: Cross-chat chain isolation resets stale relay chains across chat URLs while preserving fresh-chat continuations', () => {
+  assert.equal(normalizeConversationChainKey('https://chatgpt.com/'), 'chatgpt.com:/__fresh__');
+  assert.equal(normalizeConversationChainKey('https://www.chatgpt.com/new?utm=1'), 'chatgpt.com:/__fresh__');
+  assert.equal(normalizeConversationChainKey('https://gemini.google.com/app#hash'), 'gemini.google.com:/__fresh__');
+  assert.equal(normalizeConversationChainKey('https://claude.ai/chat/new'), 'claude.ai:/__fresh__');
+  assert.equal(normalizeConversationChainKey('https://chatgpt.com/c/thread-1/'), 'chatgpt.com:/c/thread-1');
 
+  let state = createInitialBrowserState();
+  state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/c/thread-1', 'Thread 1');
+  state = assignRelayChainToTab(state, 'chatgpt-1', 'chain_1', 2, '## 1. Core Objective\nBrief 1');
+  assert.equal(state.tabs['chatgpt-1'].activeChainId, 'chain_1');
+  assert.equal(state.tabs['chatgpt-1'].nextHopNumber, 2);
+
+  // Navigating to a different conversation thread clears stale chain state
+  state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/c/thread-2', 'Thread 2');
+  assert.equal(state.tabs['chatgpt-1'].activeChainId, null);
+  assert.equal(state.tabs['chatgpt-1'].nextHopNumber, 1);
+  assert.equal(state.tabs['chatgpt-1'].previousHandoffBrief, null);
+
+  // Starting a fresh target chat for continuation preserves chain across /__fresh__ -> /c/new-thread
+  state = startFreshChatTab(state, 'chatgpt-1');
+  state = assignRelayChainToTab(state, 'chatgpt-1', 'chain_2', 3, '## 1. Core Objective\nBrief 2');
+  assert.equal(state.tabs['chatgpt-1'].pendingChainContinuation, true);
+  state = navigateTab(state, 'chatgpt-1', 'https://chatgpt.com/c/new-thread-99', 'Continued');
+  assert.equal(state.tabs['chatgpt-1'].activeChainId, 'chain_2');
+  assert.equal(state.tabs['chatgpt-1'].nextHopNumber, 3);
+  assert.equal(state.tabs['chatgpt-1'].pendingChainContinuation, false);
+
+  // Clicking Home resets stale chain state cleanly
+  state = resetTabHome(state, 'chatgpt-1');
+  assert.equal(state.tabs['chatgpt-1'].activeChainId, null);
+  assert.equal(state.tabs['chatgpt-1'].nextHopNumber, 1);
+  assert.equal(state.tabs['chatgpt-1'].previousHandoffBrief, null);
+});
+
+test('Pillar 3 & 4: SingleFile IntersectionObserver hook, Gemini English/Arabic heading stripping, and Kotlin share escape stay synced', () => {
+  assert.ok(SINGLEFILE_INTERSECTION_HOOK_SCRIPT.includes('IntersectionObserver'));
+  assert.ok(SINGLEFILE_INTERSECTION_HOOK_SCRIPT.includes('__multiAiTriggerAllIntersections'));
+  const hydrScript = buildScrollUpHydrationScript(18_000);
+  assert.ok(hydrScript.includes('__multiAiTriggerAllIntersections'));
+  assert.ok(hydrScript.includes('single-file-lazy-loaded'));
+  assert.ok(hydrScript.includes('attributes: true'));
+
+  // Minimal DOM simulating Gemini English + Arabic screen-reader headings
+  type MockNode = {
+    nodeType: number;
+    tagName?: string;
+    attrs?: Record<string, string>;
+    text?: string;
+    childNodes: MockNode[];
+    parent?: MockNode;
+    el?: Element;
+  };
+  const h = (tag: string, attrs: Record<string, string> = {}, children: Array<MockNode | string> = []): MockNode => {
+    const node: MockNode = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs,
+      childNodes: children.map((c) => (typeof c === 'string' ? { nodeType: 3, text: c, childNodes: [] } : c)),
+    };
+    node.childNodes.forEach((c) => { c.parent = node; });
+    return node;
+  };
+  const allNodes: MockNode[] = [];
+  const idxTree = (n: MockNode) => {
+    if (n.nodeType === 1) allNodes.push(n);
+    n.childNodes.forEach((c) => { c.parent = n; idxTree(c); });
+  };
+  const getTxt = (n: MockNode): string => (n.nodeType === 3 ? n.text ?? '' : n.childNodes.map(getTxt).join(''));
+  const matches = (raw: MockNode, selList: string): boolean =>
+    raw.nodeType === 1 &&
+    selList.split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+      if (part.startsWith('.')) return (raw.attrs?.class ?? '').split(/\s+/).includes(part.slice(1));
+      if (part === "[class*='visually-hidden']") return (raw.attrs?.class ?? '').includes('visually-hidden');
+      if (/^[a-z0-9-]+$/i.test(part)) return raw.tagName?.toLowerCase() === part.toLowerCase();
+      return false;
+    });
+  const wrap = (raw: MockNode): Element => {
+    if (raw.el) return raw.el;
+    const elApi = {
+      get nodeType() { return raw.nodeType; },
+      get tagName() { return raw.tagName ?? ''; },
+      get className() { return raw.attrs?.class ?? ''; },
+      get nodeValue() { return raw.text ?? ''; },
+      get textContent() { return getTxt(raw); },
+      get childNodes() { return raw.childNodes.map(wrap); },
+      get children() { return raw.childNodes.filter((c) => c.nodeType === 1).map(wrap); },
+      hasAttribute: (k: string) => Boolean(raw.attrs && k in raw.attrs),
+      getAttribute: (k: string) => raw.attrs?.[k] ?? null,
+      matches: (s: string) => matches(raw, s),
+      closest: (s: string) => {
+        let cur: MockNode | undefined = raw;
+        while (cur) {
+          if (cur.nodeType === 1 && matches(cur, s)) return wrap(cur);
+          cur = cur.parent;
+        }
+        return null;
+      },
+      contains: (other: Element) => {
+        let cur: MockNode | undefined = (other as unknown as { __raw: MockNode }).__raw;
+        while (cur) {
+          if (cur === raw) return true;
+          cur = cur.parent;
+        }
+        return false;
+      },
+      compareDocumentPosition: (other: Element) => {
+        const i1 = allNodes.indexOf(raw);
+        const i2 = allNodes.indexOf((other as unknown as { __raw: MockNode }).__raw);
+        return i1 < i2 ? 4 : i1 > i2 ? 2 : 0;
+      },
+      querySelector: (s: string) => elApi.querySelectorAll(s)[0] ?? null,
+      querySelectorAll: (s: string) => {
+        const out: Element[] = [];
+        const walk = (c: MockNode) => {
+          for (const ch of c.childNodes) {
+            if (ch.nodeType === 1) {
+              if (matches(ch, s)) out.push(wrap(ch));
+              walk(ch);
+            }
+          }
+        };
+        walk(raw);
+        return out;
+      },
+      cloneNode: (deep?: boolean): Element => {
+        const clone = (n: MockNode): MockNode => {
+          const copy: MockNode = {
+            nodeType: n.nodeType,
+            tagName: n.tagName,
+            attrs: n.attrs ? { ...n.attrs } : undefined,
+            text: n.text,
+            childNodes: deep ? n.childNodes.map(clone) : [],
+          };
+          copy.childNodes.forEach((c) => { c.parent = copy; });
+          return copy;
+        };
+        return wrap(clone(raw));
+      },
+      remove: () => {
+        if (!raw.parent) return;
+        raw.parent.childNodes = raw.parent.childNodes.filter((c) => c !== raw);
+        raw.parent = undefined;
+      },
+      __raw: raw,
+    };
+    raw.el = elApi as unknown as Element;
+    return raw.el;
+  };
+
+  const gemTree = h('div', {}, [
+    h('user-query', {}, [
+      h('span', { class: 'cdk-visually-hidden' }, ['You said']),
+      h('p', {}, ['How to configure Room DB?']),
+    ]),
+    h('model-response', {}, [
+      h('h2', { class: 'visually-hidden' }, ['Gemini said']),
+      h('p', {}, ['Define an @Database abstract class.']),
+    ]),
+    h('user-query', {}, [
+      h('p', {}, ['أنت قلت']),
+      h('p', {}, ['ما هو أفضل حل؟']),
+    ]),
+    h('model-response', {}, [
+      h('p', {}, ['قال Gemini']),
+      h('p', {}, ['استخدم Room مع Coroutines.']),
+    ]),
+  ]);
+  idxTree(gemTree);
+
+  const config = parseScraperConfigJson(
+    fs.readFileSync(path.resolve(process.cwd(), 'app/src/main/assets/scraper_profiles.json'), 'utf-8')
+  );
+  const gemRec = extractTranscriptFromDomContainer({
+    container: wrap(gemTree),
+    profile: resolveScraperProfile(config, 'gemini'),
+    sourceUrl: 'https://gemini.google.com/app/test-headings',
+    pageTitle: 'Gemini Headings',
+    timestampMs: 1_700_000_000_060,
+  });
+
+  assert.equal(gemRec.messageCount, 4);
+  assert.equal(gemRec.markdownContent.includes('You said'), false);
+  assert.equal(gemRec.markdownContent.includes('Gemini said'), false);
+  assert.equal(gemRec.markdownContent.includes('أنت قلت'), false);
+  assert.equal(gemRec.markdownContent.includes('قال Gemini'), false);
+  assert.ok(gemRec.markdownContent.includes('How to configure Room DB?'));
+  assert.ok(gemRec.markdownContent.includes('Define an @Database abstract class.'));
+  assert.ok(gemRec.markdownContent.includes('ما هو أفضل حل؟'));
+  assert.ok(gemRec.markdownContent.includes('استخدم Room مع Coroutines.'));
+
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const extractorKt = readApp('app/src/main/java/com/multiai/browser/scraper/TranscriptExtractor.kt');
+  assert.ok(extractorKt.includes("routes/share.${'$'}shareId.(${'$'}action)"));
+  const extractorTestKt = readApp('app/src/test/java/com/multiai/browser/TranscriptExtractorTest.kt');
+  assert.ok(extractorTestKt.includes('singleFileIntersectionHookGeminiHeadingsAndEscapedShareRouteStaySynced'));
+});

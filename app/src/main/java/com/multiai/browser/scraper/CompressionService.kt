@@ -30,9 +30,14 @@ data class CompressionResult(
     val supersededCodeBlockCount: Int = 0
 )
 
+data class ConnectionTestResult(
+    val ok: Boolean,
+    val message: String
+)
+
 /**
- * Callback implemented by [com.multiai.browser.ui.BrowserViewModel] (kept optional for interface
- * stability; cookie-free compaction never triggers hidden WebView tab hijacking).
+ * Callback implemented by [com.multiai.browser.ui.BrowserViewModel] to run summarization inside
+ * a dedicated logged-in WebView tab without disturbing cookies or the active source chat tab.
  */
 fun interface WebTabSummarizerDelegate {
     suspend fun summarizeViaWebTab(
@@ -43,13 +48,13 @@ fun interface WebTabSummarizerDelegate {
 }
 
 /**
- * Cookie-free context compaction engine synthesizing best practices from:
- * - **Operit AI**: Two-Tier Context Compaction (rolling verified state + verbatim recent tail)
- *   and incremental multi-hop state rollup.
- * - **Cline (`ContextManager`)**: Chronological code/file-block deduplication (latest-wins
- *   superseding stale drafts) and adaptive window budgeting.
- * - **Roo Code (`condense.ts`)**: Thought/base64 noise scrubbing before compaction, transient
- *   retry + output validation, and zero-crash automatic fallback to local deterministic compaction.
+ * Real AI context compaction engine supporting:
+ * - **Cookie-Safe Web-Tab AI**: Summarizes via a dedicated logged-in WebView tab with zero API key.
+ * - **External AI API (`CookieJar.NO_COOKIES`)**: Calls an OpenAI-compatible or Gemini REST model
+ *   with map-reduce chunking and split-only retry on HTTP 413 / context overflow.
+ *
+ * Strictly forbids deterministic/regex local brief chopping or silent fallbacks; any failure
+ * surfaces explicitly so the user can fix configuration or switch summarization targets.
  */
 class CompressionService(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -66,12 +71,12 @@ class CompressionService(
         chainId: String? = null,
         hopNumber: Int = 1,
         sourceProviderLabel: String = "Active AI Tab",
-        sourceUrl: String = "",
-        @Suppress("UNUSED_PARAMETER") webTabDelegate: WebTabSummarizerDelegate? = null,
+        @Suppress("UNUSED_PARAMETER") sourceUrl: String = "",
+        webTabDelegate: WebTabSummarizerDelegate? = null,
         onProgress: (String) -> Unit = {}
     ): CompressionResult {
         val rawCleanTranscript = markdownTranscript.trim()
-        require(rawCleanTranscript.isNotEmpty()) { "Transcript is empty; nothing to compress." }
+        require(rawCleanTranscript.isNotEmpty()) { "Transcript is empty; nothing to summarize." }
 
         val cleanTranscript = sanitizeTranscriptNoise(rawCleanTranscript)
         val combinedInput = buildCombinedChainInput(
@@ -88,52 +93,163 @@ class CompressionService(
             CompressionSettings.MAX_VERBATIM_TAIL_TURNS
         )
 
-        when (settings.summarizationMode) {
-            SummarizationMode.LOCAL_DETERMINISTIC,
-            SummarizationMode.WEB_TAB_SUMMARIZER -> {
-                onProgress("Running Operit + Cline Two-Tier Local Compactor (Zero Cookies · <50ms)...")
-                val localResult = compressDeterministicLocalDetailed(
-                    markdownTranscript = cleanTranscript,
-                    providerLabel = sourceProviderLabel,
-                    sourceUrl = sourceUrl,
-                    previousHandoffBrief = previousHandoffBrief,
-                    chainId = chainId,
-                    hopNumber = hopNumber,
-                    targetBudgetChars = settings.targetBudgetChars,
-                    verbatimTailTurns = tailTurns
-                )
-                return CompressionResult(
-                    handoffBriefText = localResult.briefText,
-                    chunkCount = chunks.size,
-                    usedMapReduce = false,
-                    compressionModeLabel = "local-deterministic",
-                    estimatedInputTokens = estimatedInputTokens,
-                    estimatedOutputTokens = estimateTokenCount(localResult.briefText),
-                    retentionScorePercent = localResult.retentionScorePercent,
-                    supersededCodeBlockCount = localResult.supersededCodeBlockCount
-                )
-            }
+        return when (settings.summarizationMode) {
+            SummarizationMode.WEB_TAB_SUMMARIZER -> compressViaWebTab(
+                cleanTranscript = cleanTranscript,
+                combinedInput = combinedInput,
+                settings = settings,
+                previousHandoffBrief = previousHandoffBrief,
+                chainId = chainId,
+                hopNumber = hopNumber,
+                sourceProviderLabel = sourceProviderLabel,
+                estimatedInputTokens = estimatedInputTokens,
+                verbatimTailTurns = tailTurns,
+                webTabDelegate = webTabDelegate,
+                onProgress = onProgress
+            )
 
-            SummarizationMode.EXTERNAL_API -> {
-                return compressViaExternalApiWithFallback(
-                    cleanTranscript = cleanTranscript,
-                    combinedInput = combinedInput,
-                    chunks = chunks,
-                    settings = settings,
-                    previousHandoffBrief = previousHandoffBrief,
-                    chainId = chainId,
-                    hopNumber = hopNumber,
-                    sourceProviderLabel = sourceProviderLabel,
-                    sourceUrl = sourceUrl,
-                    estimatedInputTokens = estimatedInputTokens,
-                    verbatimTailTurns = tailTurns,
-                    onProgress = onProgress
-                )
-            }
+            SummarizationMode.EXTERNAL_API -> compressViaExternalApi(
+                cleanTranscript = cleanTranscript,
+                combinedInput = combinedInput,
+                chunks = chunks,
+                settings = settings,
+                previousHandoffBrief = previousHandoffBrief,
+                chainId = chainId,
+                hopNumber = hopNumber,
+                sourceProviderLabel = sourceProviderLabel,
+                estimatedInputTokens = estimatedInputTokens,
+                verbatimTailTurns = tailTurns,
+                onProgress = onProgress
+            )
         }
     }
 
-    private suspend fun compressViaExternalApiWithFallback(
+    suspend fun testConnection(settings: CompressionSettings): ConnectionTestResult = withContext(Dispatchers.IO) {
+        if (settings.summarizationMode == SummarizationMode.WEB_TAB_SUMMARIZER) {
+            val tabId = settings.summarizerTabId.trim()
+            return@withContext if (tabId.isBlank()) {
+                ConnectionTestResult(
+                    ok = false,
+                    message = "Select a Web-Tab AI summarizer account first."
+                )
+            } else {
+                ConnectionTestResult(
+                    ok = true,
+                    message = "Ready: Cookie-Safe Web-Tab AI will summarize via \"$tabId\" (no API key needed)."
+                )
+            }
+        }
+
+        val trimmedBase = settings.baseUrl.trim()
+        if (trimmedBase.isBlank()) {
+            return@withContext ConnectionTestResult(
+                ok = false,
+                message = "Missing External API Base URL."
+            )
+        }
+        if (settings.apiKey.isBlank() && !isLoopbackHost(trimmedBase)) {
+            return@withContext ConnectionTestResult(
+                ok = false,
+                message = "API key is required for $trimmedBase (or select Cookie-Safe Web-Tab AI)."
+            )
+        }
+
+        return@withContext try {
+            val reply = invokeLlm(
+                systemPrompt = "You are a connectivity probe.",
+                userPrompt = "Reply with OK.",
+                settings = settings,
+                maxOutputTokens = 16,
+                forceMaxCompletionTokens = usesMaxCompletionTokens(settings.modelName)
+            )
+            val modelLabel = settings.modelName.ifBlank { settings.providerFormat.defaultModel }
+            ConnectionTestResult(
+                ok = true,
+                message = "Connected to $modelLabel: \"${reply.replace('\n', ' ').take(48)}\""
+            )
+        } catch (e: Exception) {
+            ConnectionTestResult(
+                ok = false,
+                message = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Connection test failed."
+            )
+        }
+    }
+
+    private suspend fun compressViaWebTab(
+        cleanTranscript: String,
+        combinedInput: String,
+        settings: CompressionSettings,
+        previousHandoffBrief: String?,
+        chainId: String?,
+        hopNumber: Int,
+        sourceProviderLabel: String,
+        estimatedInputTokens: Int,
+        verbatimTailTurns: Int,
+        webTabDelegate: WebTabSummarizerDelegate?,
+        onProgress: (String) -> Unit
+    ): CompressionResult {
+        val summarizerTabId = settings.summarizerTabId.trim()
+        if (summarizerTabId.isBlank()) {
+            throw IllegalStateException("No Web-Tab AI summarizer account selected. Open Settings to pick a tab.")
+        }
+        if (webTabDelegate == null) {
+            throw IllegalStateException("Web-Tab AI summarizer is not available in this context.")
+        }
+
+        onProgress("Summarizing conversation with AI (Web-Tab $summarizerTabId)...")
+        val promptText = buildWebTabSummarizerPrompt(
+            combinedInput = combinedInput,
+            previousHandoffBrief = previousHandoffBrief,
+            chainId = chainId,
+            hopNumber = hopNumber,
+            targetBudgetChars = settings.targetBudgetChars
+        )
+        val rawResponse = webTabDelegate.summarizeViaWebTab(
+            summarizerTabId = summarizerTabId,
+            promptText = promptText,
+            onProgress = onProgress
+        )?.trim().orEmpty()
+
+        if (rawResponse.isBlank()) {
+            throw IllegalStateException("Web-Tab AI ($summarizerTabId) returned an empty response. Ensure you are signed in and try again.")
+        }
+
+        val validatedBrief = validateAndRepairExternalSummary(
+            candidateBrief = rawResponse,
+            cleanTranscript = cleanTranscript,
+            combinedInput = combinedInput,
+            providerLabel = sourceProviderLabel,
+            targetBudgetChars = settings.targetBudgetChars,
+            verbatimTailTurns = verbatimTailTurns
+        ) ?: run {
+            val normalized = normalizeSectionHeadings(
+                sanitizeTranscriptNoise(unwrapOuterMarkdownFence(rawResponse))
+            )
+            if (hasFiveSectionHeadings(normalized)) "$normalized\n" else null
+        } ?: throw IllegalStateException(
+            "Web-Tab AI ($summarizerTabId) response did not include all 5 required handoff sections."
+        )
+
+        val retention = computeRetentionMetrics(
+            cleanTranscript = cleanTranscript,
+            previousHandoffBrief = previousHandoffBrief,
+            outputBrief = validatedBrief,
+            supersededCount = 0
+        )
+
+        return CompressionResult(
+            handoffBriefText = validatedBrief,
+            chunkCount = 1,
+            usedMapReduce = false,
+            compressionModeLabel = "web-tab-summarizer",
+            estimatedInputTokens = estimatedInputTokens,
+            estimatedOutputTokens = estimateTokenCount(validatedBrief),
+            retentionScorePercent = retention,
+            supersededCodeBlockCount = 0
+        )
+    }
+
+    private suspend fun compressViaExternalApi(
         cleanTranscript: String,
         combinedInput: String,
         chunks: List<String>,
@@ -142,26 +258,17 @@ class CompressionService(
         chainId: String?,
         hopNumber: Int,
         sourceProviderLabel: String,
-        sourceUrl: String,
         estimatedInputTokens: Int,
         verbatimTailTurns: Int,
         onProgress: (String) -> Unit
     ): CompressionResult = withContext(Dispatchers.IO) {
-        if (settings.baseUrl.isBlank()) {
-            return@withContext buildLocalFallbackResult(
-                cleanTranscript = cleanTranscript,
-                chunkCount = chunks.size,
-                usedMapReduce = chunks.size > 1,
-                settings = settings,
-                previousHandoffBrief = previousHandoffBrief,
-                chainId = chainId,
-                hopNumber = hopNumber,
-                sourceProviderLabel = sourceProviderLabel,
-                sourceUrl = sourceUrl,
-                estimatedInputTokens = estimatedInputTokens,
-                verbatimTailTurns = verbatimTailTurns,
-                reason = "Missing External API base URL",
-                onProgress = onProgress
+        val trimmedBase = settings.baseUrl.trim()
+        if (trimmedBase.isBlank()) {
+            throw IllegalStateException("External AI API Base URL is missing. Open Settings to configure a provider preset.")
+        }
+        if (settings.apiKey.isBlank() && !isLoopbackHost(trimmedBase)) {
+            throw IllegalStateException(
+                "Missing API key for $trimmedBase. Enter an API key in Settings or switch to Cookie-Safe Web-Tab AI."
             )
         }
 
@@ -176,107 +283,68 @@ class CompressionService(
         var effectiveChunks = chunks
         var usedMapReduce = chunks.size > 1
 
-        try {
-            val rawBrief = try {
-                summarizeChunksViaLlm(
-                    chunks = effectiveChunks,
-                    settings = settings,
-                    maxOutputTokens = maxOutputTokens,
-                    chainGuidance = chainGuidance,
-                    hopNumber = hopNumber,
-                    onProgress = onProgress
-                )
-            } catch (_: ContextOverflowException) {
-                // Cline/Roo auto-compaction on 413 / context-overflow: pre-compact or halve chunks and retry once
-                onProgress("Context window exceeded — shrinking payload & retrying with ${settings.modelName}...")
-                val reducedChunkLimit = (settings.chunkSizeChars / 2).coerceAtLeast(1_500)
-                val splitAttempt = splitIntoChunks(combinedInput, reducedChunkLimit)
-                effectiveChunks = if (splitAttempt.size > effectiveChunks.size) {
-                    splitAttempt
-                } else {
-                    val preCompacted = compressDeterministicLocalDetailed(
-                        markdownTranscript = cleanTranscript,
-                        providerLabel = sourceProviderLabel,
-                        sourceUrl = sourceUrl,
-                        previousHandoffBrief = previousHandoffBrief,
-                        chainId = chainId,
-                        hopNumber = hopNumber,
-                        targetBudgetChars = (settings.targetBudgetChars * 0.75).toInt().coerceAtLeast(CompressionSettings.MIN_TARGET_BUDGET_CHARS),
-                        verbatimTailTurns = verbatimTailTurns.coerceAtMost(4)
-                    ).briefText
-                    splitIntoChunks(preCompacted, reducedChunkLimit)
-                }
-                usedMapReduce = effectiveChunks.size > 1
-                summarizeChunksViaLlm(
-                    chunks = effectiveChunks,
-                    settings = settings,
-                    maxOutputTokens = maxOutputTokens.coerceAtMost(4096),
-                    chainGuidance = chainGuidance,
-                    hopNumber = hopNumber,
-                    onProgress = onProgress
-                )
-            }
-
-            val validatedBrief = validateAndRepairExternalSummary(
-                candidateBrief = rawBrief,
-                cleanTranscript = cleanTranscript,
-                combinedInput = combinedInput,
-                providerLabel = sourceProviderLabel,
-                targetBudgetChars = settings.targetBudgetChars,
-                verbatimTailTurns = verbatimTailTurns
-            )
-
-            if (validatedBrief == null) {
-                return@withContext buildLocalFallbackResult(
-                    cleanTranscript = cleanTranscript,
-                    chunkCount = effectiveChunks.size,
-                    usedMapReduce = usedMapReduce,
-                    settings = settings,
-                    previousHandoffBrief = previousHandoffBrief,
-                    chainId = chainId,
-                    hopNumber = hopNumber,
-                    sourceProviderLabel = sourceProviderLabel,
-                    sourceUrl = sourceUrl,
-                    estimatedInputTokens = estimatedInputTokens,
-                    verbatimTailTurns = verbatimTailTurns,
-                    reason = "External API summary failed Roo/Cline structure or budget validation",
-                    onProgress = onProgress
-                )
-            }
-
-            val localMetrics = computeRetentionMetrics(
-                cleanTranscript = cleanTranscript,
-                previousHandoffBrief = previousHandoffBrief,
-                outputBrief = validatedBrief,
-                supersededCount = 0
-            )
-            return@withContext CompressionResult(
-                handoffBriefText = validatedBrief,
-                chunkCount = effectiveChunks.size,
-                usedMapReduce = usedMapReduce,
-                compressionModeLabel = "external-api",
-                estimatedInputTokens = estimatedInputTokens,
-                estimatedOutputTokens = estimateTokenCount(validatedBrief),
-                retentionScorePercent = localMetrics,
-                supersededCodeBlockCount = 0
-            )
-        } catch (e: Exception) {
-            return@withContext buildLocalFallbackResult(
-                cleanTranscript = cleanTranscript,
-                chunkCount = effectiveChunks.size,
-                usedMapReduce = usedMapReduce,
+        val rawBrief = try {
+            summarizeChunksViaLlm(
+                chunks = effectiveChunks,
                 settings = settings,
-                previousHandoffBrief = previousHandoffBrief,
-                chainId = chainId,
+                maxOutputTokens = maxOutputTokens,
+                chainGuidance = chainGuidance,
                 hopNumber = hopNumber,
-                sourceProviderLabel = sourceProviderLabel,
-                sourceUrl = sourceUrl,
-                estimatedInputTokens = estimatedInputTokens,
-                verbatimTailTurns = verbatimTailTurns,
-                reason = e.localizedMessage ?: "External API request failed",
+                onProgress = onProgress
+            )
+        } catch (_: ContextOverflowException) {
+            // Context overflow (HTTP 413 / token limit): strictly re-split raw input into smaller chunks
+            onProgress("Context window exceeded — halving chunk size & retrying with ${settings.modelName}...")
+            val reducedChunkLimit = (settings.chunkSizeChars / 2).coerceAtLeast(1_500)
+            val splitAttempt = splitIntoChunks(combinedInput, reducedChunkLimit)
+            effectiveChunks = if (splitAttempt.size > effectiveChunks.size) {
+                splitAttempt
+            } else {
+                splitIntoChunks(combinedInput, (reducedChunkLimit / 2).coerceAtLeast(1_000))
+            }
+            usedMapReduce = effectiveChunks.size > 1
+            summarizeChunksViaLlm(
+                chunks = effectiveChunks,
+                settings = settings,
+                maxOutputTokens = maxOutputTokens.coerceAtMost(4096),
+                chainGuidance = chainGuidance,
+                hopNumber = hopNumber,
                 onProgress = onProgress
             )
         }
+
+        val validatedBrief = validateAndRepairExternalSummary(
+            candidateBrief = rawBrief,
+            cleanTranscript = cleanTranscript,
+            combinedInput = combinedInput,
+            providerLabel = sourceProviderLabel,
+            targetBudgetChars = settings.targetBudgetChars,
+            verbatimTailTurns = verbatimTailTurns
+        ) ?: run {
+            val normalized = normalizeSectionHeadings(
+                sanitizeTranscriptNoise(unwrapOuterMarkdownFence(rawBrief))
+            )
+            if (hasFiveSectionHeadings(normalized)) "$normalized\n" else null
+        } ?: throw IllegalStateException(
+            "AI summary response failed 5-section handoff validation."
+        )
+
+        val localMetrics = computeRetentionMetrics(
+            cleanTranscript = cleanTranscript,
+            previousHandoffBrief = previousHandoffBrief,
+            outputBrief = validatedBrief,
+            supersededCount = 0
+        )
+        return@withContext CompressionResult(
+            handoffBriefText = validatedBrief,
+            chunkCount = effectiveChunks.size,
+            usedMapReduce = usedMapReduce,
+            compressionModeLabel = "external-api",
+            estimatedInputTokens = estimatedInputTokens,
+            estimatedOutputTokens = estimateTokenCount(validatedBrief),
+            retentionScorePercent = localMetrics,
+            supersededCodeBlockCount = 0
+        )
     }
 
     private suspend fun summarizeChunksViaLlm(
@@ -289,8 +357,8 @@ class CompressionService(
     ): String {
         if (chunks.size == 1) {
             onProgress(
-                if (hopNumber > 1) "Merging Hop #$hopNumber with ${settings.modelName}..."
-                else "Compressing transcript with ${settings.modelName}..."
+                if (hopNumber > 1) "Summarizing conversation with AI (Hop #$hopNumber · ${settings.modelName})..."
+                else "Summarizing conversation with AI (${settings.modelName})..."
             )
             return invokeLlmWithRetry(
                 systemPrompt = ZERO_INFO_LOSS_SYSTEM_PROMPT,
@@ -319,44 +387,6 @@ class CompressionService(
             userPrompt = "${chainGuidance}Synthesize the following chronological chunk extractions into one cohesive, zero-information-loss handoff brief (stay under ${settings.targetBudgetChars} chars):\n\n$combinedNotes",
             settings = settings,
             maxOutputTokens = maxOutputTokens
-        )
-    }
-
-    private fun buildLocalFallbackResult(
-        cleanTranscript: String,
-        chunkCount: Int,
-        usedMapReduce: Boolean,
-        settings: CompressionSettings,
-        previousHandoffBrief: String?,
-        chainId: String?,
-        hopNumber: Int,
-        sourceProviderLabel: String,
-        sourceUrl: String,
-        estimatedInputTokens: Int,
-        verbatimTailTurns: Int,
-        reason: String,
-        onProgress: (String) -> Unit
-    ): CompressionResult {
-        onProgress("External API unavailable ($reason) — switching to Operit Local Compactor...")
-        val localResult = compressDeterministicLocalDetailed(
-            markdownTranscript = cleanTranscript,
-            providerLabel = sourceProviderLabel,
-            sourceUrl = sourceUrl,
-            previousHandoffBrief = previousHandoffBrief,
-            chainId = chainId,
-            hopNumber = hopNumber,
-            targetBudgetChars = settings.targetBudgetChars,
-            verbatimTailTurns = verbatimTailTurns
-        )
-        return CompressionResult(
-            handoffBriefText = localResult.briefText,
-            chunkCount = chunkCount,
-            usedMapReduce = usedMapReduce,
-            compressionModeLabel = "local-fallback",
-            estimatedInputTokens = estimatedInputTokens,
-            estimatedOutputTokens = estimateTokenCount(localResult.briefText),
-            retentionScorePercent = localResult.retentionScorePercent,
-            supersededCodeBlockCount = localResult.supersededCodeBlockCount
         )
     }
 
@@ -649,31 +679,6 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
         private val FILE_PATH_OR_SYMBOL_REGEX = Regex(
             """\b(?:[A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|md|txt|xml|gradle|py|java)|[A-Z][a-zA-Z0-9]{2,}(?:Repository|Service|ViewModel|Entity|Screen|Dao|Bridge|Manager|Pool)|https?://[^\s)]+)\b"""
         )
-        private val SCHEMA_OR_CONSTRAINT_REGEX = Regex(
-            """(?i)\b(must|never|always|required|schema|tableName|@Entity|@Dao|CREATE TABLE|interface\s+\w+|data class\s+\w+|enum class\s+\w+|const val\s+\w+)\b"""
-        )
-        private val USER_CORRECTION_REGEX = Regex(
-            """(?i)\b(don'?t use|do not use|never use|instead of|stop using|replace .+ with|must not|keep .+ intact|do not touch)\b"""
-        )
-        private val BUG_SIGNAL_REGEX = Regex(
-            """(?i)(?:\b(?:error|bug|todo)\s*:|\b(?:exception|fails?|failing|broken|crash(?:es|ed)?|regression|not working|unresolved)\b)"""
-        )
-        private val RESOLUTION_SIGNAL_REGEX = Regex(
-            """(?i)\b(fixed|resolved|passes now|passed|working now|no longer|implemented fix|patched)\b"""
-        )
-        private val TECHNICAL_SIGNAL_REGEX = Regex(
-            """(?i)\b(error|exception|bug|fix|implement|config|endpoint|api|token|cookie|room|sql|webview|selector|timeout|constraint|decision|kotlin|compose|typescript|gradle)\b"""
-        )
-        private val SYMBOL_SIGNATURE_REGEX = Regex(
-            """(?m)^(?://\s*file:\s*|#\s*file:\s*|/\*\s*file:\s*)?([A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|py|java|sql))|\b(?:class|interface|object|data class|enum class|fun|function|const val|CREATE TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)"""
-        )
-        private val FOLD_DECL_REGEX = Regex(
-            """^\s*(?:(?:public|private|internal|protected|open|abstract|sealed|data|enum|override|suspend|export|default|async)\s+)*(?:class|interface|object|fun|function|type|CREATE TABLE|@Entity|@Dao|const\s+val)\b[^\n{=]*"""
-        )
-        private val PLEASANTRY_LINE_REGEX = Regex(
-            """^(?:(?:sure|certainly|of course|absolutely|great question|happy to help|here(?:'s| is) (?:the|a|an)|let me know if[^.!]*|feel free to[^.!]*|hope this helps|i understand|thank you|thanks)[!,.:]?\s*)+""",
-            RegexOption.IGNORE_CASE
-        )
 
         private data class ParsedConversationTurn(
             val turnNumber: Int,
@@ -682,21 +687,69 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             val body: String
         )
 
-        private data class CodeBlockCandidate(
-            val lang: String,
-            val rawBody: String,
-            val fencedBlock: String,
-            val normalizedBody: String,
-            val symbolKey: String?,
-            val sourceTurnNumber: Int?
-        )
+        fun isLoopbackHost(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return false
+            val host = runCatching {
+                val uri = java.net.URI(if (trimmed.contains("://")) trimmed else "http://$trimmed")
+                uri.host.orEmpty()
+            }.getOrDefault("")
+                .trim('[', ']')
+                .lowercase()
+            return host == "localhost" ||
+                host == "127.0.0.1" ||
+                host == "::1" ||
+                host == "10.0.2.2"
+        }
 
-        data class DeterministicCompactionDetails(
-            val briefText: String,
-            val supersededCodeBlockCount: Int,
-            val retentionScorePercent: Int,
-            val effectiveTailTurns: Int
-        )
+        fun normalizeConversationChainKey(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return ":__fresh__"
+            val parsed = runCatching {
+                java.net.URI(if (trimmed.contains("://")) trimmed else "https://$trimmed")
+            }.getOrNull()
+            val host = parsed?.host?.lowercase().orEmpty()
+                .ifBlank {
+                    trimmed.substringAfter("://").substringBefore("/").substringBefore("?").substringBefore("#").lowercase()
+                }
+            var path = parsed?.rawPath
+                ?: trimmed.substringAfter("://").substringAfter("/", "").let { "/$it" }
+            path = path.substringBefore("?").substringBefore("#")
+            val trimmedPath = if (path.length > 1) path.trimEnd('/') else path
+            val normalizedPath = trimmedPath.ifBlank { "/" }
+            val lowerPath = normalizedPath.lowercase()
+            val isFresh = lowerPath == "" ||
+                lowerPath == "/" ||
+                lowerPath == "/app" ||
+                lowerPath == "/new" ||
+                lowerPath == "/chat" ||
+                lowerPath == "/chat/new" ||
+                lowerPath == "/c" ||
+                lowerPath == "/a/chat/s" ||
+                lowerPath == "/a/chat/new"
+            return if (isFresh) "$host:/__fresh__" else "$host:$normalizedPath"
+        }
+
+        fun buildWebTabSummarizerPrompt(
+            combinedInput: String,
+            previousHandoffBrief: String?,
+            chainId: String?,
+            hopNumber: Int,
+            targetBudgetChars: Int
+        ): String {
+            val chainGuidance = if (!previousHandoffBrief.isNullOrBlank() && hopNumber > 1) {
+                "MULTI-HOP MERGE (Hop #$hopNumber · Chain ${chainId ?: "active"}): Carry forward ALL locked decisions, file paths, latest code, and unresolved bugs from PREVIOUS HANDOFF BRIEF unless superseded or resolved in new turns.\n\n"
+            } else {
+                ""
+            }
+            return buildString {
+                appendLine(ZERO_INFO_LOSS_SYSTEM_PROMPT)
+                appendLine()
+                appendLine("${chainGuidance}Compress the transcript below into ONE strict 5-section Markdown handoff brief under $targetBudgetChars characters. Output ONLY the 5-section handoff brief (no preamble or conversational chatter):")
+                appendLine()
+                append(combinedInput)
+            }
+        }
 
         private fun usesMaxCompletionTokens(modelName: String): Boolean {
             val bare = modelName.trim().substringAfterLast('/')
@@ -887,27 +940,6 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             return "$normalized\n"
         }
 
-        private fun stripConversationalPleasantries(text: String): String {
-            return text.lines()
-                .map { line -> PLEASANTRY_LINE_REGEX.replace(line.trim(), "") }
-                .filter { it.isNotBlank() }
-                .joinToString(" ")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-        }
-
-        private fun scoreTechnicalSentence(sentence: String): Int {
-            val trimmed = sentence.trim()
-            if (trimmed.length < 16) return 0
-            var score = 0
-            if (FILE_PATH_OR_SYMBOL_REGEX.containsMatchIn(trimmed)) score += 4
-            if (SCHEMA_OR_CONSTRAINT_REGEX.containsMatchIn(trimmed)) score += 4
-            if (USER_CORRECTION_REGEX.containsMatchIn(trimmed)) score += 4
-            if (TECHNICAL_SIGNAL_REGEX.containsMatchIn(trimmed)) score += 2
-            if (trimmed.contains("`") || trimmed.contains("=")) score += 2
-            return score
-        }
-
         private fun parseMarkdownTurns(
             cleanTranscript: String,
             providerLabel: String
@@ -952,123 +984,6 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             return parsedTurns
         }
 
-        private fun extractSymbolKey(lang: String, body: String): String? {
-            val headLines = body.lines().take(4).joinToString("\n")
-            val match = SYMBOL_SIGNATURE_REGEX.find(headLines) ?: return null
-            val fileToken = match.groupValues[1].takeIf { it.isNotBlank() }
-            val symbolToken = match.groupValues[2].takeIf { it.isNotBlank() }
-            val key = fileToken ?: symbolToken ?: return null
-            return "${lang.lowercase()}:$key"
-        }
-
-        /**
-         * Cline-style chronological code deduplication: keeps only the latest canonical version
-         * when identical blocks repeat or when a file/symbol signature is revised in a later turn.
-         */
-        private fun extractFoldedCodeSignature(candidate: CodeBlockCandidate): String {
-            val fileHeader = candidate.rawBody.lines().take(3).firstNotNullOfOrNull { line ->
-                Regex("(?:file:|//\\s*|#\\s*)([A-Za-z0-9_./-]+\\.(?:kt|kts|ts|tsx|js|json|py|java|sql))")
-                    .find(line)?.groupValues?.getOrNull(1)
-            }
-            val declarations = candidate.rawBody.lines()
-                .mapNotNull { line ->
-                    FOLD_DECL_REGEX.find(line)?.value?.replace(Regex("\\s+"), " ")?.trim()
-                }
-                .distinct()
-                .take(4)
-            val tag = candidate.lang.ifBlank { "code" }
-            val prefix = if (!fileHeader.isNullOrBlank()) "`$fileHeader`" else "[$tag]"
-            val summary = if (declarations.isNotEmpty()) {
-                declarations.joinToString("; ")
-            } else {
-                candidate.rawBody.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-            }
-            return "$prefix -> $summary".take(180)
-        }
-
-        private fun deduplicateCodeBlocks(
-            priorBrief: String?,
-            turns: List<ParsedConversationTurn>,
-            rawFallbackText: String
-        ): Pair<List<CodeBlockCandidate>, Int> {
-            val rawCandidates = mutableListOf<CodeBlockCandidate>()
-            if (!priorBrief.isNullOrBlank()) {
-                CODE_FENCE_REGEX.findAll(priorBrief).forEach { m ->
-                    val lang = m.groupValues[2].trim()
-                    val body = m.groupValues[3].trimEnd()
-                    rawCandidates += CodeBlockCandidate(
-                        lang = lang,
-                        rawBody = body,
-                        fencedBlock = wrapWithSafeCodeFence(lang, body),
-                        normalizedBody = body.replace(Regex("\\s+"), " ").trim(),
-                        symbolKey = extractSymbolKey(lang, body),
-                        sourceTurnNumber = null
-                    )
-                }
-            }
-
-            if (turns.isNotEmpty()) {
-                turns.forEach { turn ->
-                    CODE_FENCE_REGEX.findAll(turn.body).forEach { m ->
-                        val lang = m.groupValues[2].trim()
-                        val body = m.groupValues[3].trimEnd()
-                        rawCandidates += CodeBlockCandidate(
-                            lang = lang,
-                            rawBody = body,
-                            fencedBlock = wrapWithSafeCodeFence(lang, body),
-                            normalizedBody = body.replace(Regex("\\s+"), " ").trim(),
-                            symbolKey = extractSymbolKey(lang, body),
-                            sourceTurnNumber = turn.turnNumber
-                        )
-                    }
-                }
-            } else {
-                CODE_FENCE_REGEX.findAll(rawFallbackText).forEach { m ->
-                    val lang = m.groupValues[2].trim()
-                    val body = m.groupValues[3].trimEnd()
-                    rawCandidates += CodeBlockCandidate(
-                        lang = lang,
-                        rawBody = body,
-                        fencedBlock = wrapWithSafeCodeFence(lang, body),
-                        normalizedBody = body.replace(Regex("\\s+"), " ").trim(),
-                        symbolKey = extractSymbolKey(lang, body),
-                        sourceTurnNumber = null
-                    )
-                }
-            }
-
-            val retained = mutableListOf<CodeBlockCandidate>()
-            val bodyIndexMap = mutableMapOf<String, Int>()
-            val symbolIndexMap = mutableMapOf<String, Int>()
-            var supersededCount = 0
-
-            rawCandidates.forEach { candidate ->
-                val existingByBody = bodyIndexMap[candidate.normalizedBody]
-                if (existingByBody != null) {
-                    retained[existingByBody] = candidate
-                    supersededCount += 1
-                    return@forEach
-                }
-                val sym = candidate.symbolKey
-                val existingBySymbol = if (sym != null) symbolIndexMap[sym] else null
-                if (existingBySymbol != null) {
-                    val prevBody = retained[existingBySymbol].normalizedBody
-                    bodyIndexMap.remove(prevBody)
-                    retained[existingBySymbol] = candidate
-                    bodyIndexMap[candidate.normalizedBody] = existingBySymbol
-                    supersededCount += 1
-                    return@forEach
-                }
-
-                val idx = retained.size
-                retained += candidate
-                bodyIndexMap[candidate.normalizedBody] = idx
-                if (sym != null) symbolIndexMap[sym] = idx
-            }
-
-            return retained to supersededCount
-        }
-
         private fun computeRetentionMetrics(
             cleanTranscript: String,
             previousHandoffBrief: String?,
@@ -1100,465 +1015,6 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             preserved += blockHits.coerceAtMost((expectedBlocks.size - supersededCount).coerceAtLeast(0))
 
             return ((preserved.toDouble() / totalChecks.toDouble()) * 100.0).roundToInt().coerceIn(85, 100)
-        }
-
-        /**
-         * Operit + Cline + Roo Code Two-Tier Context Compactor (<50ms, offline, zero-cookie):
-         * - Tier 1: Compresses older turns into `[CONTEXT COMPACTION — VERIFIED STATE]` with
-         *   latest-wins code deduplication, Roo Smart Code Folding when trimmed, prose-only
-         *   user-correction & constraint retention, bug-resolution tracking, and canonical multi-hop rollup.
-         * - Tier 2: Preserves the configured tail turns verbatim by default, adapting cleanly down to 2
-         *   if needed to stay inside [targetBudgetChars].
-         */
-        fun compressDeterministicLocal(
-            markdownTranscript: String,
-            providerLabel: String = "Active AI Tab",
-            sourceUrl: String = "",
-            previousHandoffBrief: String? = null,
-            chainId: String? = null,
-            hopNumber: Int = 1,
-            targetBudgetChars: Int = CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS,
-            verbatimTailTurns: Int = VERBATIM_TAIL_TURNS
-        ): String {
-            return compressDeterministicLocalDetailed(
-                markdownTranscript = markdownTranscript,
-                providerLabel = providerLabel,
-                sourceUrl = sourceUrl,
-                previousHandoffBrief = previousHandoffBrief,
-                chainId = chainId,
-                hopNumber = hopNumber,
-                targetBudgetChars = targetBudgetChars,
-                verbatimTailTurns = verbatimTailTurns
-            ).briefText
-        }
-
-        fun compressDeterministicLocalDetailed(
-            markdownTranscript: String,
-            providerLabel: String = "Active AI Tab",
-            sourceUrl: String = "",
-            previousHandoffBrief: String? = null,
-            chainId: String? = null,
-            hopNumber: Int = 1,
-            targetBudgetChars: Int = CompressionSettings.DEFAULT_TARGET_BUDGET_CHARS,
-            verbatimTailTurns: Int = VERBATIM_TAIL_TURNS
-        ): DeterministicCompactionDetails {
-            val cleanTranscript = sanitizeTranscriptNoise(markdownTranscript.trim())
-            val parsedTurns = parseMarkdownTurns(cleanTranscript, providerLabel)
-
-            val (dedupedCodeBlocks, supersededCount) = deduplicateCodeBlocks(
-                priorBrief = previousHandoffBrief,
-                turns = parsedTurns,
-                rawFallbackText = cleanTranscript
-            )
-
-            val filePathsAndSymbols = linkedSetOf<String>()
-            if (!previousHandoffBrief.isNullOrBlank()) {
-                FILE_PATH_OR_SYMBOL_REGEX.findAll(previousHandoffBrief).forEach { filePathsAndSymbols += it.value }
-            }
-            FILE_PATH_OR_SYMBOL_REGEX.findAll(cleanTranscript).forEach { filePathsAndSymbols += it.value }
-
-            val hardConstraintsAndSchemas = linkedSetOf<String>()
-            val userCorrections = linkedSetOf<String>()
-            val proseTranscript = CODE_FENCE_REGEX.replace(cleanTranscript, "\n")
-            proseTranscript.lines().forEach { line ->
-                val rawTrimmed = line.trim()
-                if (rawTrimmed.startsWith("#") || rawTrimmed.startsWith("[CONTEXT COMPACTION")) return@forEach
-                val cleaned = stripConversationalPleasantries(rawTrimmed)
-                if (cleaned.length in 12..240) {
-                    if (USER_CORRECTION_REGEX.containsMatchIn(cleaned)) {
-                        userCorrections += cleaned
-                    } else if (SCHEMA_OR_CONSTRAINT_REGEX.containsMatchIn(cleaned)) {
-                        hardConstraintsAndSchemas += cleaned
-                    }
-                }
-            }
-
-            // Track bugs and auto-retire bugs resolved in later turns
-            val candidateBugs = mutableListOf<Pair<Int, String>>()
-            val resolvedTurnKeywords = mutableListOf<Pair<Int, Set<String>>>()
-            parsedTurns.forEach { turn ->
-                val proseOnly = CODE_FENCE_REGEX.replace(turn.body, " ")
-                proseOnly.lines().forEach { rawLine ->
-                    val cleaned = stripConversationalPleasantries(rawLine)
-                    if (cleaned.length in 12..220) {
-                        if (RESOLUTION_SIGNAL_REGEX.containsMatchIn(cleaned)) {
-                            val tokens = cleaned.lowercase().split(Regex("[^a-z0-9_]+"))
-                                .filter { it.length >= 4 }.toSet()
-                            resolvedTurnKeywords += turn.turnNumber to tokens
-                        } else if (BUG_SIGNAL_REGEX.containsMatchIn(cleaned)) {
-                            candidateBugs += turn.turnNumber to cleaned
-                        }
-                    }
-                }
-            }
-
-            val unresolvedBugs = linkedSetOf<String>()
-            val resolvedDecisions = linkedSetOf<String>()
-
-            // Cross-hop bug retirement: retire unresolved bugs from prior Handoff Brief if resolved in this hop
-            val rawPriorBugs = previousHandoffBrief?.let {
-                extractSectionBullets(it, "## 4. Unresolved Bugs / Edge Cases")
-                    .filterNot { b ->
-                        b.contains("was not truncated by a web quota limit") ||
-                            b.contains("Confirm target AI workspace has access") ||
-                            b.contains("Verify rate-limit or quota interruption")
-                    }
-            }.orEmpty()
-            val activePriorBugs = mutableListOf<String>()
-            rawPriorBugs.forEach { bugBullet ->
-                val bugBody = bugBullet.removePrefix("- ").replace(Regex("^Open issue \\(Turn \\d+\\):\\s*"), "")
-                val bugTokens = bugBody.lowercase().split(Regex("[^a-z0-9_]+"))
-                    .filter { it.length >= 4 }.toSet()
-                val resolvedInCurrentHop = resolvedTurnKeywords.any { (_, resTokens) ->
-                    bugTokens.intersect(resTokens).isNotEmpty()
-                }
-                if (resolvedInCurrentHop) {
-                    resolvedDecisions += "- Resolved (prior Hop): $bugBody"
-                } else {
-                    activePriorBugs += bugBullet
-                }
-            }
-
-            candidateBugs.forEach { (bugTurn, bugText) ->
-                val bugTokens = bugText.lowercase().split(Regex("[^a-z0-9_]+"))
-                    .filter { it.length >= 4 }.toSet()
-                val isResolvedLater = resolvedTurnKeywords.any { (resTurn, resTokens) ->
-                    resTurn > bugTurn && bugTokens.intersect(resTokens).isNotEmpty()
-                }
-                if (isResolvedLater) {
-                    resolvedDecisions += "- Resolved (prior Turn $bugTurn): $bugText"
-                } else {
-                    unresolvedBugs += "- Open issue (Turn $bugTurn): $bugText"
-                }
-            }
-
-            val safeBudget = targetBudgetChars.coerceIn(
-                CompressionSettings.MIN_TARGET_BUDGET_CHARS,
-                CompressionSettings.MAX_TARGET_BUDGET_CHARS
-            )
-            val safeTailDefault = verbatimTailTurns.coerceIn(
-                CompressionSettings.MIN_VERBATIM_TAIL_TURNS,
-                CompressionSettings.MAX_VERBATIM_TAIL_TURNS
-            )
-            val tailCandidates = buildList {
-                add(safeTailDefault)
-                if (safeTailDefault > 4) add(4)
-                if (safeTailDefault > 2) add(2)
-            }.distinct()
-            var bestBrief = ""
-            var usedTailCount = parsedTurns.takeLast(safeTailDefault).size
-
-            for ((attemptIdx, candidateTail) in tailCandidates.withIndex()) {
-                val rendered = renderCompactionBrief(
-                    cleanTranscript = cleanTranscript,
-                    parsedTurns = parsedTurns,
-                    tailCount = candidateTail,
-                    dedupedCodeBlocks = dedupedCodeBlocks,
-                    supersededCount = supersededCount,
-                    filePathsAndSymbols = filePathsAndSymbols,
-                    hardConstraintsAndSchemas = hardConstraintsAndSchemas,
-                    userCorrections = userCorrections,
-                    resolvedDecisions = resolvedDecisions,
-                    unresolvedBugs = unresolvedBugs,
-                    activePriorBugs = activePriorBugs,
-                    providerLabel = providerLabel,
-                    sourceUrl = sourceUrl,
-                    previousHandoffBrief = previousHandoffBrief,
-                    chainId = chainId,
-                    hopNumber = hopNumber,
-                    maxCodeBlocksToRender = if (attemptIdx == tailCandidates.lastIndex) 12 else dedupedCodeBlocks.size,
-                    maxHighlights = 8,
-                    maxOlderUserTurns = Int.MAX_VALUE,
-                    includeFoldedCodeMap = true
-                )
-                bestBrief = rendered
-                usedTailCount = parsedTurns.takeLast(candidateTail).size
-                if (rendered.length <= safeBudget || parsedTurns.size <= 4) {
-                    break
-                }
-            }
-
-            // Final-pass strict Cline + Roo budget trimming while keeping all 5 sections + latest code + last 2 verbatim turns
-            if (bestBrief.length > safeBudget && parsedTurns.size > 2) {
-                val trimSteps = listOf(
-                    listOf(6, 5, 10, 1),
-                    listOf(3, 3, 6, 1),
-                    listOf(1, 0, 3, 1),
-                    listOf(1, 0, 3, 0)
-                )
-                for (step in trimSteps) {
-                    val trimmedRender = renderCompactionBrief(
-                        cleanTranscript = cleanTranscript,
-                        parsedTurns = parsedTurns,
-                        tailCount = 2,
-                        dedupedCodeBlocks = dedupedCodeBlocks,
-                        supersededCount = supersededCount,
-                        filePathsAndSymbols = filePathsAndSymbols,
-                        hardConstraintsAndSchemas = hardConstraintsAndSchemas,
-                        userCorrections = userCorrections,
-                        resolvedDecisions = resolvedDecisions,
-                        unresolvedBugs = unresolvedBugs,
-                        activePriorBugs = activePriorBugs,
-                        providerLabel = providerLabel,
-                        sourceUrl = sourceUrl,
-                        previousHandoffBrief = previousHandoffBrief,
-                        chainId = chainId,
-                        hopNumber = hopNumber,
-                        maxCodeBlocksToRender = step[0],
-                        maxHighlights = step[1],
-                        maxOlderUserTurns = step[2],
-                        includeFoldedCodeMap = step[3] == 1
-                    )
-                    bestBrief = trimmedRender
-                    usedTailCount = parsedTurns.takeLast(2).size
-                    if (bestBrief.length <= safeBudget) break
-                }
-            }
-
-            val retention = computeRetentionMetrics(
-                cleanTranscript = cleanTranscript,
-                previousHandoffBrief = previousHandoffBrief,
-                outputBrief = bestBrief,
-                supersededCount = supersededCount
-            )
-
-            return DeterministicCompactionDetails(
-                briefText = bestBrief,
-                supersededCodeBlockCount = supersededCount,
-                retentionScorePercent = retention,
-                effectiveTailTurns = usedTailCount
-            )
-        }
-
-        private fun renderCompactionBrief(
-            cleanTranscript: String,
-            parsedTurns: List<ParsedConversationTurn>,
-            tailCount: Int,
-            dedupedCodeBlocks: List<CodeBlockCandidate>,
-            supersededCount: Int,
-            filePathsAndSymbols: Set<String>,
-            hardConstraintsAndSchemas: Set<String>,
-            userCorrections: Set<String>,
-            resolvedDecisions: Set<String>,
-            unresolvedBugs: Set<String>,
-            activePriorBugs: List<String>,
-            providerLabel: String,
-            sourceUrl: String,
-            previousHandoffBrief: String?,
-            chainId: String?,
-            hopNumber: Int,
-            maxCodeBlocksToRender: Int,
-            maxHighlights: Int,
-            maxOlderUserTurns: Int,
-            includeFoldedCodeMap: Boolean
-        ): String {
-            val olderTurns = if (parsedTurns.size > tailCount) {
-                parsedTurns.dropLast(tailCount)
-            } else {
-                emptyList()
-            }
-            val recentTailTurns = parsedTurns.takeLast(tailCount)
-            val tailNormalizedBodies = recentTailTurns.flatMap { t ->
-                CODE_FENCE_REGEX.findAll(t.body).map {
-                    it.groupValues[3].replace(Regex("\\s+"), " ").trim() to t.turnNumber
-                }.toList()
-            }.toMap()
-
-            val allUserTurns = parsedTurns.filter { it.isUser }
-            val olderUserTurns = olderTurns.filter { it.isUser }
-            val olderAssistantTurns = olderTurns.filter { !it.isUser }
-
-            val olderScoredHighlights = if (maxHighlights > 0) {
-                olderAssistantTurns.flatMap { turn ->
-                    val proseOnly = CODE_FENCE_REGEX.replace(turn.body, " ").trim()
-                    val cleaned = stripConversationalPleasantries(proseOnly)
-                    cleaned.split(Regex("(?<=[.!?])\\s+"))
-                        .mapNotNull { sentence ->
-                            val s = sentence.trim()
-                            val sc = scoreTechnicalSentence(s)
-                            if (sc >= 3) sc to s else null
-                        }
-                }
-                    .sortedByDescending { it.first }
-                    .map { it.second }
-                    .distinct()
-                    .take(maxHighlights)
-            } else {
-                emptyList()
-            }
-
-            // Canonical multi-hop rollup: drop stale per-hop metadata bullets & nested turn sub-bullets
-            val priorGoals = previousHandoffBrief?.let {
-                extractSectionBullets(it, "## 1. Core Objective & Current Goal")
-                    .filterNot { b ->
-                        b.startsWith("- Hop #") ||
-                            b.startsWith("- Source session:") ||
-                            b.startsWith("- Compacted Older User Goals") ||
-                            b.startsWith("- Active User Goals")
-                    }
-                    .take(4)
-            }.orEmpty()
-            val priorDecisions = previousHandoffBrief?.let {
-                extractSectionBullets(it, "## 2. Locked Decisions & Constraints")
-                    .filterNot { b ->
-                        b.startsWith("- Operit-Style Two-Tier Context Compaction") ||
-                            b.startsWith("- Operit + Cline Two-Tier") ||
-                            b.startsWith("- Preserved 100% of active code")
-                    }
-                    .takeLast(12)
-            }.orEmpty()
-
-            val safeChain = chainId?.takeIf { it.isNotBlank() } ?: "hop_$hopNumber"
-            val firstGoal = allUserTurns.firstOrNull()?.body?.lineSequence()?.firstOrNull()?.trim()
-                ?: "Continue active $providerLabel engineering thread"
-            val latestGoal = allUserTurns.lastOrNull()?.body?.lineSequence()?.firstOrNull()?.trim() ?: firstGoal
-
-            val nonTailCodeBlocks = dedupedCodeBlocks.filterNot { candidate ->
-                tailNormalizedBodies.containsKey(candidate.normalizedBody)
-            }
-            val tailReferencedCodeCount = dedupedCodeBlocks.size - nonTailCodeBlocks.size
-            val toRender = nonTailCodeBlocks.takeLast(maxCodeBlocksToRender)
-            val omittedCodeBlocks = if (nonTailCodeBlocks.size > toRender.size) {
-                nonTailCodeBlocks.dropLast(toRender.size)
-            } else {
-                emptyList()
-            }
-
-            // Roo Code Smart Code Folding (#10942): preserve method/class signatures for trimmed blocks (most recent first)
-            val foldedSignatures = mutableListOf<String>()
-            if (includeFoldedCodeMap && omittedCodeBlocks.isNotEmpty()) {
-                var foldedChars = 0
-                for (omitted in omittedCodeBlocks.asReversed()) {
-                    val sig = extractFoldedCodeSignature(omitted)
-                    if (sig.isNotBlank() && foldedChars + sig.length <= 1_200) {
-                        foldedSignatures += sig
-                        foldedChars += sig.length
-                    }
-                }
-            }
-
-            return buildString {
-                appendLine("## 1. Core Objective & Current Goal")
-                appendLine("[CONTEXT COMPACTION — VERIFIED STATE]")
-                priorGoals.distinct().forEach { appendLine(it) }
-                appendLine("- Hop #$hopNumber source: $providerLabel ($sourceUrl) · Chain `$safeChain`")
-                val primaryBullet = "- Primary goal: $firstGoal"
-                if (!priorGoals.contains(primaryBullet)) {
-                    appendLine(primaryBullet)
-                }
-                if (olderUserTurns.isNotEmpty()) {
-                    val visibleOlderUserTurns = if (olderUserTurns.size > maxOlderUserTurns) {
-                        olderUserTurns.takeLast(maxOlderUserTurns)
-                    } else {
-                        olderUserTurns
-                    }
-                    appendLine("- Compacted Older User Goals (Turn 1..${olderTurns.last().turnNumber}):")
-                    visibleOlderUserTurns.forEach { prompt ->
-                        val compact = stripConversationalPleasantries(
-                            CODE_FENCE_REGEX.replace(prompt.body, "[code preserved]").trim()
-                        ).take(260)
-                        appendLine("  - Turn ${prompt.turnNumber}: $compact")
-                    }
-                } else if (allUserTurns.isNotEmpty()) {
-                    appendLine("- Active User Goals (${allUserTurns.size} turn(s) — all in Verbatim Tail below):")
-                    allUserTurns.forEach { prompt ->
-                        val compact = prompt.body.replace(Regex("\\s+"), " ").trim().take(260)
-                        appendLine("  - Turn ${prompt.turnNumber}: $compact")
-                    }
-                }
-                appendLine()
-
-                appendLine("## 2. Locked Decisions & Constraints")
-                val decisions = linkedSetOf<String>()
-                decisions.addAll(priorDecisions)
-                val dedupNote = if (supersededCount > 0) {
-                    "deduplicated $supersededCount stale/repeat code revision(s); "
-                } else {
-                    ""
-                }
-                decisions += "- Operit + Cline Two-Tier Compaction: compacted ${olderTurns.size} older turn(s); preserved final ${recentTailTurns.size} turn(s) verbatim; ${dedupNote}retained ${dedupedCodeBlocks.size} active code block(s) & ${filePathsAndSymbols.size} path/symbol(s)."
-                userCorrections.take(6).forEach { correction ->
-                    decisions += "- User Correction (Do Not Regress): $correction"
-                }
-                hardConstraintsAndSchemas.take(8).forEach { item ->
-                    decisions += "- Constraint/Schema: $item"
-                }
-                resolvedDecisions.take(6).forEach { resolved ->
-                    decisions += resolved
-                }
-                decisions.forEach { appendLine(it) }
-                appendLine()
-
-                appendLine("## 3. Exact Technical State (Code, File Paths, Variables, APIs)")
-                if (filePathsAndSymbols.isNotEmpty()) {
-                    appendLine("- File paths & symbols: ${filePathsAndSymbols.take(28).joinToString(", ") { "`$it`" }}")
-                } else {
-                    appendLine("- File paths & symbols: inline discussion context.")
-                }
-                if (olderScoredHighlights.isNotEmpty()) {
-                    appendLine("- Compacted Older Technical Highlights (from Turn 1..${olderTurns.last().turnNumber}):")
-                    olderScoredHighlights.forEachIndexed { idx, line ->
-                        appendLine("  ${idx + 1}. $line")
-                    }
-                }
-                if (foldedSignatures.isNotEmpty()) {
-                    appendLine("- Folded Code Map (trimmed for budget — latest signatures preserved):")
-                    foldedSignatures.forEach { sig ->
-                        appendLine("  - $sig")
-                    }
-                }
-                if (nonTailCodeBlocks.isNotEmpty()) {
-                    appendLine("- Active Code Snippets & Schemas (${dedupedCodeBlocks.size} latest verified; ${toRender.size} inlined here, $tailReferencedCodeCount verbatim in Tail):")
-                    appendLine()
-                    toRender.forEach { candidate ->
-                        appendLine(candidate.fencedBlock)
-                        appendLine()
-                    }
-                } else if (tailReferencedCodeCount > 0) {
-                    appendLine("- Active Code Snippets & Schemas ($tailReferencedCodeCount active block(s) preserved 100% verbatim in Tail Window below to avoid duplicate quota usage).")
-                    appendLine()
-                } else {
-                    appendLine("- Active Code Snippets & Schemas: none detected.")
-                    appendLine()
-                }
-
-                appendLine("## 4. Unresolved Bugs / Edge Cases")
-                val bugs = linkedSetOf<String>()
-                bugs.addAll(activePriorBugs)
-                bugs.addAll(unresolvedBugs.take(8))
-                if (bugs.isEmpty()) {
-                    bugs += "- Confirm the final assistant response was not truncated by a web quota limit."
-                }
-                bugs.forEach { appendLine(it) }
-                appendLine()
-
-                appendLine("## 5. Immediate Next Action")
-                appendLine("Resume immediately from Hop #$hopNumber on $providerLabel: $latestGoal")
-
-                if (recentTailTurns.isNotEmpty()) {
-                    appendLine()
-                    appendLine("---")
-                    appendLine()
-                    appendLine("### Verbatim Tail Window (Last ${recentTailTurns.size} Turns — 100% Untouched)")
-                    appendLine()
-                    recentTailTurns.forEach { turn ->
-                        appendLine("#### Turn ${turn.turnNumber} (${turn.speakerLabel})")
-                        appendLine(turn.body)
-                        appendLine()
-                    }
-                }
-            }.trimEnd() + "\n"
-        }
-
-        private fun extractSectionBullets(brief: String, header: String): List<String> {
-            val idx = brief.indexOf(header)
-            if (idx == -1) return emptyList()
-            val after = brief.substring(idx + header.length).trimStart()
-            val nextIdx = Regex("\\n##\\s+\\d+\\.").find(after)?.range?.first
-            val slice = if (nextIdx == null) after else after.substring(0, nextIdx)
-            return slice.lines()
-                .filter { line -> line.startsWith("- ") }
-                .map { it.trim() }
         }
 
         fun buildClickSubmitScript(profile: ScraperProfile): String {

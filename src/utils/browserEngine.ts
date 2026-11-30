@@ -129,6 +129,41 @@ export function formatCooldownRemaining(
   return '<1m';
 }
 
+export function normalizeConversationChainKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return ':__fresh__';
+  let host = '';
+  let path = '';
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+    host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    path = parsed.pathname || '/';
+  } catch {
+    const noScheme = trimmed.includes('://') ? trimmed.split('://')[1] ?? trimmed : trimmed;
+    const slashIdx = noScheme.indexOf('/');
+    host = (slashIdx === -1 ? noScheme : noScheme.slice(0, slashIdx))
+      .split(/[?#]/)[0]
+      .replace(/^www\./, '')
+      .toLowerCase();
+    path = slashIdx === -1 ? '/' : noScheme.slice(slashIdx);
+  }
+  path = path.split(/[?#]/)[0];
+  const trimmedPath = path.length > 1 ? path.replace(/\/+$/, '') : path;
+  const normalizedPath = trimmedPath || '/';
+  const lowerPath = normalizedPath.toLowerCase();
+  const isFresh =
+    lowerPath === '' ||
+    lowerPath === '/' ||
+    lowerPath === '/app' ||
+    lowerPath === '/new' ||
+    lowerPath === '/chat' ||
+    lowerPath === '/chat/new' ||
+    lowerPath === '/c' ||
+    lowerPath === '/a/chat/s' ||
+    lowerPath === '/a/chat/new';
+  return isFresh ? `${host}:/__fresh__` : `${host}:${normalizedPath}`;
+}
+
 export interface TabSession {
   tabId: string;
   presetId: AiPresetId;
@@ -140,6 +175,8 @@ export interface TabSession {
   activeChainId: string | null;
   nextHopNumber: number;
   previousHandoffBrief: string | null;
+  activeChainSourceKey: string | null;
+  pendingChainContinuation: boolean;
   isInitialized: boolean;
   isPaused: boolean;
   mountCount: number;
@@ -614,6 +651,8 @@ export function createTabSession(
     activeChainId: null,
     nextHopNumber: 1,
     previousHandoffBrief: null,
+    activeChainSourceKey: normalizeConversationChainKey(preset.homeUrl),
+    pendingChainContinuation: false,
     isInitialized: initialized,
     isPaused: false,
     mountCount: initialized ? 1 : 0,
@@ -827,6 +866,16 @@ export function parsePersistedBrowserSession(rawJson: string): BrowserState | nu
             ? rawTab.nextHopNumber
             : 1,
         previousHandoffBrief: rawTab.previousHandoffBrief ?? null,
+        activeChainSourceKey:
+          rawTab.activeChainSourceKey ??
+          normalizeConversationChainKey(
+            (Array.isArray(rawTab.history) && rawTab.history.length > 0
+              ? rawTab.history[
+                  typeof rawTab.historyIndex === 'number' ? Math.max(0, rawTab.historyIndex) : 0
+                ]
+              : preset.homeUrl) ?? preset.homeUrl
+          ),
+        pendingChainContinuation: Boolean(rawTab.pendingChainContinuation),
         cooldownUntilEpochMs:
           typeof rawTab.cooldownUntilEpochMs === 'number' &&
           rawTab.cooldownUntilEpochMs > 0
@@ -1019,6 +1068,8 @@ export function createTopicWorkspace(
       activeChainId: null,
       nextHopNumber: 1,
       previousHandoffBrief: null,
+      activeChainSourceKey: normalizeConversationChainKey(preset.homeUrl),
+      pendingChainContinuation: false,
       liveContextCharCount: 0,
       restorableDraftText: null,
     },
@@ -1087,6 +1138,8 @@ export function switchTopicWorkspace(
       activeChainId: targetTopic.activeChainId,
       nextHopNumber: targetTopic.hopCount,
       previousHandoffBrief: targetTopic.latestHandoffBrief,
+      activeChainSourceKey: normalizeConversationChainKey(targetUrl),
+      pendingChainContinuation: false,
     },
   };
 
@@ -1293,6 +1346,8 @@ export function assignRelayChainToTab(
         activeChainId: chainId,
         nextHopNumber,
         previousHandoffBrief,
+        activeChainSourceKey: normalizeConversationChainKey(getCurrentTabUrl(tab)),
+        pendingChainContinuation: true,
       },
     },
   };
@@ -1504,6 +1559,16 @@ export function navigateTab(
 ): BrowserState {
   const tab = state.tabs[tabId];
   if (!tab) return state;
+  const currentUrl = getCurrentTabUrl(tab);
+  const priorKey = tab.activeChainSourceKey ?? normalizeConversationChainKey(currentUrl);
+  const nextKey = normalizeConversationChainKey(url);
+  const preserveContinuation =
+    tab.pendingChainContinuation &&
+    priorKey.endsWith('/__fresh__') &&
+    !nextKey.endsWith('/__fresh__');
+  const shouldKeepChain = Boolean(
+    tab.activeChainId && (priorKey === nextKey || preserveContinuation)
+  );
   const truncatedHistory = tab.history.slice(0, tab.historyIndex + 1);
   const nextHistory = [...truncatedHistory, url];
   const activeTopic = getActiveTopicWorkspace(state);
@@ -1513,6 +1578,13 @@ export function navigateTab(
       activeTopic.activeAccountSlotId === tabId
         ? updateActiveTopicFields(state.topics, state.activeTopicId, {
             lastChatUrl: url,
+            ...(shouldKeepChain
+              ? {}
+              : {
+                  activeChainId: null,
+                  hopCount: 1,
+                  latestHandoffBrief: null,
+                }),
           })
         : state.topics,
     tabs: {
@@ -1522,6 +1594,12 @@ export function navigateTab(
         history: nextHistory,
         historyIndex: nextHistory.length - 1,
         title: title ?? tab.title,
+        activeChainId: shouldKeepChain ? tab.activeChainId : null,
+        nextHopNumber: shouldKeepChain ? tab.nextHopNumber : 1,
+        previousHandoffBrief: shouldKeepChain ? tab.previousHandoffBrief : null,
+        activeChainSourceKey: nextKey,
+        pendingChainContinuation:
+          shouldKeepChain && tab.pendingChainContinuation && nextKey.endsWith('/__fresh__'),
         oauthError: null,
         connectionError: null,
       },
@@ -1600,6 +1678,11 @@ export function resetTabHome(state: BrowserState, tabId: string): BrowserState {
         history: nextHistory,
         historyIndex: nextHistory.length - 1,
         title: tab.customLabel,
+        activeChainId: null,
+        nextHopNumber: 1,
+        previousHandoffBrief: null,
+        activeChainSourceKey: normalizeConversationChainKey(preset.homeUrl),
+        pendingChainContinuation: false,
         oauthError: null,
         connectionError: null,
       },
@@ -1665,6 +1748,16 @@ export function sendTabMessage(
       ? `${preset.homeUrl}/c/${tab.messages.length + 1}`
       : currentUrl;
 
+  const priorKey = tab.activeChainSourceKey ?? normalizeConversationChainKey(currentUrl);
+  const nextKey = normalizeConversationChainKey(chatSlugUrl);
+  const preserveContinuation =
+    tab.pendingChainContinuation &&
+    priorKey.endsWith('/__fresh__') &&
+    !nextKey.endsWith('/__fresh__');
+  const shouldKeepChain = Boolean(
+    tab.activeChainId && (priorKey === nextKey || preserveContinuation)
+  );
+
   const nextHistory =
     chatSlugUrl !== currentUrl
       ? [...tab.history.slice(0, tab.historyIndex + 1), chatSlugUrl]
@@ -1690,6 +1783,11 @@ export function sendTabMessage(
         history: nextHistory,
         historyIndex: nextHistory.length - 1,
         title: `${tab.customLabel} · Active Chat`,
+        activeChainId: shouldKeepChain ? tab.activeChainId : null,
+        nextHopNumber: shouldKeepChain ? tab.nextHopNumber : 1,
+        previousHandoffBrief: shouldKeepChain ? tab.previousHandoffBrief : null,
+        activeChainSourceKey: nextKey,
+        pendingChainContinuation: false,
       },
     },
   };
@@ -1740,6 +1838,11 @@ export function startFreshChatTab(
         restorableDraftText: null,
         liveContextCharCount: 0,
         attachedFileName: null,
+        activeChainId: null,
+        nextHopNumber: 1,
+        previousHandoffBrief: null,
+        activeChainSourceKey: normalizeConversationChainKey(preset.freshChatUrl),
+        pendingChainContinuation: false,
         oauthError: null,
       },
     },

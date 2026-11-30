@@ -121,6 +121,13 @@ data class WebViewErrorState(
     val description: String = ""
 )
 
+data class SummarizationErrorState(
+    val title: String,
+    val message: String,
+    val canOpenSettings: Boolean = true,
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+)
+
 fun formatCooldownRemaining(
     cooldownUntilEpochMs: Long?,
     nowEpochMs: Long = System.currentTimeMillis()
@@ -154,6 +161,8 @@ data class TabUiState(
     val activeChainId: String? = null,
     val nextHopNumber: Int = 1,
     val previousHandoffBrief: String? = null,
+    val activeChainSourceKey: String? = null,
+    val pendingChainContinuation: Boolean = false,
     val cooldownUntilEpochMs: Long? = null,
     val liveContextCharCount: Int = 0,
     val restorableDraftText: String? = null,
@@ -190,6 +199,7 @@ data class BrowserUiState(
     val quotaAlert: QuotaAlertState? = null,
     val longChatAlert: LongChatThresholdAlertState? = null,
     val quickSummaryDialog: QuickSummaryDialogState? = null,
+    val summarizationError: SummarizationErrorState? = null,
     val latestHandoffReady: HandoffReadyEvent? = null,
     val showTargetPicker: Boolean = false,
     val activeHandoffBanner: ActiveHandoffBannerState? = null,

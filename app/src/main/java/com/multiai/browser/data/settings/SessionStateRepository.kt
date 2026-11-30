@@ -25,6 +25,8 @@ data class PersistedTabSlot(
     val activeChainId: String? = null,
     val nextHopNumber: Int = 1,
     val previousHandoffBrief: String? = null,
+    val activeChainSourceKey: String? = null,
+    val pendingChainContinuation: Boolean = false,
     val cooldownUntilEpochMs: Long? = null
 )
 
@@ -78,6 +80,8 @@ class SessionStateRepository(private val appContext: Context) {
                         put("activeChainId", slot.activeChainId ?: JSONObject.NULL)
                         put("nextHopNumber", slot.nextHopNumber)
                         put("previousHandoffBrief", slot.previousHandoffBrief ?: JSONObject.NULL)
+                        put("activeChainSourceKey", slot.activeChainSourceKey ?: JSONObject.NULL)
+                        put("pendingChainContinuation", slot.pendingChainContinuation)
                         put("cooldownUntilEpochMs", slot.cooldownUntilEpochMs ?: JSONObject.NULL)
                     }
                 )
@@ -119,6 +123,10 @@ class SessionStateRepository(private val appContext: Context) {
                         previousHandoffBrief = obj.optString("previousHandoffBrief").takeIf {
                             it.isNotBlank() && it != "null"
                         },
+                        activeChainSourceKey = obj.optString("activeChainSourceKey").takeIf {
+                            it.isNotBlank() && it != "null"
+                        },
+                        pendingChainContinuation = obj.optBoolean("pendingChainContinuation", false),
                         cooldownUntilEpochMs = rawCooldown.takeIf { it > 0L }
                     )
                 }

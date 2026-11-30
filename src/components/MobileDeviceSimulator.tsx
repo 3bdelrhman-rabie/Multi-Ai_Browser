@@ -57,6 +57,7 @@ import {
 } from '../utils/browserEngine';
 import {
   type CompressionSettings,
+  type ConnectionTestResult,
   DEFAULT_BASE_URLS,
   DEFAULT_COMPRESSION_SETTINGS,
   type HandoffReadyEvent,
@@ -101,6 +102,11 @@ export interface QuickSummaryDialogMirror {
   chunkCount: number;
   chainId: string;
   hopNumber: number;
+}
+
+export interface SummarizationErrorMirror {
+  message: string;
+  canOpenSettings: boolean;
 }
 
 export interface MobileDeviceSimulatorHandle {
@@ -158,6 +164,10 @@ interface MobileDeviceSimulatorProps {
   onToggleDarkModeForWebsites: (enabled: boolean) => void;
   onSaveCompressionSettings: (updated: CompressionSettings) => void;
   onResetCompressionSettings: () => void;
+  onTestConnection: (draft: CompressionSettings) => Promise<ConnectionTestResult>;
+  summarizationError: SummarizationErrorMirror | null;
+  onDismissSummarizationError: () => void;
+  onOpenSettingsFromSummarizationError: () => void;
   onOpenAddAccountDialog: () => void;
   onCloseAddAccountDialog: () => void;
   onAddAccountSlot: (presetId: AiPresetId, customLabel: string) => void;
@@ -269,6 +279,10 @@ export function MobileDeviceSimulator({
   onToggleDarkModeForWebsites,
   onSaveCompressionSettings,
   onResetCompressionSettings,
+  onTestConnection,
+  summarizationError,
+  onDismissSummarizationError,
+  onOpenSettingsFromSummarizationError,
   onOpenAddAccountDialog,
   onCloseAddAccountDialog,
   onAddAccountSlot,
@@ -378,6 +392,7 @@ export function MobileDeviceSimulator({
             onCloseSettings();
           }}
           onResetDefaults={onResetCompressionSettings}
+          onTestConnection={onTestConnection}
           onNavigateBack={onCloseSettings}
         />
       ) : (
@@ -1337,6 +1352,55 @@ export function MobileDeviceSimulator({
             </div>
           )}
 
+          {/* Material 3 AlertDialog Mirror for Strict Real-AI Summarization Failure */}
+          {summarizationError && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="summarization-error-title"
+              data-testid="summarization-error-dialog"
+              className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[1px]"
+            >
+              <div className="w-full rounded-2xl bg-white p-5 shadow-2xl">
+                <div className="flex items-center gap-2.5">
+                  <ShieldAlert className="h-5 w-5 shrink-0 text-red-600" aria-hidden="true" />
+                  <h3
+                    id="summarization-error-title"
+                    className="font-display text-sm font-semibold text-slate-900"
+                  >
+                    AI Summarization Failed
+                  </h3>
+                </div>
+                <p
+                  data-testid="summarization-error-message"
+                  className="mt-2.5 text-xs leading-relaxed text-slate-700"
+                >
+                  {summarizationError.message}
+                </p>
+                <div className="mt-4 flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="summarization-error-dismiss-btn"
+                    onClick={onDismissSummarizationError}
+                    className="min-h-[40px] flex-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Dismiss
+                  </button>
+                  {summarizationError.canOpenSettings && (
+                    <button
+                      type="button"
+                      data-testid="summarization-error-settings-btn"
+                      onClick={onOpenSettingsFromSummarizationError}
+                      className="min-h-[40px] flex-[1.4] rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 whitespace-nowrap"
+                    >
+                      Open Settings
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Material 3 ModalBottomSheet Mirror: Transfer to Target AI (supports same-provider multi-account slots) */}
           {showTargetPicker && latestHandoffReady && (
             <TargetAiPickerSheet
@@ -1850,6 +1914,7 @@ interface SettingsScreenMirrorProps {
   onResetScraperConfigJson: () => string;
   onSaveSettings: (updated: CompressionSettings) => void;
   onResetDefaults: () => void;
+  onTestConnection: (draft: CompressionSettings) => Promise<ConnectionTestResult>;
   onNavigateBack: () => void;
 }
 
@@ -1863,6 +1928,7 @@ function SettingsScreenMirror({
   onResetScraperConfigJson,
   onSaveSettings,
   onResetDefaults,
+  onTestConnection,
   onNavigateBack,
 }: SettingsScreenMirrorProps) {
   const [summarizationMode, setSummarizationMode] = useState<SummarizationMode>(
@@ -1893,6 +1959,9 @@ function SettingsScreenMirror({
   const [showScraperEditor, setShowScraperEditor] = useState(false);
   const [scraperJsonDraft, setScraperJsonDraft] = useState(scraperConfigJson);
   const [scraperEditorError, setScraperEditorError] = useState<string | null>(null);
+  const [isTestingConnection, setIsTestingConnection] = useState(false);
+  const [connectionTestResult, setConnectionTestResult] =
+    useState<ConnectionTestResult | null>(null);
 
   useEffect(() => {
     setSummarizationMode(currentSettings.summarizationMode);
@@ -1909,6 +1978,7 @@ function SettingsScreenMirror({
       String(currentSettings.verbatimTailTurns ?? DEFAULT_COMPRESSION_SETTINGS.verbatimTailTurns ?? 6)
     );
     setAutoContinueSameProvider(currentSettings.autoContinueSameProvider ?? true);
+    setConnectionTestResult(null);
   }, [currentSettings]);
 
   useEffect(() => {
@@ -1918,6 +1988,7 @@ function SettingsScreenMirror({
   const handleFormatChange = (nextFormat: LlmProviderFormat) => {
     const prevDefault = DEFAULT_BASE_URLS[providerFormat];
     setProviderFormat(nextFormat);
+    setConnectionTestResult(null);
     if (!baseUrl.trim() || baseUrl.trim() === prevDefault) {
       setBaseUrl(DEFAULT_BASE_URLS[nextFormat]);
     }
@@ -1925,6 +1996,7 @@ function SettingsScreenMirror({
 
   const applyQuickPreset = (preset: QuickProviderPreset) => {
     setSummarizationMode(preset.summarizationMode);
+    setConnectionTestResult(null);
     if (preset.providerFormat) {
       setProviderFormat(preset.providerFormat);
     }
@@ -1941,21 +2013,21 @@ function SettingsScreenMirror({
 
   const isQuickPresetSelected = (preset: QuickProviderPreset): boolean => {
     if (preset.summarizationMode !== summarizationMode) return false;
-    if (preset.summarizationMode !== 'external_api') return true;
+    if (preset.id === 'web-tab') return summarizationMode === 'web_tab';
     const normalizedBase = baseUrl.trim().toLowerCase();
-    if (preset.id === 'pollinations') return normalizedBase.includes('pollinations.ai');
-    if (preset.id === 'nvidia') return normalizedBase.includes('nvidia.com');
+    if (preset.id === 'kilo') return normalizedBase.includes('api.kilo.ai');
+    if (preset.id === 'gemini-free') return normalizedBase.includes('generativelanguage.googleapis.com');
+    if (preset.id === 'groq') return normalizedBase.includes('api.groq.com');
     if (preset.id === 'openrouter') return normalizedBase.includes('openrouter.ai');
-    if (preset.id === 'local-proxy') return normalizedBase.includes('127.0.0.1');
+    if (preset.id === 'nvidia') return normalizedBase.includes('nvidia.com');
     return false;
   };
 
-  const handleSave = (e: FormEvent) => {
-    e.preventDefault();
+  const buildDraftSettings = (): CompressionSettings => {
     const parsedChunk = Number.parseInt(chunkSizeText, 10);
     const parsedBudget = Number.parseInt(targetBudgetText, 10);
     const parsedTailTurns = Number.parseInt(verbatimTailText, 10);
-    onSaveSettings({
+    return {
       summarizationMode,
       summarizerTabId,
       providerFormat,
@@ -1972,7 +2044,24 @@ function SettingsScreenMirror({
       verbatimTailTurns: Number.isFinite(parsedTailTurns)
         ? parsedTailTurns
         : (DEFAULT_COMPRESSION_SETTINGS.verbatimTailTurns ?? 6),
-    });
+    };
+  };
+
+  const handleRunTestConnection = async () => {
+    if (isTestingConnection) return;
+    setIsTestingConnection(true);
+    setConnectionTestResult(null);
+    try {
+      const result = await onTestConnection(buildDraftSettings());
+      setConnectionTestResult(result);
+    } finally {
+      setIsTestingConnection(false);
+    }
+  };
+
+  const handleSave = (e: FormEvent) => {
+    e.preventDefault();
+    onSaveSettings(buildDraftSettings());
   };
 
   return (
@@ -2065,10 +2154,10 @@ function SettingsScreenMirror({
 
         <div>
           <p className="text-xs font-semibold text-slate-900">
-            Operit-Style Zero-Cookie Handoff Engine
+            Real AI Summarization Engine
           </p>
           <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-            Runs completely cookie-free so WebView Google/Gemini session cookies are never touched. Defaults to Operit-Style Two-Tier Context Compaction offline, or optionally uses an isolated External API.
+            Strictly summarizes via a real AI model: either a dedicated Cookie-Safe Web-Tab AI session or an isolated External API (<code className="font-mono">CookieJar.NO_COOKIES</code>). Zero silent local chopping.
           </p>
         </div>
 
@@ -2111,23 +2200,29 @@ function SettingsScreenMirror({
             <button
               type="button"
               role="radio"
-              data-testid="mode-radio-local_deterministic"
-              aria-checked={summarizationMode !== 'external_api'}
-              onClick={() => setSummarizationMode('local_deterministic')}
+              data-testid="mode-radio-web_tab"
+              aria-checked={summarizationMode === 'web_tab'}
+              onClick={() => {
+                setSummarizationMode('web_tab');
+                setConnectionTestResult(null);
+              }}
               className={`min-h-[34px] rounded-[10px] px-2 py-1 text-[11px] font-semibold whitespace-nowrap ${
-                summarizationMode !== 'external_api'
+                summarizationMode === 'web_tab'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Operit Local (Offline)
+              Web-Tab AI (No Key)
             </button>
             <button
               type="button"
               role="radio"
               data-testid="mode-radio-external_api"
               aria-checked={summarizationMode === 'external_api'}
-              onClick={() => setSummarizationMode('external_api')}
+              onClick={() => {
+                setSummarizationMode('external_api');
+                setConnectionTestResult(null);
+              }}
               className={`min-h-[34px] rounded-[10px] px-2 py-1 text-[11px] font-semibold whitespace-nowrap ${
                 summarizationMode === 'external_api'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -2140,23 +2235,46 @@ function SettingsScreenMirror({
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] leading-relaxed text-slate-700">
-          {summarizationMode !== 'external_api' && (
+          {summarizationMode === 'web_tab' ? (
             <>
               <p className="font-semibold text-slate-900">
-                Operit Smart Local Compactor (Default · Offline · Zero Cookies)
+                Cookie-Safe Web-Tab AI Summarizer (Default · Zero API Key)
               </p>
               <p className="mt-1">
-                Two-tier compaction: structural summary of older turns (<code className="font-mono">[CONTEXT COMPACTION — VERIFIED STATE]</code>) plus the final 6 turns preserved 100% verbatim at the bottom. Zero WebView tab hijacking.
+                Sends transcripts exclusively to the dedicated AI tab you pick below without touching your active source tab cookies or viewport.
               </p>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {availableTabs.map((tab) => {
+                  const selected = summarizerTabId === tab.tabId;
+                  return (
+                    <button
+                      key={tab.tabId}
+                      type="button"
+                      data-testid={`web-tab-slot-${tab.tabId}`}
+                      aria-pressed={selected}
+                      onClick={() => {
+                        setSummarizerTabId(tab.tabId);
+                        setConnectionTestResult(null);
+                      }}
+                      className={`min-h-[32px] rounded-lg border px-2.5 py-1 text-[10.5px] font-semibold whitespace-nowrap ${
+                        selected
+                          ? 'border-blue-600 bg-blue-50 text-blue-800'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {tab.customLabel}
+                    </button>
+                  );
+                })}
+              </div>
             </>
-          )}
-          {summarizationMode === 'external_api' && (
+          ) : (
             <>
               <p className="font-semibold text-slate-900">
                 External OpenAI-Compatible / Gemini REST Endpoint (CookieJar.NO_COOKIES)
               </p>
               <p className="mt-1">
-                Optional remote or local proxy gateway with chunked map-reduce compression, isolated from WebView session cookies.
+                Calls the configured remote or local LLM endpoint cleanly isolated from WebView session cookies. API key is required for all non-loopback hosts.
               </p>
             </>
           )}
@@ -2213,7 +2331,10 @@ function SettingsScreenMirror({
                 id="settings-base-url"
                 type="url"
                 value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  setBaseUrl(e.target.value);
+                  setConnectionTestResult(null);
+                }}
                 placeholder={DEFAULT_BASE_URLS[providerFormat]}
                 className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
               />
@@ -2224,15 +2345,18 @@ function SettingsScreenMirror({
                 htmlFor="settings-api-key"
                 className="block text-[11px] font-semibold text-slate-700"
               >
-                API Key (optional for local gateways)
+                API Key (required for remote hosts; optional on 127.0.0.1 / localhost)
               </label>
               <div className="relative mt-1">
                 <input
                   id="settings-api-key"
                   type={showApiKey ? 'text' : 'password'}
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="Leave blank for unauthenticated local proxies"
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    setConnectionTestResult(null);
+                  }}
+                  placeholder="Enter provider API key"
                   className="min-h-[40px] w-full rounded-xl border border-slate-300 bg-white py-2 pr-10 pl-3 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                 />
                 <button
@@ -2261,13 +2385,47 @@ function SettingsScreenMirror({
                 id="settings-model-name"
                 type="text"
                 value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
-                placeholder="gemini-2.5-flash"
+                onChange={(e) => {
+                  setModelName(e.target.value);
+                  setConnectionTestResult(null);
+                }}
+                placeholder="kilo/auto"
                 className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
               />
             </div>
           </>
         )}
+
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            data-testid="test-connection-btn"
+            disabled={isTestingConnection}
+            onClick={() => {
+              void handleRunTestConnection();
+            }}
+            className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+          >
+            {isTestingConnection && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" aria-hidden="true" />
+            )}
+            <span>{isTestingConnection ? 'Testing Connection...' : 'Test Connection'}</span>
+          </button>
+          {connectionTestResult && (
+            <div
+              role="status"
+              data-testid="connection-test-result"
+              data-ok={connectionTestResult.ok ? 'true' : 'false'}
+              className={`rounded-xl border px-3 py-2 text-[11px] leading-snug ${
+                connectionTestResult.ok
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : 'border-red-200 bg-red-50 text-red-900'
+              }`}
+            >
+              {connectionTestResult.message}
+            </div>
+          )}
+        </div>
 
         <div>
           <label

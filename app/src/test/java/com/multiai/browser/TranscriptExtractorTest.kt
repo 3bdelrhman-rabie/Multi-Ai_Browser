@@ -642,5 +642,41 @@ class TranscriptExtractorTest {
         assertTrue(fetchScript.contains("dsSearchSources"))
         assertTrue(fetchScript.contains("Thought\\s+for"))
     }
+
+    @Test
+    fun singleFileIntersectionHookGeminiHeadingsAndEscapedShareRouteStaySynced() {
+        val hookScript = TranscriptExtractor.INTERSECTION_HOOK_SCRIPT
+        assertTrue(hookScript.contains("window.IntersectionObserver"))
+        assertTrue(hookScript.contains("__multiAiTriggerAllIntersections"))
+        assertTrue(hookScript.contains("isIntersecting: true"))
+
+        val hydrator = TranscriptExtractor.buildScrollUpHydrationScript(18_000L)
+        assertTrue(hydrator.contains("__multiAiTriggerAllIntersections"))
+        assertTrue(hydrator.contains("single-file-lazy-loaded"))
+        assertTrue(hydrator.contains("attributes: true"))
+        assertTrue(hydrator.contains("data-srcset"))
+
+        val profile = ScraperProfile(
+            providerId = "gemini",
+            displayName = "Gemini",
+            hostPatterns = listOf("gemini.google.com"),
+            messageTurnSelector = "user-query, model-response",
+            userMessageSelector = "user-query",
+            assistantMessageSelector = "model-response",
+            codeBlockSelector = "pre code",
+            stripSelectors = listOf(".cdk-visually-hidden", ".query-label"),
+            inputSelectors = listOf("rich-textarea div[contenteditable='true']"),
+            fileInputSelector = "input[type='file']",
+            quotaTriggers = QuotaTriggerConfig()
+        )
+        val extractionScript = TranscriptExtractor.buildExtractionScript(profile)
+        assertTrue(extractionScript.contains("gemini said"))
+        assertTrue(extractionScript.contains("أنت قلت"))
+        assertTrue(extractionScript.contains("قال"))
+        assertTrue(extractionScript.contains(".cdk-visually-hidden"))
+
+        val chatGptFetchScript = TranscriptExtractor.buildSessionApiFetchScript("chatgpt")
+        assertTrue(chatGptFetchScript.contains("routes/share.${'$'}shareId.(${'$'}action)"))
+    }
 }
 

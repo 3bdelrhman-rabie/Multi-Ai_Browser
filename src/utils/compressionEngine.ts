@@ -1,7 +1,9 @@
-import type { AiPresetId } from './browserEngine';
+import { isLoopbackHost, normalizeConversationChainKey, type AiPresetId } from './browserEngine';
+
+export { isLoopbackHost, normalizeConversationChainKey };
 
 export type LlmProviderFormat = 'openai_compatible' | 'gemini_rest';
-export type SummarizationMode = 'web_tab' | 'local_deterministic' | 'external_api';
+export type SummarizationMode = 'web_tab' | 'external_api';
 
 export interface CompressionSettings {
   summarizationMode: SummarizationMode;
@@ -16,6 +18,11 @@ export interface CompressionSettings {
   verbatimTailTurns?: number;
 }
 
+export interface ConnectionTestResult {
+  ok: boolean;
+  message: string;
+}
+
 export interface HandoffReadyEvent {
   transcriptId: string;
   sourceTabId: string;
@@ -27,18 +34,14 @@ export interface HandoffReadyEvent {
   handoffBriefText: string;
   chunkCount: number;
   usedMapReduce: boolean;
-  compressionMode:
-    | 'web-tab-summarizer'
-    | 'local-deterministic'
-    | 'live-api'
-    | 'local-fallback';
+  compressionMode: 'web-tab-summarizer' | 'live-api';
   chainId: string;
   hopNumber: number;
   createdAtEpochMs: number;
 }
 
 export const DEFAULT_BASE_URLS: Record<LlmProviderFormat, string> = {
-  openai_compatible: 'http://127.0.0.1:8080/v1',
+  openai_compatible: 'https://api.kilo.ai/api/gateway',
   gemini_rest: 'https://generativelanguage.googleapis.com',
 };
 
@@ -52,12 +55,12 @@ export const MIN_VERBATIM_TAIL_TURNS = 2;
 export const MAX_VERBATIM_TAIL_TURNS = 12;
 
 export const DEFAULT_COMPRESSION_SETTINGS: CompressionSettings = {
-  summarizationMode: 'local_deterministic',
+  summarizationMode: 'web_tab',
   summarizerTabId: 'deepseek-1',
-  providerFormat: 'gemini_rest',
-  baseUrl: DEFAULT_BASE_URLS.gemini_rest,
+  providerFormat: 'openai_compatible',
+  baseUrl: DEFAULT_BASE_URLS.openai_compatible,
   apiKey: '',
-  modelName: 'gemini-2.5-flash',
+  modelName: 'kilo/auto',
   chunkSizeChars: 12_000,
   targetBudgetChars: DEFAULT_TARGET_BUDGET_CHARS,
   autoContinueSameProvider: true,
@@ -76,42 +79,49 @@ export interface QuickProviderPreset {
 
 export const QUICK_PROVIDER_PRESETS: QuickProviderPreset[] = [
   {
-    id: 'local-deterministic',
-    label: 'Operit Smart Local (Default)',
-    summarizationMode: 'local_deterministic',
-  },
-  {
-    id: 'pollinations',
-    label: 'Pollinations AI (Free · No Key)',
+    id: 'kilo',
+    label: 'Kilo AI',
     summarizationMode: 'external_api',
     providerFormat: 'openai_compatible',
-    baseUrl: 'https://text.pollinations.ai/openai',
-    modelName: 'openai',
-    clearApiKey: true,
+    baseUrl: 'https://api.kilo.ai/api/gateway',
+    modelName: 'kilo/auto',
+  },
+  {
+    id: 'gemini-free',
+    label: 'Google Gemini Free API',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    modelName: 'gemini-2.5-flash',
+  },
+  {
+    id: 'groq',
+    label: 'Groq Free API',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    modelName: 'llama-3.3-70b-versatile',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter Free Models',
+    summarizationMode: 'external_api',
+    providerFormat: 'openai_compatible',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelName: 'deepseek/deepseek-r1:free',
   },
   {
     id: 'nvidia',
-    label: 'NVIDIA NIM (Free Tier)',
+    label: 'NVIDIA NIM',
     summarizationMode: 'external_api',
     providerFormat: 'openai_compatible',
     baseUrl: 'https://integrate.api.nvidia.com/v1',
     modelName: 'meta/llama-3.1-70b-instruct',
   },
   {
-    id: 'openrouter',
-    label: 'OpenRouter (Free Models)',
-    summarizationMode: 'external_api',
-    providerFormat: 'openai_compatible',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    modelName: 'google/gemini-2.0-flash-exp:free',
-  },
-  {
-    id: 'local-proxy',
-    label: 'Local Proxy (127.0.0.1)',
-    summarizationMode: 'external_api',
-    providerFormat: 'openai_compatible',
-    baseUrl: 'http://127.0.0.1:8080/v1',
-    modelName: 'local-model',
+    id: 'web-tab',
+    label: 'Cookie-Safe Web-Tab AI',
+    summarizationMode: 'web_tab',
   },
 ];
 
@@ -143,20 +153,30 @@ const MAP_CHUNK_SYSTEM_PROMPT =
 
 const STORAGE_KEY_COMPRESSION_SETTINGS = 'multi_ai_browser_compression_settings_v2';
 
+export function isLoopbackUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
+    return isLoopbackHost(parsed.hostname.replace(/^\[|\]$/g, ''));
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeCompressionSettings(
   input: Partial<CompressionSettings>
 ): CompressionSettings {
   const summarizationMode: SummarizationMode =
-    input.summarizationMode === 'external_api'
-      ? 'external_api'
-      : 'local_deterministic';
+    input.summarizationMode === 'external_api' ? 'external_api' : 'web_tab';
   const summarizerTabId = (input.summarizerTabId ?? '').trim() || 'deepseek-1';
   const format: LlmProviderFormat =
-    input.providerFormat === 'openai_compatible' ? 'openai_compatible' : 'gemini_rest';
+    input.providerFormat === 'gemini_rest' ? 'gemini_rest' : 'openai_compatible';
   const rawBaseUrl = (input.baseUrl ?? '').trim().replace(/\/+$/, '');
   const baseUrl = rawBaseUrl || DEFAULT_BASE_URLS[format];
   const apiKey = (input.apiKey ?? '').trim();
-  const modelName = (input.modelName ?? '').trim() || 'gemini-2.5-flash';
+  const defaultModel = format === 'gemini_rest' ? 'gemini-2.5-flash' : 'kilo/auto';
+  const modelName = (input.modelName ?? '').trim() || defaultModel;
   const parsedChunk = Number(input.chunkSizeChars);
   const chunkSizeChars = Number.isFinite(parsedChunk)
     ? Math.min(MAX_CHUNK_SIZE_CHARS, Math.max(MIN_CHUNK_SIZE_CHARS, Math.round(parsedChunk)))
@@ -456,49 +476,8 @@ interface ParsedTurn {
   body: string;
 }
 
-interface CodeBlockCandidate {
-  lang: string;
-  rawBody: string;
-  fencedBlock: string;
-  normalizedBody: string;
-  symbolKey: string | null;
-}
-
 const IDENTIFIER_REGEX =
   /\b(?:[A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|md|txt|xml|gradle|py|java)|[A-Z][a-zA-Z0-9]{2,}(?:Repository|Service|ViewModel|Entity|Screen|Dao|Bridge|Manager|Pool)|https?:\/\/[^\s)]+)\b/g;
-
-const SCHEMA_CONSTRAINT_REGEX =
-  /\b(must|never|always|required|schema|tableName|@Entity|@Dao|CREATE TABLE|interface\s+\w+|data class\s+\w+|enum class\s+\w+|const val\s+\w+)\b/i;
-
-const USER_CORRECTION_REGEX =
-  /\b(don'?t use|do not use|never use|instead of|stop using|replace .+ with|must not|keep .+ intact|do not touch)\b/i;
-
-const BUG_SIGNAL_REGEX =
-  /(?:\b(?:error|bug|todo)\s*:|\b(?:exception|fails?|failing|broken|crash(?:es|ed)?|regression|not working|unresolved)\b)/i;
-
-const RESOLUTION_SIGNAL_REGEX =
-  /\b(fixed|resolved|passes now|passed|working now|no longer|implemented fix|patched)\b/i;
-
-const TECHNICAL_SIGNAL_REGEX =
-  /\b(error|exception|bug|fix|implement|config|endpoint|api|token|cookie|room|sql|webview|selector|timeout|constraint|decision|kotlin|compose|typescript|gradle)\b/i;
-
-const SYMBOL_SIGNATURE_REGEX =
-  /^(?:\/\/\s*file:\s*|#\s*file:\s*|\/\*\s*file:\s*)?([A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|py|java|sql))|\b(?:class|interface|object|data class|enum class|fun|function|const val|CREATE TABLE)\s+([A-Za-z_][A-Za-z0-9_]*)/m;
-
-const PLEASANTRY_LINE_REGEX =
-  /^(?:(?:sure|certainly|of course|absolutely|great question|happy to help|here(?:'s| is) (?:the|a|an)|let me know if[^.!]*|feel free to[^.!]*|hope this helps|i understand|thank you|thanks)[!,.:]?\s*)+/i;
-
-function scoreTechnicalSentence(sentence: string): number {
-  const trimmed = sentence.trim();
-  if (trimmed.length < 16) return 0;
-  let score = 0;
-  if (new RegExp(IDENTIFIER_REGEX.source).test(trimmed)) score += 4;
-  if (SCHEMA_CONSTRAINT_REGEX.test(trimmed)) score += 4;
-  if (USER_CORRECTION_REGEX.test(trimmed)) score += 4;
-  if (TECHNICAL_SIGNAL_REGEX.test(trimmed)) score += 2;
-  if (trimmed.includes('`') || trimmed.includes('=')) score += 2;
-  return score;
-}
 
 function parseMarkdownTurns(markdown: string, providerLabel = 'Assistant'): ParsedTurn[] {
   const sections = markdown.split(/\n+---\n+/);
@@ -526,133 +505,6 @@ function parseMarkdownTurns(markdown: string, providerLabel = 'Assistant'): Pars
     }
   }
   return turns;
-}
-
-function extractSymbolKey(lang: string, body: string): string | null {
-  const head = body.split('\n').slice(0, 4).join('\n');
-  const match = head.match(SYMBOL_SIGNATURE_REGEX);
-  if (!match) return null;
-  const key = match[1] || match[2];
-  return key ? `${lang.toLowerCase()}:${key}` : null;
-}
-
-const FOLD_DECL_REGEX =
-  /^\s*(?:(?:public|private|internal|protected|open|abstract|sealed|data|enum|override|suspend|export|default|async)\s+)*(?:class|interface|object|fun|function|type|CREATE TABLE|@Entity|@Dao|const\s+val)\b[^\n{=]*/;
-
-function extractFoldedCodeSignature(candidate: CodeBlockCandidate): string {
-  const lines = candidate.rawBody.split('\n');
-  let fileHeader = '';
-  for (const l of lines.slice(0, 3)) {
-    const m = l.match(/(?:file:|\/\/\s*|#\s*)([A-Za-z0-9_./-]+\.(?:kt|kts|ts|tsx|js|json|py|java|sql))/);
-    if (m?.[1]) {
-      fileHeader = m[1];
-      break;
-    }
-  }
-  const declarations: string[] = [];
-  for (const l of lines) {
-    const m = l.match(FOLD_DECL_REGEX);
-    if (m?.[0]) {
-      const clean = m[0].replace(/\s+/g, ' ').trim();
-      if (clean && !declarations.includes(clean)) {
-        declarations.push(clean);
-        if (declarations.length >= 4) break;
-      }
-    }
-  }
-  const tag = candidate.lang || 'code';
-  const prefix = fileHeader ? `\`${fileHeader}\`` : `[${tag}]`;
-  const summary =
-    declarations.length > 0
-      ? declarations.join('; ')
-      : (lines.find((l) => l.trim().length > 0)?.trim() ?? '');
-  return `${prefix} -> ${summary}`.slice(0, 180);
-}
-
-function deduplicateCodeBlocks(params: {
-  priorBrief?: string | null;
-  turns: ParsedTurn[];
-  rawFallbackText: string;
-}): { retained: CodeBlockCandidate[]; supersededCount: number } {
-  const { priorBrief, turns, rawFallbackText } = params;
-  const rawCandidates: CodeBlockCandidate[] = [];
-
-  const collectFrom = (text: string) => {
-    const codeRegex = /(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g;
-    let m: RegExpExecArray | null;
-    while ((m = codeRegex.exec(text)) !== null) {
-      const lang = (m[2] || '').trim();
-      const body = m[3].replace(/\s+$/, '');
-      rawCandidates.push({
-        lang,
-        rawBody: body,
-        fencedBlock: wrapWithSafeCodeFence(lang, body),
-        normalizedBody: body.replace(/\s+/g, ' ').trim(),
-        symbolKey: extractSymbolKey(lang, body),
-      });
-    }
-  };
-
-  if (priorBrief?.trim()) collectFrom(priorBrief);
-  if (turns.length > 0) {
-    turns.forEach((t) => collectFrom(t.body));
-  } else {
-    collectFrom(rawFallbackText);
-  }
-
-  const retained: CodeBlockCandidate[] = [];
-  const bodyIndexMap = new Map<string, number>();
-  const symbolIndexMap = new Map<string, number>();
-  let supersededCount = 0;
-
-  for (const candidate of rawCandidates) {
-    const existingByBody = bodyIndexMap.get(candidate.normalizedBody);
-    if (existingByBody !== undefined) {
-      retained[existingByBody] = candidate;
-      supersededCount += 1;
-      continue;
-    }
-    if (candidate.symbolKey) {
-      const existingBySymbol = symbolIndexMap.get(candidate.symbolKey);
-      if (existingBySymbol !== undefined) {
-        const prevBody = retained[existingBySymbol].normalizedBody;
-        bodyIndexMap.delete(prevBody);
-        retained[existingBySymbol] = candidate;
-        bodyIndexMap.set(candidate.normalizedBody, existingBySymbol);
-        supersededCount += 1;
-        continue;
-      }
-    }
-
-    const idx = retained.length;
-    retained.push(candidate);
-    bodyIndexMap.set(candidate.normalizedBody, idx);
-    if (candidate.symbolKey) symbolIndexMap.set(candidate.symbolKey, idx);
-  }
-
-  return { retained, supersededCount };
-}
-
-function extractBulletsFromSection(brief: string, header: string): string[] {
-  const idx = brief.indexOf(header);
-  if (idx === -1) return [];
-  const after = brief.slice(idx + header.length).trimStart();
-  const nextSectionIdx = after.search(/\n##\s+\d+\./);
-  const block = nextSectionIdx === -1 ? after : after.slice(0, nextSectionIdx);
-  return block
-    .split('\n')
-    .filter((l) => l.startsWith('- '))
-    .map((l) => l.trim());
-}
-
-function stripPleasantries(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => line.trim().replace(PLEASANTRY_LINE_REGEX, ''))
-    .filter((line) => line.length > 0)
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 function computeRetentionScorePercent(params: {
@@ -755,429 +607,25 @@ export function validateAndRepairExternalSummary(params: {
   return `${normalized}\n`;
 }
 
-export function buildDeterministicHandoffBriefDetailed(params: {
-  markdown: string;
-  providerLabel: string;
-  sourceUrl: string;
-  chunkCount: number;
-  modelName: string;
+export function buildWebTabSummarizerPrompt(params: {
+  combinedInput: string;
   previousHandoffBrief?: string | null;
   chainId?: string | null;
   hopNumber?: number;
-  targetBudgetChars?: number;
-  verbatimTailTurns?: number;
-}): {
-  briefText: string;
-  supersededCodeBlockCount: number;
-  retentionScorePercent: number;
-  effectiveTailTurns: number;
-} {
-  const {
-    markdown,
-    providerLabel,
-    sourceUrl,
-    modelName,
-    previousHandoffBrief,
-    chainId,
-    hopNumber = 1,
-    targetBudgetChars = DEFAULT_TARGET_BUDGET_CHARS,
-    verbatimTailTurns = VERBATIM_TAIL_TURNS,
-  } = params;
-
-  const cleanTranscript = sanitizeTranscriptNoise(markdown.trim());
-  const turns = parseMarkdownTurns(cleanTranscript, providerLabel);
-  const { retained: dedupedCodeBlocks, supersededCount } = deduplicateCodeBlocks({
-    priorBrief: previousHandoffBrief,
-    turns,
-    rawFallbackText: cleanTranscript,
-  });
-
-  const mergedIdentifiers = Array.from(
-    new Set([
-      ...(previousHandoffBrief ? previousHandoffBrief.match(IDENTIFIER_REGEX) ?? [] : []),
-      ...(cleanTranscript.match(IDENTIFIER_REGEX) ?? []),
-    ])
-  ).slice(0, 28);
-
-  const hardConstraints = new Set<string>();
-  const userCorrections = new Set<string>();
-  const proseTranscript = cleanTranscript.replace(/(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g, '\n');
-  for (const rawLine of proseTranscript.split('\n')) {
-    const rawTrimmed = rawLine.trim();
-    if (rawTrimmed.startsWith('#') || rawTrimmed.startsWith('[CONTEXT COMPACTION')) continue;
-    const cleaned = stripPleasantries(rawTrimmed);
-    if (cleaned.length >= 12 && cleaned.length <= 240) {
-      if (USER_CORRECTION_REGEX.test(cleaned)) {
-        userCorrections.add(cleaned);
-      } else if (SCHEMA_CONSTRAINT_REGEX.test(cleaned)) {
-        hardConstraints.add(cleaned);
-      }
-    }
-  }
-
-  // Track bugs and retire bugs fixed in later turns
-  const candidateBugs: Array<{ turnNumber: number; text: string }> = [];
-  const resolvedTurnKeywords: Array<{ turnNumber: number; tokens: Set<string> }> = [];
-  for (const turn of turns) {
-    const proseOnly = turn.body.replace(/```[\s\S]*?```/g, ' ');
-    for (const rawLine of proseOnly.split('\n')) {
-      const cleaned = stripPleasantries(rawLine);
-      if (cleaned.length >= 12 && cleaned.length <= 220) {
-        if (RESOLUTION_SIGNAL_REGEX.test(cleaned)) {
-          const tokens = new Set(
-            cleaned
-              .toLowerCase()
-              .split(/[^a-z0-9_]+/)
-              .filter((w) => w.length >= 4)
-          );
-          resolvedTurnKeywords.push({ turnNumber: turn.turnNumber, tokens });
-        } else if (BUG_SIGNAL_REGEX.test(cleaned)) {
-          candidateBugs.push({ turnNumber: turn.turnNumber, text: cleaned });
-        }
-      }
-    }
-  }
-
-  const unresolvedBugs = new Set<string>();
-  const resolvedDecisions = new Set<string>();
-
-  const priorGoals = previousHandoffBrief
-    ? extractBulletsFromSection(previousHandoffBrief, HANDOFF_SECTION_HEADERS[0])
-        .filter(
-          (b) =>
-            !b.startsWith('- Source session:') &&
-            !b.startsWith('- Hop #') &&
-            !b.startsWith('- Compacted Older User Goals') &&
-            !b.startsWith('- Active User Goals')
-        )
-        .slice(0, 4)
-    : [];
-  const priorDecisions = previousHandoffBrief
-    ? extractBulletsFromSection(previousHandoffBrief, HANDOFF_SECTION_HEADERS[1])
-        .filter(
-          (b) =>
-            !b.startsWith('- Operit-Style Two-Tier Context Compaction') &&
-            !b.startsWith('- Operit + Cline Two-Tier') &&
-            !b.startsWith('- Preserved 100% of active code')
-        )
-        .slice(-12)
-    : [];
-  const rawPriorBugs = previousHandoffBrief
-    ? extractBulletsFromSection(previousHandoffBrief, HANDOFF_SECTION_HEADERS[3]).filter(
-        (b) =>
-          !b.includes('was not truncated by a web quota limit') &&
-          !b.includes('Confirm target AI workspace has access') &&
-          !b.includes('Verify rate-limit or quota interruption')
-      )
-    : [];
-
-  // Cross-hop bug retirement
-  const priorBugs: string[] = [];
-  for (const bugBullet of rawPriorBugs) {
-    const bugBody = bugBullet.replace(/^- /, '').replace(/^Open issue \(Turn \d+\):\s*/, '');
-    const bugTokens = bugBody
-      .toLowerCase()
-      .split(/[^a-z0-9_]+/)
-      .filter((w) => w.length >= 4);
-    const resolvedInCurrentHop = resolvedTurnKeywords.some((res) =>
-      bugTokens.some((tok) => res.tokens.has(tok))
-    );
-    if (resolvedInCurrentHop) {
-      resolvedDecisions.add(`- Resolved (prior Hop): ${bugBody}`);
-    } else {
-      priorBugs.push(bugBullet);
-    }
-  }
-
-  for (const bug of candidateBugs) {
-    const bugTokens = bug.text
-      .toLowerCase()
-      .split(/[^a-z0-9_]+/)
-      .filter((w) => w.length >= 4);
-    const fixedLater = resolvedTurnKeywords.some(
-      (res) =>
-        res.turnNumber > bug.turnNumber && bugTokens.some((tok) => res.tokens.has(tok))
-    );
-    if (fixedLater) {
-      resolvedDecisions.add(`- Resolved (prior Turn ${bug.turnNumber}): ${bug.text}`);
-    } else {
-      unresolvedBugs.add(`- Open issue (Turn ${bug.turnNumber}): ${bug.text}`);
-    }
-  }
-
-  const safeBudget = Math.min(
-    MAX_TARGET_BUDGET_CHARS,
-    Math.max(MIN_TARGET_BUDGET_CHARS, Math.round(targetBudgetChars))
-  );
-  const safeTailDefault = Math.min(
-    MAX_VERBATIM_TAIL_TURNS,
-    Math.max(MIN_VERBATIM_TAIL_TURNS, Math.round(verbatimTailTurns))
-  );
-
-  const renderWithCaps = (opts: {
-    tailCount: number;
-    maxCodeBlocksToRender: number;
-    maxHighlights: number;
-    maxOlderUserTurns: number;
-    includeFoldedCodeMap: boolean;
-  }): { text: string; tailLen: number } => {
-    const { tailCount, maxCodeBlocksToRender, maxHighlights, maxOlderUserTurns, includeFoldedCodeMap } = opts;
-    const olderTurns = turns.length > tailCount ? turns.slice(0, -tailCount) : [];
-    const recentTailTurns = turns.slice(-tailCount);
-
-    const tailNormalizedSet = new Set<string>();
-    for (const t of recentTailTurns) {
-      const rx = /(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g;
-      let m: RegExpExecArray | null;
-      while ((m = rx.exec(t.body)) !== null) {
-        tailNormalizedSet.add(m[3].replace(/\s+/g, ' ').trim());
-      }
-    }
-
-    const allUserTurns = turns.filter((t) => t.isUser);
-    const olderUserTurns = olderTurns.filter((t) => t.isUser);
-    const olderAssistantTurns = olderTurns.filter((t) => !t.isUser);
-
-    const scoredOlderHighlights =
-      maxHighlights > 0
-        ? Array.from(
-            new Set(
-              olderAssistantTurns
-                .flatMap((turn) => {
-                  const prose = turn.body.replace(/(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g, ' ').trim();
-                  return stripPleasantries(prose)
-                    .split(/(?<=[.!?])\s+/)
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                    .map((s) => ({ score: scoreTechnicalSentence(s), text: s }))
-                    .filter((item) => item.score >= 3);
-                })
-                .sort((a, b) => b.score - a.score)
-                .map((item) => item.text)
-            )
-          ).slice(0, maxHighlights)
-        : [];
-
-    const firstUserGoal =
-      allUserTurns[0]?.body.split('\n')[0]?.trim() ||
-      `Continue active ${providerLabel} engineering session from ${sourceUrl}.`;
-    const latestUserAsk = allUserTurns[allUserTurns.length - 1]?.body.split('\n')[0]?.trim();
-
-    const goalLines = Array.from(
-      new Set([
-        '[CONTEXT COMPACTION — VERIFIED STATE]',
-        ...priorGoals,
-        `- Hop #${hopNumber} source: ${providerLabel} (${sourceUrl}) · Chain \`${chainId || `hop_${hopNumber}`}\``,
-        `- Active objective: ${firstUserGoal}`,
-        ...(latestUserAsk && latestUserAsk !== firstUserGoal
-          ? [`- Latest active request: ${latestUserAsk}`]
-          : []),
-      ])
-    );
-    if (olderUserTurns.length > 0) {
-      const visibleOlderUserTurns =
-        olderUserTurns.length > maxOlderUserTurns
-          ? olderUserTurns.slice(-maxOlderUserTurns)
-          : olderUserTurns;
-      goalLines.push(
-        `- Compacted Older User Goals (Turn 1..${olderTurns[olderTurns.length - 1].turnNumber}):`
-      );
-      visibleOlderUserTurns.forEach((u) => {
-        const compact = stripPleasantries(
-          u.body.replace(/(`{3,})([a-zA-Z0-9_+-]*)\n([\s\S]*?)\1/g, '[code preserved]').trim()
-        ).slice(0, 260);
-        goalLines.push(`  - Turn ${u.turnNumber}: ${compact}`);
-      });
-    } else if (allUserTurns.length > 0) {
-      goalLines.push(
-        `- Active User Goals (${allUserTurns.length} turn(s) — all preserved in Verbatim Tail below):`
-      );
-      allUserTurns.forEach((u) => {
-        goalLines.push(`  - Turn ${u.turnNumber}: ${u.body.replace(/\s+/g, ' ').trim().slice(0, 260)}`);
-      });
-    }
-
-    const dedupNote =
-      supersededCount > 0 ? `deduplicated ${supersededCount} stale/repeat code revision(s); ` : '';
-    const decisionLines = Array.from(
-      new Set([
-        ...priorDecisions,
-        `- Operit + Cline Two-Tier Compaction (${modelName}): compacted ${olderTurns.length} older turn(s); preserved final ${recentTailTurns.length} turn(s) verbatim; ${dedupNote}retained ${dedupedCodeBlocks.length} active code block(s) & ${mergedIdentifiers.length} path/symbol(s).`,
-        ...Array.from(userCorrections).slice(0, 6).map((c) => `- User Correction (Do Not Regress): ${c}`),
-        ...Array.from(hardConstraints).slice(0, 8).map((c) => `- Constraint/Schema: ${c}`),
-        ...Array.from(resolvedDecisions).slice(0, 6),
-      ])
-    );
-
-    const bugLines = Array.from(
-      new Set([...priorBugs, ...Array.from(unresolvedBugs).slice(0, 8)])
-    );
-    if (bugLines.length === 0) {
-      bugLines.push(
-        '- Verify rate-limit or quota interruption did not truncate the final assistant generation before continuing.'
-      );
-    }
-
-    const nonTailCodeBlocks = dedupedCodeBlocks.filter(
-      (candidate) => !tailNormalizedSet.has(candidate.normalizedBody)
-    );
-    const tailRefCount = dedupedCodeBlocks.length - nonTailCodeBlocks.length;
-    const blocksToInline = nonTailCodeBlocks.slice(-maxCodeBlocksToRender);
-    const omittedCodeBlocks =
-      nonTailCodeBlocks.length > blocksToInline.length
-        ? nonTailCodeBlocks.slice(0, nonTailCodeBlocks.length - blocksToInline.length)
-        : [];
-
-    const foldedSignatures: string[] = [];
-    if (includeFoldedCodeMap && omittedCodeBlocks.length > 0) {
-      let foldedChars = 0;
-      for (let i = omittedCodeBlocks.length - 1; i >= 0; i -= 1) {
-        const sig = extractFoldedCodeSignature(omittedCodeBlocks[i]);
-        if (sig && foldedChars + sig.length <= 1_200) {
-          foldedSignatures.push(sig);
-          foldedChars += sig.length;
-        }
-      }
-    }
-
-    const lines: string[] = [
-      HANDOFF_SECTION_HEADERS[0],
-      ...goalLines,
-      '',
-      HANDOFF_SECTION_HEADERS[1],
-      ...decisionLines,
-      '',
-      HANDOFF_SECTION_HEADERS[2],
-      ...(mergedIdentifiers.length > 0
-        ? [
-            `- Referenced files, classes, & URLs: ${mergedIdentifiers.map((id) => `\`${id}\``).join(', ')}`,
-          ]
-        : ['- Referenced context: inline conversation state without external file symbols.']),
-      ...(scoredOlderHighlights.length > 0
-        ? [
-            `- Compacted Older Technical Highlights (from Turn 1..${olderTurns[olderTurns.length - 1].turnNumber}):`,
-            ...scoredOlderHighlights.map((h, i) => `  ${i + 1}. ${h}`),
-          ]
-        : []),
-      ...(foldedSignatures.length > 0
-        ? [
-            '- Folded Code Map (trimmed for budget — latest signatures preserved):',
-            ...foldedSignatures.map((sig) => `  - ${sig}`),
-          ]
-        : []),
-      ...(blocksToInline.length > 0
-        ? [
-            `- Active Code Snippets & Schemas (${dedupedCodeBlocks.length} latest verified; ${blocksToInline.length} inlined here, ${tailRefCount} verbatim in Tail):`,
-            '',
-            ...blocksToInline.map((b) => b.fencedBlock),
-          ]
-        : tailRefCount > 0
-          ? [
-              `- Active Code Snippets & Schemas (${tailRefCount} active block(s) preserved 100% verbatim in Tail Window below to avoid duplicate quota usage).`,
-            ]
-          : ['- Active Code Snippets & Schemas: none detected in current transcript.']),
-      '',
-      HANDOFF_SECTION_HEADERS[3],
-      ...bugLines,
-      '',
-      HANDOFF_SECTION_HEADERS[4],
-      `Continue immediately from Hop #${hopNumber} on ${providerLabel}: ${latestUserAsk || firstUserGoal}`,
-    ];
-
-    if (recentTailTurns.length > 0) {
-      lines.push(
-        '',
-        '---',
-        '',
-        `### Verbatim Tail Window (Last ${recentTailTurns.length} Turns — 100% Untouched)`,
-        ''
-      );
-      recentTailTurns.forEach((turn) => {
-        lines.push(`#### Turn ${turn.turnNumber} (${turn.speaker})`);
-        lines.push(turn.body);
-        lines.push('');
-      });
-    }
-
-    return { text: `${lines.join('\n').trimEnd()}\n`, tailLen: recentTailTurns.length };
-  };
-
-  const tailCandidates = Array.from(
-    new Set([
-      safeTailDefault,
-      ...(safeTailDefault > 4 ? [4] : []),
-      ...(safeTailDefault > 2 ? [2] : []),
-    ])
-  );
-  let bestBrief = '';
-  let effectiveTailTurns = Math.min(safeTailDefault, turns.length);
-
-  for (let attemptIdx = 0; attemptIdx < tailCandidates.length; attemptIdx += 1) {
-    const tailCount = tailCandidates[attemptIdx];
-    const rendered = renderWithCaps({
-      tailCount,
-      maxCodeBlocksToRender: attemptIdx === tailCandidates.length - 1 ? 12 : dedupedCodeBlocks.length || 12,
-      maxHighlights: 8,
-      maxOlderUserTurns: Number.MAX_SAFE_INTEGER,
-      includeFoldedCodeMap: true,
-    });
-    bestBrief = rendered.text;
-    effectiveTailTurns = rendered.tailLen;
-    if (bestBrief.length <= safeBudget || turns.length <= 4) {
-      break;
-    }
-  }
-
-  // Final-pass strict Cline + Roo budget trimming while keeping all 5 sections + latest code + last 2 verbatim turns
-  if (bestBrief.length > safeBudget && turns.length > 2) {
-    const trimSteps: Array<[number, number, number, boolean]> = [
-      [6, 5, 10, true],
-      [3, 3, 6, true],
-      [1, 0, 3, true],
-      [1, 0, 3, false],
-    ];
-    for (const [codeCap, highlightCap, olderUserCap, includeFolded] of trimSteps) {
-      const trimmed = renderWithCaps({
-        tailCount: 2,
-        maxCodeBlocksToRender: codeCap,
-        maxHighlights: highlightCap,
-        maxOlderUserTurns: olderUserCap,
-        includeFoldedCodeMap: includeFolded,
-      });
-      bestBrief = trimmed.text;
-      effectiveTailTurns = trimmed.tailLen;
-      if (bestBrief.length <= safeBudget) break;
-    }
-  }
-
-  const retentionScorePercent = computeRetentionScorePercent({
-    cleanTranscript,
-    previousHandoffBrief,
-    outputBrief: bestBrief,
-    supersededCount,
-  });
-
-  return {
-    briefText: bestBrief,
-    supersededCodeBlockCount: supersededCount,
-    retentionScorePercent,
-    effectiveTailTurns,
-  };
-}
-
-export function buildDeterministicHandoffBrief(params: {
-  markdown: string;
-  providerLabel: string;
-  sourceUrl: string;
-  chunkCount: number;
-  modelName: string;
-  previousHandoffBrief?: string | null;
-  chainId?: string | null;
-  hopNumber?: number;
-  targetBudgetChars?: number;
-  verbatimTailTurns?: number;
+  targetBudgetChars: number;
 }): string {
-  return buildDeterministicHandoffBriefDetailed(params).briefText;
+  const { combinedInput, previousHandoffBrief, chainId, hopNumber = 1, targetBudgetChars } = params;
+  const chainGuidance =
+    previousHandoffBrief?.trim() && hopNumber > 1
+      ? `MULTI-HOP MERGE (Hop #${hopNumber} · Chain ${chainId || 'active'}): Carry forward ALL locked decisions, file paths, latest code, and unresolved bugs from PREVIOUS HANDOFF BRIEF unless superseded or resolved in new turns.\n\n`
+      : '';
+  return [
+    ZERO_INFO_LOSS_SYSTEM_PROMPT,
+    '',
+    `${chainGuidance}Compress the transcript below into ONE strict 5-section Markdown handoff brief under ${targetBudgetChars} characters. Output ONLY the 5-section handoff brief (no preamble or conversational chatter):`,
+    '',
+    combinedInput,
+  ].join('\n');
 }
 
 const CONTEXT_OVERFLOW_REGEX =
@@ -1386,16 +834,50 @@ async function invokeConfiguredLlmWithRetry(params: {
   throw lastErr instanceof Error ? lastErr : new Error('External API request failed');
 }
 
-function shouldAttemptLiveEndpoint(settings: CompressionSettings): boolean {
-  if (settings.apiKey.trim().length > 0) return true;
-  if (
-    settings.providerFormat === 'openai_compatible' &&
-    settings.baseUrl.trim() !== '' &&
-    settings.baseUrl.trim().replace(/\/+$/, '') !== DEFAULT_BASE_URLS.openai_compatible
-  ) {
-    return true;
+export async function testExternalApiConnection(
+  settings: CompressionSettings
+): Promise<ConnectionTestResult> {
+  if (settings.summarizationMode === 'web_tab') {
+    const tabId = settings.summarizerTabId.trim();
+    return tabId
+      ? {
+          ok: true,
+          message: `Ready: Cookie-Safe Web-Tab AI will summarize via "${tabId}" (no API key needed).`,
+        }
+      : { ok: false, message: 'Select a Web-Tab AI summarizer account first.' };
   }
-  return false;
+
+  const trimmedBase = settings.baseUrl.trim();
+  if (!trimmedBase) {
+    return { ok: false, message: 'Missing External API Base URL.' };
+  }
+  if (!settings.apiKey.trim() && !isLoopbackUrl(trimmedBase)) {
+    return {
+      ok: false,
+      message: `API key is required for ${trimmedBase} (or select Cookie-Safe Web-Tab AI).`,
+    };
+  }
+
+  try {
+    const reply = await invokeConfiguredLlmWithRetry({
+      systemPrompt: 'You are a connectivity probe.',
+      userPrompt: 'Reply with OK.',
+      settings,
+      maxOutputTokens: 16,
+    });
+    const modelLabel =
+      settings.modelName.trim() ||
+      (settings.providerFormat === 'gemini_rest' ? 'gemini-2.5-flash' : 'kilo/auto');
+    return {
+      ok: true,
+      message: `Connected to ${modelLabel}: "${reply.replace(/\n/g, ' ').slice(0, 48)}"`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error && err.message ? err.message : 'Connection test failed.',
+    };
+  }
 }
 
 async function summarizeChunksViaLlm(params: {
@@ -1411,8 +893,8 @@ async function summarizeChunksViaLlm(params: {
   if (chunks.length <= 1) {
     onProgress?.(
       hopNumber > 1
-        ? `Merging Hop #${hopNumber} with ${settings.modelName}...`
-        : `Compressing transcript with ${settings.modelName}...`
+        ? `Summarizing conversation with AI (Hop #${hopNumber} · ${settings.modelName})...`
+        : `Summarizing conversation with AI (${settings.modelName})...`
     );
     return invokeConfiguredLlmWithRetry({
       systemPrompt: ZERO_INFO_LOSS_SYSTEM_PROMPT,
@@ -1460,11 +942,7 @@ export async function compressTranscriptWithSettings(params: {
   handoffBriefText: string;
   chunkCount: number;
   usedMapReduce: boolean;
-  compressionMode:
-    | 'web-tab-summarizer'
-    | 'local-deterministic'
-    | 'live-api'
-    | 'local-fallback';
+  compressionMode: 'web-tab-summarizer' | 'live-api';
   estimatedInputTokens: number;
   estimatedOutputTokens: number;
   retentionScorePercent: number;
@@ -1473,15 +951,20 @@ export async function compressTranscriptWithSettings(params: {
   const {
     markdown,
     providerLabel,
-    sourceUrl,
     settings,
     previousHandoffBrief = null,
     chainId = null,
     hopNumber = 1,
+    webTabSummarize,
     onProgress,
   } = params;
 
-  const cleanTranscript = sanitizeTranscriptNoise(markdown.trim());
+  const rawTrimmed = markdown.trim();
+  if (!rawTrimmed) {
+    throw new Error('Transcript is empty; nothing to summarize.');
+  }
+
+  const cleanTranscript = sanitizeTranscriptNoise(rawTrimmed);
   const combinedInput = buildCombinedChainInput({
     markdown: cleanTranscript,
     previousHandoffBrief,
@@ -1506,140 +989,143 @@ export async function compressTranscriptWithSettings(params: {
       ? `IMPORTANT MULTI-HOP MERGE: Hop #${hopNumber} in relay chain ${chainId || 'active'}. Carry forward ALL locked decisions, file paths, latest active code, and unresolved bugs from the previous handoff brief unless explicitly superseded or fixed.\n\n`
       : '';
 
-  if (
-    settings.summarizationMode === 'local_deterministic' ||
-    settings.summarizationMode === 'web_tab'
-  ) {
-    onProgress?.('Running Operit + Cline Two-Tier Local Compactor (Zero Cookies · <50ms)...');
-    const localDetails = buildDeterministicHandoffBriefDetailed({
-      markdown: cleanTranscript,
-      providerLabel,
-      sourceUrl,
-      chunkCount: effectiveChunks.length,
-      modelName: 'operit-local-offline',
+  if (settings.summarizationMode === 'web_tab') {
+    const summarizerTabId = settings.summarizerTabId.trim();
+    if (!summarizerTabId) {
+      throw new Error('No Web-Tab AI summarizer account selected. Open Settings to pick a tab.');
+    }
+    if (!webTabSummarize) {
+      throw new Error('Web-Tab AI summarizer is not available in this context.');
+    }
+    onProgress?.(`Summarizing conversation with AI (Web-Tab ${summarizerTabId})...`);
+    const promptText = buildWebTabSummarizerPrompt({
+      combinedInput,
       previousHandoffBrief,
       chainId,
       hopNumber,
       targetBudgetChars: targetBudget,
-      verbatimTailTurns,
     });
-    return {
-      handoffBriefText: localDetails.briefText,
-      chunkCount: effectiveChunks.length,
-      usedMapReduce,
-      compressionMode: 'local-deterministic',
-      estimatedInputTokens,
-      estimatedOutputTokens: estimateTokenCount(localDetails.briefText),
-      retentionScorePercent: localDetails.retentionScorePercent,
-      supersededCodeBlockCount: localDetails.supersededCodeBlockCount,
-    };
-  }
+    const rawResponse = (await webTabSummarize(summarizerTabId, promptText))?.trim() ?? '';
+    if (!rawResponse) {
+      throw new Error(
+        `Web-Tab AI (${summarizerTabId}) returned an empty response. Ensure you are signed in and try again.`
+      );
+    }
 
-  if (settings.summarizationMode === 'external_api' && shouldAttemptLiveEndpoint(settings)) {
-    try {
-      let rawBrief: string;
-      try {
-        rawBrief = await summarizeChunksViaLlm({
-          chunks: effectiveChunks,
-          settings,
-          maxOutputTokens,
-          targetBudget,
-          chainGuidance,
-          hopNumber,
-          onProgress,
-        });
-      } catch (err) {
-        if (!(err instanceof ContextOverflowError)) throw err;
-        onProgress?.(`Context window exceeded — shrinking payload & retrying with ${settings.modelName}...`);
-        const reducedLimit = Math.max(1_500, Math.floor(settings.chunkSizeChars / 2));
-        const splitAttempt = splitMarkdownIntoChunks(combinedInput, reducedLimit);
-        if (splitAttempt.length > effectiveChunks.length) {
-          effectiveChunks = splitAttempt;
-        } else {
-          const preCompacted = buildDeterministicHandoffBriefDetailed({
-            markdown: cleanTranscript,
-            providerLabel,
-            sourceUrl,
-            chunkCount: effectiveChunks.length,
-            modelName: settings.modelName || 'operit-local-offline',
-            previousHandoffBrief,
-            chainId,
-            hopNumber,
-            targetBudgetChars: Math.max(MIN_TARGET_BUDGET_CHARS, Math.floor(targetBudget * 0.75)),
-            verbatimTailTurns: Math.min(4, verbatimTailTurns),
-          }).briefText;
-          effectiveChunks = splitMarkdownIntoChunks(preCompacted, reducedLimit);
-        }
-        usedMapReduce = effectiveChunks.length > 1;
-        rawBrief = await summarizeChunksViaLlm({
-          chunks: effectiveChunks,
-          settings,
-          maxOutputTokens: Math.min(4096, maxOutputTokens),
-          targetBudget,
-          chainGuidance,
-          hopNumber,
-          onProgress,
-        });
-      }
-
-      const validatedBrief = validateAndRepairExternalSummary({
-        candidateBrief: rawBrief,
+    const validatedOrRaw =
+      validateAndRepairExternalSummary({
+        candidateBrief: rawResponse,
         cleanTranscript,
         combinedInput,
         providerLabel,
         targetBudgetChars: targetBudget,
         verbatimTailTurns,
-      });
+      }) ??
+      (() => {
+        const normalized = normalizeSectionHeadings(
+          sanitizeTranscriptNoise(unwrapOuterMarkdownFence(rawResponse))
+        );
+        return hasFiveSectionHeadings(normalized) ? `${normalized}\n` : null;
+      })();
 
-      if (validatedBrief) {
-        return {
-          handoffBriefText: validatedBrief,
-          chunkCount: effectiveChunks.length,
-          usedMapReduce,
-          compressionMode: 'live-api',
-          estimatedInputTokens,
-          estimatedOutputTokens: estimateTokenCount(validatedBrief),
-          retentionScorePercent: computeRetentionScorePercent({
-            cleanTranscript,
-            previousHandoffBrief,
-            outputBrief: validatedBrief,
-            supersededCount: 0,
-          }),
-          supersededCodeBlockCount: 0,
-        };
-      }
-    } catch {
-      // Fall through gracefully to local deterministic compiler
+    if (!validatedOrRaw) {
+      throw new Error(
+        `Web-Tab AI (${summarizerTabId}) response did not include all 5 required handoff sections.`
+      );
     }
+
+    return {
+      handoffBriefText: validatedOrRaw,
+      chunkCount: 1,
+      usedMapReduce: false,
+      compressionMode: 'web-tab-summarizer',
+      estimatedInputTokens,
+      estimatedOutputTokens: estimateTokenCount(validatedOrRaw),
+      retentionScorePercent: computeRetentionScorePercent({
+        cleanTranscript,
+        previousHandoffBrief,
+        outputBrief: validatedOrRaw,
+        supersededCount: 0,
+      }),
+      supersededCodeBlockCount: 0,
+    };
   }
 
-  onProgress?.(
-    hopNumber > 1
-      ? `External API unavailable — merging Hop #${hopNumber} offline...`
-      : 'External API unavailable — running Operit Local Fallback...'
-  );
+  const trimmedBase = settings.baseUrl.trim();
+  if (!trimmedBase) {
+    throw new Error('External AI API Base URL is missing. Open Settings to configure a provider preset.');
+  }
+  if (!settings.apiKey.trim() && !isLoopbackUrl(trimmedBase)) {
+    throw new Error(
+      `Missing API key for ${trimmedBase}. Enter an API key in Settings or switch to Cookie-Safe Web-Tab AI.`
+    );
+  }
 
-  const fallbackDetails = buildDeterministicHandoffBriefDetailed({
-    markdown: cleanTranscript,
-    providerLabel,
-    sourceUrl,
-    chunkCount: effectiveChunks.length,
-    modelName: settings.modelName || 'operit-local-offline',
-    previousHandoffBrief,
-    chainId,
-    hopNumber,
-    targetBudgetChars: targetBudget,
-    verbatimTailTurns,
-  });
+  let rawBrief: string;
+  try {
+    rawBrief = await summarizeChunksViaLlm({
+      chunks: effectiveChunks,
+      settings,
+      maxOutputTokens,
+      targetBudget,
+      chainGuidance,
+      hopNumber,
+      onProgress,
+    });
+  } catch (err) {
+    if (!(err instanceof ContextOverflowError)) throw err;
+    onProgress?.(`Context window exceeded — halving chunk size & retrying with ${settings.modelName}...`);
+    const reducedLimit = Math.max(1_500, Math.floor(settings.chunkSizeChars / 2));
+    const splitAttempt = splitMarkdownIntoChunks(combinedInput, reducedLimit);
+    effectiveChunks =
+      splitAttempt.length > effectiveChunks.length
+        ? splitAttempt
+        : splitMarkdownIntoChunks(combinedInput, Math.max(1_000, Math.floor(reducedLimit / 2)));
+    usedMapReduce = effectiveChunks.length > 1;
+    rawBrief = await summarizeChunksViaLlm({
+      chunks: effectiveChunks,
+      settings,
+      maxOutputTokens: Math.min(4096, maxOutputTokens),
+      targetBudget,
+      chainGuidance,
+      hopNumber,
+      onProgress,
+    });
+  }
+
+  const validatedBrief =
+    validateAndRepairExternalSummary({
+      candidateBrief: rawBrief,
+      cleanTranscript,
+      combinedInput,
+      providerLabel,
+      targetBudgetChars: targetBudget,
+      verbatimTailTurns,
+    }) ??
+    (() => {
+      const normalized = normalizeSectionHeadings(
+        sanitizeTranscriptNoise(unwrapOuterMarkdownFence(rawBrief))
+      );
+      return hasFiveSectionHeadings(normalized) ? `${normalized}\n` : null;
+    })();
+
+  if (!validatedBrief) {
+    throw new Error('AI summary response failed 5-section handoff validation.');
+  }
 
   return {
-    handoffBriefText: fallbackDetails.briefText,
+    handoffBriefText: validatedBrief,
     chunkCount: effectiveChunks.length,
     usedMapReduce,
-    compressionMode: 'local-fallback',
+    compressionMode: 'live-api',
     estimatedInputTokens,
-    estimatedOutputTokens: estimateTokenCount(fallbackDetails.briefText),
-    retentionScorePercent: fallbackDetails.retentionScorePercent,
-    supersededCodeBlockCount: fallbackDetails.supersededCodeBlockCount,
+    estimatedOutputTokens: estimateTokenCount(validatedBrief),
+    retentionScorePercent: computeRetentionScorePercent({
+      cleanTranscript,
+      previousHandoffBrief,
+      outputBrief: validatedBrief,
+      supersededCount: 0,
+    }),
+    supersededCodeBlockCount: 0,
   };
 }
