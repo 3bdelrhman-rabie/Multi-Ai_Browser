@@ -238,6 +238,9 @@ fun BrowserScreen(
                 initializedTabIds = uiState.tabs
                     .filterValues { it.isInitialized }
                     .keys,
+                busySummarizingTabIds = uiState.tabs
+                    .filterValues { it.isBusySummarizing }
+                    .keys,
                 connectionError = activeTab.connectionError,
                 onRetryConnection = viewModel::retryActiveTabConnection,
                 onResetHome = viewModel::resetActiveTabToPresetHome,

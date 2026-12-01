@@ -419,5 +419,105 @@ class CompressionServiceTest {
         val streamScript = CompressionService.buildCheckStreamingScript()
         assertTrue(streamScript.contains("stop-button"))
         assertTrue(streamScript.contains("data-is-streaming"))
+        assertTrue(streamScript.contains("result-streaming"))
+        assertTrue(streamScript.contains("send-button.stop"))
+    }
+
+    @Test
+    fun webTabResponseCompletionRejectsEchoedPromptRecoversAfterNavigationResetAndFormatsDiagnostics() {
+        val sampleTranscript = "## User\nFix WebView visibility\n\n---\n\n## Assistant\nKeep it visible."
+        val sentPrompt = CompressionService.buildWebTabSummarizerPrompt(
+            combinedInput = sampleTranscript,
+            previousHandoffBrief = null,
+            chainId = null,
+            hopNumber = 1,
+            targetBudgetChars = 18_000
+        )
+
+        // Even though sentPrompt is >100 chars and contains all 5 section headings, it must be rejected
+        val echoed = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 0,
+            currentTurnCount = 1,
+            latestAssistantText = sentPrompt,
+            isStreaming = false,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 0L,
+            nowMs = 1_000L,
+            initialLastAssistantText = "",
+            sentPromptText = sentPrompt
+        )
+        assertFalse(echoed.shouldReturnNow)
+        assertTrue(echoed.matchesSentPrompt)
+
+        val reply = """
+            ## 1. Core Objective & Current Goal
+            Keep background summarizer WebViews attached and visible across all providers.
+
+            ## 2. Locked Decisions & Constraints
+            Never set View.GONE on an active Web-Tab AI summarizer.
+
+            ## 3. Exact Technical State (Code, File Paths, Variables, APIs)
+            `PersistentWebViewHost.kt`, `BrowserViewModel.kt`, `CompressionService.kt`
+
+            ## 4. Unresolved Bugs / Edge Cases
+            Baseline turn count shifted after fresh-chat navigation.
+
+            ## 5. Immediate Next Action
+            Verify compilation and unit tests across Android and TypeScript suites.
+        """.trimIndent()
+
+        // If baseline was captured before navigation/DOM recycling (initialTurnCount = 3 > currentTurnCount = 1),
+        // valid reply (>100 chars, differing from sentPrompt) is still captured!
+        val recoveredAfterNav = CompressionService.evaluateWebTabResponseCompletion(
+            initialTurnCount = 3,
+            currentTurnCount = 1,
+            latestAssistantText = reply,
+            isStreaming = false,
+            lastObservedLength = -1,
+            lastLengthChangedAtMs = 1_000L,
+            nowMs = 2_000L,
+            initialLastAssistantText = "Previous stale reply",
+            sentPromptText = sentPrompt
+        )
+        assertTrue(recoveredAfterNav.shouldReturnNow)
+        assertFalse(recoveredAfterNav.matchesSentPrompt)
+        assertEquals(reply, recoveredAfterNav.extractedReply)
+
+        // Heuristic fallback mislabeling both turns still resolves non-prompt reply
+        val heuristicTranscript = ExtractedTranscript(
+            providerId = "deepseek",
+            providerLabel = "DeepSeek #1",
+            sourceUrl = "https://chat.deepseek.com",
+            pageTitle = "Summary",
+            messages = listOf(
+                ExtractedMessage("user", listOf(TranscriptSegment("text", "", sentPrompt))),
+                ExtractedMessage("user", listOf(TranscriptSegment("text", "", reply)))
+            ),
+            codeBlockCount = 0,
+            markdownContent = reply,
+            usedHeuristicFallback = true
+        )
+        assertEquals(
+            reply,
+            CompressionService.extractFinalTurnFromTranscript(heuristicTranscript, sentPrompt)
+        )
+
+        val boldHeadings = CompressionService.normalizeSectionHeadings(
+            "**1. Core Objective & Current Goal**\nA\n**2. Locked Decisions & Constraints**\nB\n**3. Exact Technical State**\nC\n**4. Unresolved Bugs**\nD\n**5. Immediate Next Action**\nE"
+        )
+        assertTrue(CompressionService.hasFiveSectionHeadings(boldHeadings))
+
+        val diag = CompressionService.formatWebTabDiagnosticSummary(
+            targetTabLabel = "Gemini #1",
+            initialTurns = 2,
+            detectedTurns = 2,
+            lastTurnChars = 0,
+            streamingActive = false,
+            matchesSentPrompt = true
+        )
+        assertEquals(
+            "Target tab: Gemini #1 | Initial turns: 2 | Detected turns: 2 | Last turn chars: 0 | Streaming active: false | Matches sent prompt: true",
+            diag
+        )
     }
 }

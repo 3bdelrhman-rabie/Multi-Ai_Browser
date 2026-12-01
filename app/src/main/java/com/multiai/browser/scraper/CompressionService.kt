@@ -860,11 +860,11 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
         fun normalizeSectionHeadings(text: String): String {
             var normalized = text
             val replacements = listOf(
-                Regex("(?im)^#{1,4}\\s+1\\.\\s*Core Objective[^\\n]*$") to "## 1. Core Objective & Current Goal",
-                Regex("(?im)^#{1,4}\\s+2\\.\\s*Locked Decisions[^\\n]*$") to "## 2. Locked Decisions & Constraints",
-                Regex("(?im)^#{1,4}\\s+3\\.\\s*Exact Technical State[^\\n]*$") to "## 3. Exact Technical State (Code, File Paths, Variables, APIs)",
-                Regex("(?im)^#{1,4}\\s+4\\.\\s*Unresolved Bugs[^\\n]*$") to "## 4. Unresolved Bugs / Edge Cases",
-                Regex("(?im)^#{1,4}\\s+5\\.\\s*Immediate Next Action[^\\n]*$") to "## 5. Immediate Next Action"
+                Regex("(?im)^(?:#{1,4}\\s+|\\*{1,2})1\\.\\s*Core Objective[^\\n]*$") to "## 1. Core Objective & Current Goal",
+                Regex("(?im)^(?:#{1,4}\\s+|\\*{1,2})2\\.\\s*Locked Decisions[^\\n]*$") to "## 2. Locked Decisions & Constraints",
+                Regex("(?im)^(?:#{1,4}\\s+|\\*{1,2})3\\.\\s*Exact Technical State[^\\n]*$") to "## 3. Exact Technical State (Code, File Paths, Variables, APIs)",
+                Regex("(?im)^(?:#{1,4}\\s+|\\*{1,2})4\\.\\s*Unresolved Bugs[^\\n]*$") to "## 4. Unresolved Bugs / Edge Cases",
+                Regex("(?im)^(?:#{1,4}\\s+|\\*{1,2})5\\.\\s*Immediate Next Action[^\\n]*$") to "## 5. Immediate Next Action"
             )
             replacements.forEach { (pattern, canonical) ->
                 normalized = pattern.replace(normalized, canonical)
@@ -1072,8 +1072,37 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             val shouldReturnNow: Boolean,
             val nextLastLength: Int,
             val nextLastChangedAtMs: Long,
-            val extractedReply: String? = null
+            val extractedReply: String? = null,
+            val matchesSentPrompt: Boolean = false
         )
+
+        fun isEchoedSentPrompt(candidateText: String, sentPromptText: String): Boolean {
+            val normCandidate = candidateText.replace(Regex("\\s+"), " ").trim()
+            val normPrompt = sentPromptText.replace(Regex("\\s+"), " ").trim()
+            if (normCandidate.isEmpty() || normPrompt.isEmpty()) return false
+            if (normCandidate == normPrompt) return true
+            val prefixLen = minOf(120, normPrompt.length)
+            if (prefixLen >= 60 && normCandidate.startsWith(normPrompt.take(prefixLen))) {
+                return true
+            }
+            if (normCandidate.contains("You are a High-Density Lossless State Transfer compiler") &&
+                normCandidate.contains("Compress the transcript below into ONE strict 5-section Markdown handoff brief")
+            ) {
+                return true
+            }
+            return false
+        }
+
+        fun formatWebTabDiagnosticSummary(
+            targetTabLabel: String,
+            initialTurns: Int,
+            detectedTurns: Int,
+            lastTurnChars: Int,
+            streamingActive: Boolean,
+            matchesSentPrompt: Boolean = false
+        ): String {
+            return "Target tab: $targetTabLabel | Initial turns: $initialTurns | Detected turns: $detectedTurns | Last turn chars: $lastTurnChars | Streaming active: $streamingActive | Matches sent prompt: $matchesSentPrompt"
+        }
 
         fun evaluateWebTabResponseCompletion(
             initialTurnCount: Int,
@@ -1083,16 +1112,25 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             lastObservedLength: Int,
             lastLengthChangedAtMs: Long,
             nowMs: Long,
-            minReplyChars: Int = 120,
-            stabilityWindowMs: Long = 2_500L
+            minReplyChars: Int = 100,
+            stabilityWindowMs: Long = 2_500L,
+            initialLastAssistantText: String = "",
+            sentPromptText: String = ""
         ): WebTabPollEvaluation {
             val trimmed = latestAssistantText.trim()
             val currentLength = trimmed.length
-            if (currentTurnCount <= initialTurnCount || currentLength <= minReplyChars) {
+            val matchesSentPrompt = isEchoedSentPrompt(trimmed, sentPromptText)
+            val initialTrimmed = initialLastAssistantText.trim()
+            val hasNewOrChangedTurn = currentTurnCount > initialTurnCount ||
+                (currentTurnCount > 0 && initialTrimmed.isNotEmpty() && trimmed != initialTrimmed) ||
+                (currentTurnCount > 0 && initialTurnCount > currentTurnCount && trimmed.isNotEmpty())
+            if (!hasNewOrChangedTurn || matchesSentPrompt || currentLength <= minReplyChars) {
                 return WebTabPollEvaluation(
                     shouldReturnNow = false,
                     nextLastLength = -1,
-                    nextLastChangedAtMs = nowMs
+                    nextLastChangedAtMs = nowMs,
+                    extractedReply = null,
+                    matchesSentPrompt = matchesSentPrompt
                 )
             }
             val updatedChangedAtMs = if (currentLength != lastObservedLength) nowMs else lastLengthChangedAtMs
@@ -1102,15 +1140,13 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
                 shouldReturnNow = completed,
                 nextLastLength = currentLength,
                 nextLastChangedAtMs = updatedChangedAtMs,
-                extractedReply = if (completed) trimmed else null
+                extractedReply = if (completed) trimmed else null,
+                matchesSentPrompt = false
             )
         }
 
-        fun extractFinalTurnFromTranscript(transcript: ExtractedTranscript): String {
-            val lastMessage = transcript.messages.lastOrNull {
-                it.role.equals("assistant", ignoreCase = true)
-            } ?: transcript.messages.lastOrNull() ?: return ""
-            return lastMessage.segments.joinToString("\n\n") { segment ->
+        private fun renderTranscriptMessage(message: ExtractedMessage): String {
+            return message.segments.joinToString("\n\n") { segment ->
                 if (segment.type == "code") {
                     wrapWithSafeCodeFence(segment.language, segment.content)
                 } else {
@@ -1119,11 +1155,44 @@ Do not omit concrete code, endpoints, schemas, decisions, or constraints."""
             }.trim()
         }
 
+        fun extractFinalTurnFromTranscript(
+            transcript: ExtractedTranscript,
+            sentPromptText: String = ""
+        ): String {
+            if (transcript.messages.isEmpty()) return ""
+            val assistantCandidate = transcript.messages
+                .asReversed()
+                .firstOrNull { msg ->
+                    if (!msg.role.equals("assistant", ignoreCase = true)) return@firstOrNull false
+                    val rendered = renderTranscriptMessage(msg)
+                    rendered.isNotBlank() && (sentPromptText.isBlank() || !isEchoedSentPrompt(rendered, sentPromptText))
+                }
+            if (assistantCandidate != null) {
+                return renderTranscriptMessage(assistantCandidate)
+            }
+            if (sentPromptText.isBlank()) {
+                return transcript.messages.lastOrNull()?.let { renderTranscriptMessage(it) }.orEmpty()
+            }
+            if (transcript.usedHeuristicFallback || transcript.messages.size > 1) {
+                val nonPromptFallback = transcript.messages
+                    .asReversed()
+                    .firstOrNull { msg ->
+                        val rendered = renderTranscriptMessage(msg)
+                        rendered.isNotBlank() && !isEchoedSentPrompt(rendered, sentPromptText)
+                    }
+                if (nonPromptFallback != null) {
+                    return renderTranscriptMessage(nonPromptFallback)
+                }
+            }
+            val fallbackRendered = renderTranscriptMessage(transcript.messages.last())
+            return fallbackRendered
+        }
+
         fun buildCheckStreamingScript(): String {
             return """
                 (function() {
-                  var streamingNode = document.querySelector("[data-is-streaming='true']");
-                  var stopButtons = document.querySelectorAll("button[data-testid='stop-button'], button[aria-label*='Stop' i]");
+                  var streamingNode = document.querySelector("[data-is-streaming='true'], .result-streaming");
+                  var stopButtons = document.querySelectorAll("button[data-testid='stop-button'], button[data-testid*='stop' i], button[aria-label*='Stop' i], button.send-button.stop, mat-icon[fonticon='stop']");
                   var hasActiveStopButton = false;
                   for (var i = 0; i < stopButtons.length; i++) {
                     var btn = stopButtons[i];

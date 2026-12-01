@@ -43,6 +43,7 @@ fun PersistentWebViewHost(
     webViewPool: WebViewPool,
     activeTabId: String,
     initializedTabIds: Set<String>,
+    busySummarizingTabIds: Set<String> = emptySet(),
     connectionError: WebViewErrorState? = null,
     onRetryConnection: () -> Unit = {},
     onResetHome: (() -> Unit)? = null,
@@ -73,6 +74,8 @@ fun PersistentWebViewHost(
 
                 webViewPool.syncTabVisibilityAndLifecycle(activeTabId)
 
+                var activeForegroundView: android.webkit.WebView? = null
+                var activeVisibilityChanged = false
                 allInitialized.forEach { (tabId, webView) ->
                     if (webView.parent !== container) {
                         (webView.parent as? ViewGroup)?.removeView(webView)
@@ -86,18 +89,34 @@ fun PersistentWebViewHost(
                     }
 
                     val isActive = tabId == activeTabId && initializedTabIds.contains(tabId)
+                    val isBusySummarizing = busySummarizingTabIds.contains(tabId) ||
+                        webViewPool.isTabBusySummarizing(tabId)
+                    val shouldStayVisible = isActive || isBusySummarizing
                     val canAcceptFocus = isActive && connectionError == null
-                    val desiredVisibility = if (isActive) View.VISIBLE else View.GONE
+                    val desiredVisibility = if (shouldStayVisible) View.VISIBLE else View.GONE
+                    val desiredAlpha = if (!isActive && isBusySummarizing) 0.01f else 1f
                     val visibilityChanged = webView.visibility != desiredVisibility
                     if (visibilityChanged) {
                         webView.visibility = desiredVisibility
+                    }
+                    if (webView.alpha != desiredAlpha) {
+                        webView.alpha = desiredAlpha
                     }
                     if (webView.isFocusable != canAcceptFocus || webView.isFocusableInTouchMode != canAcceptFocus) {
                         webView.isFocusable = canAcceptFocus
                         webView.isFocusableInTouchMode = canAcceptFocus
                     }
-                    if (isActive && (visibilityChanged || container.getChildAt(container.childCount - 1) !== webView)) {
-                        webView.bringToFront()
+                    if (isActive) {
+                        activeForegroundView = webView
+                        activeVisibilityChanged = visibilityChanged
+                    }
+                }
+
+                activeForegroundView?.let { fg ->
+                    if (container.childCount > 0 &&
+                        (activeVisibilityChanged || container.getChildAt(container.childCount - 1) !== fg)
+                    ) {
+                        fg.bringToFront()
                     }
                 }
             },

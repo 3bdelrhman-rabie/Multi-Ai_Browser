@@ -655,10 +655,20 @@ class WebViewPool(
                     continuation.resumeWith(Result.success(null))
                     return@post
                 }
-                if ((tabId == activeSlotId || busySummarizingTabIds.contains(tabId)) && pausedTabIds.remove(tabId)) {
+                val isBusySummarizing = busySummarizingTabIds.contains(tabId)
+                if (isBusySummarizing || (tabId == activeSlotId && pausedTabIds.remove(tabId))) {
+                    pausedTabIds.remove(tabId)
                     runCatching {
                         webView.resumeTimers()
                         webView.onResume()
+                    }
+                    if (isBusySummarizing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        runCatching {
+                            webView.setRendererPriorityPolicy(
+                                WebView.RENDERER_PRIORITY_IMPORTANT,
+                                true
+                            )
+                        }
                     }
                 }
                 runCatching {
@@ -1174,6 +1184,9 @@ class WebViewPool(
                 wv.evaluateJavascript(observerScript, null)
                 wv.evaluateJavascript(KEYBOARD_FOCUS_SCROLL_SCRIPT, null)
                 wv.evaluateJavascript(buildDraftGuardianScript(tabId), null)
+                if (busySummarizingTabIds.contains(tabId)) {
+                    syncTabVisibilityAndLifecycle(activeSlotId ?: tabId)
+                }
             }
         }
 

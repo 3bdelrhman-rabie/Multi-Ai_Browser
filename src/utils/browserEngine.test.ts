@@ -101,8 +101,11 @@ import {
   compressTranscriptWithSettings,
   estimateTokenCount,
   evaluateWebTabResponseCompletion,
+  formatWebTabDiagnosticSummary,
   hasFiveSectionHeadings,
+  isEchoedSentPrompt,
   isLoopbackUrl,
+  normalizeSectionHeadings,
   sanitizeCompressionSettings,
   sanitizeTranscriptNoise,
   splitMarkdownIntoChunks,
@@ -5197,4 +5200,101 @@ test('Web-Tab AI summarizer keeps background WebView active, polls 1000ms with 2
   assert.ok(browserBarsKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
   assert.ok(settingsScreenKt.includes('ExperimentalMaterial3Api::class'));
 });
+
+test('Universal Web-Tab AI summarizer fix: View.VISIBLE host attachment, post-load baseline, prompt-echo rejection, >100 char threshold, and diagnostics stay synced', () => {
+  const sentPrompt = buildWebTabSummarizerPrompt({
+    combinedInput: '## User\nHelp me debug\n\n---\n\n## Assistant\nSure, checking logs.',
+    previousHandoffBrief: null,
+    chainId: null,
+    hopNumber: 1,
+    targetBudgetChars: 18_000,
+  });
+
+  // Echoed sent prompt (which also has ## 1..5 headings and >100 chars) must be rejected
+  assert.equal(isEchoedSentPrompt(sentPrompt, sentPrompt), true);
+  const echoedEval = evaluateWebTabResponseCompletion({
+    initialTurnCount: 0,
+    currentTurnCount: 1,
+    latestAssistantText: sentPrompt,
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 0,
+    nowMs: 1_000,
+    sentPromptText: sentPrompt,
+  });
+  assert.equal(echoedEval.shouldReturnNow, false);
+  assert.equal(echoedEval.matchesSentPrompt, true);
+
+  // >100 chars reply succeeds even if baseline initialTurnCount was higher prior to nav reset
+  const reply105 =
+    '## 1. Core Objective & Current Goal\nKeep WebView View.VISIBLE & resumed cleanly across all four AI web providers.';
+  assert.ok(reply105.length > 100);
+  assert.equal(isEchoedSentPrompt(reply105, sentPrompt), false);
+
+  const recoveredAfterReset = evaluateWebTabResponseCompletion({
+    initialTurnCount: 4,
+    currentTurnCount: 1,
+    latestAssistantText: reply105,
+    isStreaming: false,
+    lastObservedLength: -1,
+    lastLengthChangedAtMs: 1_000,
+    nowMs: 2_000,
+    initialLastAssistantText: 'Stale reply from earlier thread',
+    sentPromptText: sentPrompt,
+  });
+  assert.equal(recoveredAfterReset.shouldReturnNow, true);
+  assert.equal(recoveredAfterReset.matchesSentPrompt, false);
+  assert.equal(recoveredAfterReset.extractedReply, reply105);
+
+  const boldNormalized = normalizeSectionHeadings(
+    '**1. Core Objective & Current Goal**\nA\n**2. Locked Decisions**\nB\n**3. Exact Technical State**\nC\n**4. Unresolved Bugs**\nD\n**5. Immediate Next Action**\nE'
+  );
+  assert.equal(hasFiveSectionHeadings(boldNormalized), true);
+
+  assert.equal(
+    formatWebTabDiagnosticSummary({
+      targetTabLabel: 'Claude #1',
+      initialTurns: 1,
+      detectedTurns: 1,
+      lastTurnChars: 0,
+      streamingActive: false,
+      matchesSentPrompt: false,
+    }),
+    'Target tab: Claude #1 | Initial turns: 1 | Detected turns: 1 | Last turn chars: 0 | Streaming active: false | Matches sent prompt: false'
+  );
+
+  // Verify Kotlin files & UI host wiring stay synced
+  const readApp = (relPath: string) =>
+    fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+  const hostKt = readApp('app/src/main/java/com/multiai/browser/ui/components/PersistentWebViewHost.kt');
+  const screenKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserScreen.kt');
+  const vmKt = readApp('app/src/main/java/com/multiai/browser/ui/BrowserViewModel.kt');
+  const svcKt = readApp('app/src/main/java/com/multiai/browser/scraper/CompressionService.kt');
+  const poolKt = readApp('app/src/main/java/com/multiai/browser/webview/WebViewPool.kt');
+  const compTestKt = readApp('app/src/test/java/com/multiai/browser/CompressionServiceTest.kt');
+
+  assert.ok(hostKt.includes('busySummarizingTabIds: Set<String> = emptySet()'));
+  assert.ok(hostKt.includes('val shouldStayVisible = isActive || isBusySummarizing'));
+  assert.ok(hostKt.includes('activeForegroundView?.let'));
+  assert.ok(screenKt.includes('busySummarizingTabIds = uiState.tabs'));
+  assert.ok(vmKt.includes('syncPoolState()'));
+  assert.ok(vmKt.includes('isEchoedSentPrompt') === false);
+  assert.ok(vmKt.includes('CompressionService.formatWebTabDiagnosticSummary'));
+  assert.ok(vmKt.includes('initialLastAssistantText = initialLastAssistantText'));
+  assert.ok(vmKt.includes('sentPromptText = promptText'));
+  assert.ok(svcKt.includes('fun isEchoedSentPrompt('));
+  assert.ok(svcKt.includes('fun formatWebTabDiagnosticSummary('));
+  assert.ok(svcKt.includes('minReplyChars: Int = 100'));
+  assert.ok(poolKt.includes('if (busySummarizingTabIds.contains(tabId))'));
+  assert.ok(compTestKt.includes('webTabResponseCompletionRejectsEchoedPromptRecoversAfterNavigationResetAndFormatsDiagnostics'));
+
+  // Preserve CI/Gradle guardrails
+  assert.ok(readApp('gradle/libs.versions.toml').includes('org.jetbrains.kotlin.plugin.compose'));
+  assert.ok(readApp('gradle/wrapper/gradle-wrapper.properties').includes('gradle-8.9-bin.zip'));
+  assert.ok(readApp('app/build.gradle.kts').includes('isReturnDefaultValues = true'));
+  assert.ok(readApp('app/build.gradle.kts').includes('org.json:json:20240303'));
+  assert.ok(screenKt.includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+  assert.ok(readApp('app/src/main/java/com/multiai/browser/ui/components/BrowserBars.kt').includes('@file:OptIn(ExperimentalMaterial3Api::class)'));
+});
+
 

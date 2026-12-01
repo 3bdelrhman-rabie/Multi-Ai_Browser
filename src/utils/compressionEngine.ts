@@ -331,11 +331,11 @@ export function unwrapOuterMarkdownFence(text: string): string {
 
 export function normalizeSectionHeadings(text: string): string {
   return text
-    .replace(/^#{1,4}\s+1\.\s*Core Objective[^\n]*$/gim, HANDOFF_SECTION_HEADERS[0])
-    .replace(/^#{1,4}\s+2\.\s*Locked Decisions[^\n]*$/gim, HANDOFF_SECTION_HEADERS[1])
-    .replace(/^#{1,4}\s+3\.\s*Exact Technical State[^\n]*$/gim, HANDOFF_SECTION_HEADERS[2])
-    .replace(/^#{1,4}\s+4\.\s*Unresolved Bugs[^\n]*$/gim, HANDOFF_SECTION_HEADERS[3])
-    .replace(/^#{1,4}\s+5\.\s*Immediate Next Action[^\n]*$/gim, HANDOFF_SECTION_HEADERS[4]);
+    .replace(/^(?:#{1,4}\s+|\*{1,2})1\.\s*Core Objective[^\n]*$/gim, HANDOFF_SECTION_HEADERS[0])
+    .replace(/^(?:#{1,4}\s+|\*{1,2})2\.\s*Locked Decisions[^\n]*$/gim, HANDOFF_SECTION_HEADERS[1])
+    .replace(/^(?:#{1,4}\s+|\*{1,2})3\.\s*Exact Technical State[^\n]*$/gim, HANDOFF_SECTION_HEADERS[2])
+    .replace(/^(?:#{1,4}\s+|\*{1,2})4\.\s*Unresolved Bugs[^\n]*$/gim, HANDOFF_SECTION_HEADERS[3])
+    .replace(/^(?:#{1,4}\s+|\*{1,2})5\.\s*Immediate Next Action[^\n]*$/gim, HANDOFF_SECTION_HEADERS[4]);
 }
 
 export function hasFiveSectionHeadings(text: string): boolean {
@@ -629,13 +629,51 @@ export function buildWebTabSummarizerPrompt(params: {
 }
 
 export const WEB_TAB_STOP_STREAMING_SELECTOR =
-  'button[data-testid="stop-button"], button[aria-label*="Stop"], [data-is-streaming="true"]';
+  'button[data-testid="stop-button"], button[data-testid*="stop" i], button[aria-label*="Stop"], button.send-button.stop, mat-icon[fonticon="stop"], [data-is-streaming="true"], .result-streaming';
 
 export interface WebTabPollEvaluation {
   shouldReturnNow: boolean;
   nextLastLength: number;
   nextLastChangedAtMs: number;
   extractedReply: string | null;
+  matchesSentPrompt: boolean;
+}
+
+export function isEchoedSentPrompt(candidateText: string, sentPromptText: string): boolean {
+  const normCandidate = candidateText.replace(/\s+/g, ' ').trim();
+  const normPrompt = sentPromptText.replace(/\s+/g, ' ').trim();
+  if (!normCandidate || !normPrompt) return false;
+  if (normCandidate === normPrompt) return true;
+  const prefixLen = Math.min(120, normPrompt.length);
+  if (prefixLen >= 60 && normCandidate.startsWith(normPrompt.slice(0, prefixLen))) {
+    return true;
+  }
+  if (
+    normCandidate.includes('You are a High-Density Lossless State Transfer compiler') &&
+    normCandidate.includes('Compress the transcript below into ONE strict 5-section Markdown handoff brief')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatWebTabDiagnosticSummary(params: {
+  targetTabLabel: string;
+  initialTurns: number;
+  detectedTurns: number;
+  lastTurnChars: number;
+  streamingActive: boolean;
+  matchesSentPrompt?: boolean;
+}): string {
+  const {
+    targetTabLabel,
+    initialTurns,
+    detectedTurns,
+    lastTurnChars,
+    streamingActive,
+    matchesSentPrompt = false,
+  } = params;
+  return `Target tab: ${targetTabLabel} | Initial turns: ${initialTurns} | Detected turns: ${detectedTurns} | Last turn chars: ${lastTurnChars} | Streaming active: ${streamingActive} | Matches sent prompt: ${matchesSentPrompt}`;
 }
 
 export function evaluateWebTabResponseCompletion(params: {
@@ -648,6 +686,8 @@ export function evaluateWebTabResponseCompletion(params: {
   nowMs: number;
   minReplyChars?: number;
   stabilityWindowMs?: number;
+  initialLastAssistantText?: string;
+  sentPromptText?: string;
 }): WebTabPollEvaluation {
   const {
     initialTurnCount,
@@ -657,17 +697,27 @@ export function evaluateWebTabResponseCompletion(params: {
     lastObservedLength,
     lastLengthChangedAtMs,
     nowMs,
-    minReplyChars = 120,
+    minReplyChars = 100,
     stabilityWindowMs = 2_500,
+    initialLastAssistantText = '',
+    sentPromptText = '',
   } = params;
   const trimmed = latestAssistantText.trim();
   const currentLength = trimmed.length;
-  if (currentTurnCount <= initialTurnCount || currentLength <= minReplyChars) {
+  const matchesSentPrompt = isEchoedSentPrompt(trimmed, sentPromptText);
+  const initialTrimmed = initialLastAssistantText.trim();
+  const hasNewOrChangedTurn =
+    currentTurnCount > initialTurnCount ||
+    (currentTurnCount > 0 && initialTrimmed.length > 0 && trimmed !== initialTrimmed) ||
+    (currentTurnCount > 0 && initialTurnCount > currentTurnCount && trimmed.length > 0);
+
+  if (!hasNewOrChangedTurn || matchesSentPrompt || currentLength <= minReplyChars) {
     return {
       shouldReturnNow: false,
       nextLastLength: -1,
       nextLastChangedAtMs: nowMs,
       extractedReply: null,
+      matchesSentPrompt,
     };
   }
   const updatedChangedAtMs =
@@ -679,6 +729,7 @@ export function evaluateWebTabResponseCompletion(params: {
     nextLastLength: currentLength,
     nextLastChangedAtMs: updatedChangedAtMs,
     extractedReply: completed ? trimmed : null,
+    matchesSentPrompt: false,
   };
 }
 

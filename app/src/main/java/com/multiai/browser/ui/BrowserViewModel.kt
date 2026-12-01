@@ -1709,17 +1709,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 protectedTabId = sourceTab.tabId
             )
             webViewPool.setTabBusySummarizing(sumTab.tabId, true)
+            syncPoolState()
 
-            val sumUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumTab.currentUrl
-            val sumProfile = scraperConfigRepository.getProfile(
+            val initialUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumTab.currentUrl
+            val initialProfile = scraperConfigRepository.getProfile(
                 providerId = sumTab.preset.id,
-                currentUrl = sumUrl
+                currentUrl = initialUrl
             )
-            val readyScript = HandoffInjector.buildReadyCheckScript(sumProfile)
+            val readyCheckStartMs = System.currentTimeMillis()
             val isReady = withTimeoutOrNull(15_000L) {
                 while (true) {
+                    val liveUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url
+                        ?: _uiState.value.tabs[sumTab.tabId]?.currentUrl
+                        ?: initialUrl
+                    val currentProfile = scraperConfigRepository.getProfile(
+                        providerId = sumTab.preset.id,
+                        currentUrl = liveUrl
+                    )
+                    val readyScript = HandoffInjector.buildReadyCheckScript(currentProfile)
+                    val tabLoading = _uiState.value.tabs[sumTab.tabId]?.isLoading == true
                     val eval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, readyScript)
-                    if (HandoffInjector.parseReadyCheckResult(eval)) {
+                    val domReady = HandoffInjector.parseReadyCheckResult(eval)
+                    val waitedLongEnough = (System.currentTimeMillis() - readyCheckStartMs) >= 10_000L
+                    if (domReady && (!tabLoading || waitedLongEnough)) {
                         return@withTimeoutOrNull true
                     }
                     delay(300L)
@@ -1733,6 +1745,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
 
+            // Allow any post-load/redirect SPA hydration to settle before capturing baseline turns
+            delay(350L)
+
+            val sumUrl = webViewPool.getIfInitialized(sumTab.tabId)?.url
+                ?: _uiState.value.tabs[sumTab.tabId]?.currentUrl
+                ?: initialProfile.hostPatterns.firstOrNull()?.let { "https://$it" }
+                ?: sumTab.currentUrl
+            val sumProfile = scraperConfigRepository.getProfile(
+                providerId = sumTab.preset.id,
+                currentUrl = sumUrl
+            )
             val extractionScript = TranscriptExtractor.buildExtractionScript(sumProfile)
             val baselineRaw = webViewPool.evaluateJavascriptAsync(sumTab.tabId, extractionScript)
             val baselineTranscript = withContext(Dispatchers.Default) {
@@ -1744,9 +1767,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     fallbackTitle = sumTab.title
                 )
             }
-            val initialTurnCount = baselineTranscript.messages.count {
+            val initialAssistantCount = baselineTranscript.messages.count {
                 it.role.equals("assistant", ignoreCase = true)
             }
+            val initialTotalCount = baselineTranscript.messages.size
+            val initialLastAssistantText = CompressionService.extractFinalTurnFromTranscript(baselineTranscript)
 
             onProgress("Summarizing conversation with AI (${sumTab.customLabel})...")
             val injectScript = HandoffInjector.buildInjectPromptScript(sumProfile, promptText)
@@ -1771,41 +1796,84 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
 
             val streamingScript = CompressionService.buildCheckStreamingScript()
+            var lastDetectedTurns = initialAssistantCount
+            var lastTurnChars = initialLastAssistantText.length
+            var lastStreamingActive = false
+            var lastMatchedSentPrompt = false
+            var effectiveInitialTurnCount = initialAssistantCount
+
             val responseText = withTimeoutOrNull(120_000L) {
                 var lastObservedLength = -1
                 var lastLengthChangedAtMs = System.currentTimeMillis()
                 while (true) {
                     delay(1_000L)
+                    val activeUrlNow = webViewPool.getIfInitialized(sumTab.tabId)?.url ?: sumUrl
+                    val activeProfileNow = if (activeUrlNow == sumUrl) {
+                        sumProfile
+                    } else {
+                        scraperConfigRepository.getProfile(sumTab.preset.id, activeUrlNow)
+                    }
+                    val pollExtractionScript = if (activeProfileNow.providerId == sumProfile.providerId) {
+                        extractionScript
+                    } else {
+                        TranscriptExtractor.buildExtractionScript(activeProfileNow)
+                    }
+
                     val streamingEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, streamingScript)
                     val isStreaming = streamingEval?.let {
                         parseEvalJsonObject(it)?.optBoolean("streaming", false)
                     } == true
 
-                    val turnEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, extractionScript)
+                    val turnEval = webViewPool.evaluateJavascriptAsync(sumTab.tabId, pollExtractionScript)
                     val extractedTranscript = withContext(Dispatchers.Default) {
                         TranscriptExtractor.parseEvaluateJavascriptResult(
                             rawEvalResult = turnEval,
                             providerId = sumTab.preset.id,
                             providerLabel = sumTab.customLabel,
-                            fallbackUrl = sumUrl,
+                            fallbackUrl = activeUrlNow,
                             fallbackTitle = sumTab.title
                         )
                     }
                     val assistantTurns = extractedTranscript.messages.filter {
                         it.role.equals("assistant", ignoreCase = true)
                     }
-                    val latestTurnText = CompressionService.extractFinalTurnFromTranscript(extractedTranscript)
+                    val latestTurnText = CompressionService.extractFinalTurnFromTranscript(
+                        transcript = extractedTranscript,
+                        sentPromptText = promptText
+                    )
+                    val useTotalFallback = assistantTurns.isEmpty() &&
+                        (extractedTranscript.usedHeuristicFallback || extractedTranscript.messages.size > 1)
+                    val currentTurnCount = if (useTotalFallback) {
+                        extractedTranscript.messages.size
+                    } else {
+                        assistantTurns.size
+                    }
+                    effectiveInitialTurnCount = if (useTotalFallback) {
+                        initialTotalCount
+                    } else {
+                        initialAssistantCount
+                    }
+
                     val evaluation = CompressionService.evaluateWebTabResponseCompletion(
-                        initialTurnCount = initialTurnCount,
-                        currentTurnCount = assistantTurns.size,
+                        initialTurnCount = effectiveInitialTurnCount,
+                        currentTurnCount = currentTurnCount,
                         latestAssistantText = latestTurnText,
                         isStreaming = isStreaming,
                         lastObservedLength = lastObservedLength,
                         lastLengthChangedAtMs = lastLengthChangedAtMs,
-                        nowMs = System.currentTimeMillis()
+                        nowMs = System.currentTimeMillis(),
+                        minReplyChars = 100,
+                        stabilityWindowMs = 2_500L,
+                        initialLastAssistantText = initialLastAssistantText,
+                        sentPromptText = promptText
                     )
                     lastObservedLength = evaluation.nextLastLength
                     lastLengthChangedAtMs = evaluation.nextLastChangedAtMs
+                    lastDetectedTurns = currentTurnCount
+                    lastTurnChars = latestTurnText.trim().length
+                    lastStreamingActive = isStreaming
+                    lastMatchedSentPrompt = evaluation.matchesSentPrompt
+
                     if (evaluation.shouldReturnNow && !evaluation.extractedReply.isNullOrBlank()) {
                         return@withTimeoutOrNull evaluation.extractedReply
                     }
@@ -1814,7 +1882,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 null
             }
             if (responseText.isNullOrBlank()) {
-                throw IllegalStateException("${sumTab.customLabel} timed out before finishing the summary response.")
+                val diagnostics = CompressionService.formatWebTabDiagnosticSummary(
+                    targetTabLabel = sumTab.customLabel,
+                    initialTurns = effectiveInitialTurnCount,
+                    detectedTurns = lastDetectedTurns,
+                    lastTurnChars = lastTurnChars,
+                    streamingActive = lastStreamingActive,
+                    matchesSentPrompt = lastMatchedSentPrompt
+                )
+                throw IllegalStateException(
+                    "${sumTab.customLabel} timed out before finishing the summary response ($diagnostics)."
+                )
             }
             responseText
         } finally {

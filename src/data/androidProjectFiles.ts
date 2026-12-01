@@ -82,7 +82,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'PersistentWebViewHost.kt',
     group: 'Kotlin UI',
     language: 'kotlin',
-    summary: 'Persistent FrameLayout host keeping active LRU WebViews attached without bringToFront IME thrashing, disabling focusability on hidden tabs or Connection Error overlays, calling syncTabVisibilityAndLifecycle, and rendering recovery UI.',
+    summary: 'Persistent FrameLayout host keeping active and busy summarizing WebViews attached and View.VISIBLE (alpha 0.01f behind active foreground view) so Android/Chromium never throttles JS timers or layout, plus Connection Error overlay.',
     content: persistentWebViewHostKt,
   },
   {
@@ -154,7 +154,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'CompressionService.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Strict real-AI summarization compiler (Cookie-Safe Web-Tab AI delegate & External API via CookieJar.NO_COOKIES) with zero local/regex fallback, evaluateWebTabResponseCompletion (stop-button + 2.5s stability), Test Connection probe, split-only 413 retry, and normalizeConversationChainKey.',
+    summary: 'Strict real-AI summarization compiler (Cookie-Safe Web-Tab AI delegate & External API via CookieJar.NO_COOKIES) with zero local/regex fallback, prompt-echo & nav-reset completion detection (2.5s stability), Test Connection probe, split-only 413 retry, and diagnostics.',
     content: compressionServiceKt,
   },
   {
@@ -170,7 +170,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'BrowserViewModel.kt',
     group: 'WebView & Scraper',
     language: 'kotlin',
-    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization, active Web-Tab AI polling (isBusySummarizing + initialTurnCount + 1000ms TranscriptExtractor reader), cross-chat chain isolation, same-provider rotation, Saved Briefs archive, and SAF exports.',
+    summary: 'Orchestrates Tier 1/2 extraction, strict real-AI summarization, active Web-Tab AI polling (syncPoolState + View.VISIBLE host + post-load baseline capture + TranscriptExtractor reader + diagnostic errors), cross-chat chain isolation, and SAF exports.',
     content: browserViewModelKt,
   },
   {
